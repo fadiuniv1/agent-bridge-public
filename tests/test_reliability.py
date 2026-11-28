@@ -1261,6 +1261,35 @@ class RTLModelRoutingTests(unittest.TestCase):
         self.assertEqual(model, "llama3.2:3b")
 
 
+class TokenEfficiencyTests(unittest.TestCase):
+    """Phase 1 token-savings guards."""
+
+    def test_token_stats_accumulate_across_turns(self):
+        totals = {"prompt": 0, "eval": 0}
+        server._add_token_stats(totals, {"prompt_eval_count": 120, "eval_count": 30})
+        server._add_token_stats(totals, {"prompt_eval_count": 80, "eval_count": 20})
+        self.assertEqual(totals, {"prompt": 200, "eval": 50})
+        server._add_token_stats(totals, {})
+        self.assertEqual(totals, {"prompt": 200, "eval": 50})
+
+    def test_tool_excerpt_default_is_bounded(self):
+        value = server._safe_tool_excerpt("x" * 9000)
+        self.assertLessEqual(len(value), 2100)
+        self.assertIn("truncated", value)
+
+    def test_action_footer_reports_failure_risk(self):
+        footer = server._action_footer("tools_invoked", [{"tool": "run_command", "exit_code": 1}])
+        self.assertIn("Skipped:", footer)
+        self.assertIn("failed", footer)
+        clean = server._action_footer("tools_invoked", [{"tool": "write_file", "exit_code": 0}])
+        self.assertIn("no failed tool result", clean)
+
+    def test_action_guide_contains_skipped_and_risk(self):
+        self.assertIn("Skipped:", server.PONYTAIL_GUIDE)
+        self.assertIn("Risk:", server.PONYTAIL_GUIDE)
+        self.assertIn("Reuse", server.PONYTAIL_GUIDE)
+
+
 class CloudNormalizerTests(unittest.TestCase):
     """Cloud payloads must satisfy strict OpenAI Chat Completions validation."""
 

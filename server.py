@@ -82,6 +82,34 @@ HOST_CONTEXT = (
     f"Host facts: Ubuntu GNOME/Wayland, user {os.path.basename(HOME_DIR)}, shell bash, apt for packages, "
     f"Python venv at {HOME_DIR}/agent-bridge/venv. "
 )
+
+# Compact working-style guide (inspired by the MIT-licensed ponytail prompt, rewritten
+# for this bridge). Loaded only for action jobs so plain chat stays cheap.
+PONYTAIL_GUIDE = (
+    " Working style: read the code your change touches and list every caller, test and config it affects before editing. "
+    "Reuse what already exists in this codebase, then the standard library, then an installed dependency, before writing anything new. "
+    "Make the smallest complete change that works and leave one small test for real logic (branch, loop, parser, security, money). "
+    "Never cut validation at trust boundaries, error handling that prevents data loss, security, or accessibility/RTL. "
+    "Make the very LAST line of your final answer one short line in this exact form: Skipped: <what you intentionally left out> · Risk: <what the user must know>. "
+    "Write it after all other explanation and include it only once. "
+)
+
+
+def _action_footer(execution_status: str, tool_results: list) -> str:
+    """Deterministic one-line fallback when the model omits the Skipped/Risk line."""
+    failed = [item for item in tool_results
+              if item.get("error") or item.get("exit_code") not in (None, 0)]
+    skipped = ("the requested change (no change tool ran)"
+               if execution_status == "not_executed" else "nothing requested")
+    risk = ("one or more tool results failed; review them below"
+            if failed else "no failed tool result observed")
+    return f"Skipped: {skipped} · Risk: {risk}"
+
+
+def _add_token_stats(totals: dict, r_json: dict) -> None:
+    """Accumulate Ollama token counts across every turn of a chat request."""
+    totals["prompt"] += int((r_json or {}).get("prompt_eval_count") or 0)
+    totals["eval"] += int((r_json or {}).get("eval_count") or 0)
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", os.getenv("OLLAMA_CONTEXT_LENGTH", "32768")))
 OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
 # Action jobs write files and therefore need a larger per-turn generation budget.
@@ -1106,7 +1134,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            return {"exit_code": proc.returncode, "stdout": stdout[-12000:], "stderr": stderr[-12000:], "timed_out": False}
+            return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -1121,7 +1149,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
                     pass
                 stdout, stderr = proc.communicate()
             return {
-                "exit_code": None, "stdout": (stdout or "")[-12000:], "stderr": (stderr or "")[-12000:],
+                "exit_code": None, "stdout": (stdout or "")[-4000:], "stderr": (stderr or "")[-4000:],
                 "timed_out": True, "error": f"Command timed out after {timeout_seconds} seconds; its process group was terminated.",
             }
     except Exception as e:
@@ -1791,7 +1819,7 @@ def _run_argv(argv: list, timeout: int = 30, env: Optional[dict] = None) -> dict
         )
         try:
             stdout, stderr = proc.communicate(timeout=max(1, timeout))
-            return {"exit_code": proc.returncode, "stdout": stdout[-12000:], "stderr": stderr[-12000:], "timed_out": False}
+            return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -1807,7 +1835,7 @@ def _run_argv(argv: list, timeout: int = 30, env: Optional[dict] = None) -> dict
                 stdout, stderr = proc.communicate()
             detail = f"Command timed out after {timeout} seconds; its process group was terminated."
             stderr = ((stderr or "") + "\n" + detail).strip()
-            return {"exit_code": None, "stdout": (stdout or "")[-12000:], "stderr": stderr[-12000:], "timed_out": True}
+            return {"exit_code": None, "stdout": (stdout or "")[-4000:], "stderr": stderr[-4000:], "timed_out": True}
     except Exception as e:
         if proc and proc.poll() is None:
             try:
@@ -3400,7 +3428,7 @@ def _clean_verify_detail(text: str, limit: int = 200) -> str:
     return ""
 
 
-def _safe_tool_excerpt(text: str, limit: int = 6000) -> str:
+def _safe_tool_excerpt(text: str, limit: int = 2000) -> str:
     """Truncate tool output without cutting an HTML/XML tag in half.
 
     Ollama's chatml template parses conversation content as XML; a tag sliced
@@ -3738,6 +3766,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     chat_error = None
     ollama_queue_wait_ms = 0.0
     action_required = _requires_pc_action(action_context)
+    if action_required:
+        system_prompt += PONYTAIL_GUIDE
     if (_is_cloud_model(req.model) and not action_required
             and not _is_website_build_request(action_context)):
         # Pure chat on a cloud model: no tool schemas at all, so a small model cannot
@@ -3832,6 +3862,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # All system-prompt additions are complete only here; build the final payload
     # now so language, concise-chat and website directives actually reach the model.
     messages = [{"role": "system", "content": system_prompt}] + history + [user_message]
+    token_totals = {"prompt": 0, "eval": 0}
 
     async with ollama_http_client() as client:
         for turn in range(max_turns):
@@ -3894,6 +3925,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         r_json = r.json()
                         msg = r_json.get("message", {})
                 messages.append(msg)
+                _add_token_stats(token_totals, r_json)
                 force_text_turn = False
 
                 tool_calls = msg.get("tool_calls") or []
@@ -4025,13 +4057,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             final_content += "\n\n" + question
                     logger.info("Request %s | execution_status=%s | recovery_turn=%s | tool_count=%d",
                                 request_id, execution_status, action_retry_used, len(tool_results))
-                    # Keep the existing message shape for older Android builds,
-                    # and add structured results for a richer client UI.
-                    result_text = "\n\n".join(
-                        f"### {item['tool']}\n```text\n{_safe_tool_excerpt(item['output'])}\n```"
-                        for item in tool_results
-                    )
-                    visible_content = final_content + ("\n\n## Tool output\n" + result_text if result_text else "")
+                    logger.info("Request %s | tokens prompt=%d output=%d turns=%d model=%s",
+                                request_id, token_totals["prompt"], token_totals["eval"],
+                                len(tool_results) + 1, active_model)
+                    # Tool details travel in `tool_results`; generating them again as
+                    # fenced text in the assistant answer wastes output tokens and the
+                    # Android client strips them before display anyway.
+                    visible_content = final_content
                     save_message_to_db(req.session_id, "assistant", visible_content)
                     return {
                         "request_id": request_id,
@@ -4544,6 +4576,12 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
             else:
                 content = (content + "\n\n" + change_summary).strip()
             result["message"] = {"role": "assistant", "content": content}
+        if _requires_pc_action(str(payload.get("prompt") or "")) and "Skipped:" not in result["assistant_text"]:
+            footer = _action_footer(str(result.get("execution_status") or ""),
+                                    result.get("tool_results") or [])
+            result["assistant_text"] = (result["assistant_text"] + "\n\n" + footer).strip()
+            result["message"] = {"role": "assistant",
+                                 "content": (result["message"]["content"] + "\n\n" + footer).strip()}
         _update_session_summary(str(payload.get("session_id") or ""), str(payload.get("prompt") or ""), result)
         _update_session_state(
             str(payload.get("session_id") or ""),
