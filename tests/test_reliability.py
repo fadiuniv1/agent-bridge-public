@@ -1264,6 +1264,16 @@ class RTLModelRoutingTests(unittest.TestCase):
 class TokenEfficiencyTests(unittest.TestCase):
     """Phase 1 token-savings guards."""
 
+    def test_env_flag_parsing(self):
+        with patch.dict(os.environ, {"AB_FLAG": "0"}):
+            self.assertFalse(server._env_flag("AB_FLAG"))
+        with patch.dict(os.environ, {"AB_FLAG": "off"}):
+            self.assertFalse(server._env_flag("AB_FLAG"))
+        with patch.dict(os.environ, {"AB_FLAG": "1"}):
+            self.assertTrue(server._env_flag("AB_FLAG"))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(server._env_flag("AB_FLAG"))
+
     def test_token_stats_accumulate_across_turns(self):
         totals = {"prompt": 0, "eval": 0}
         server._add_token_stats(totals, {"prompt_eval_count": 120, "eval_count": 30})
@@ -1284,10 +1294,13 @@ class TokenEfficiencyTests(unittest.TestCase):
         clean = server._action_footer("tools_invoked", [{"tool": "write_file", "exit_code": 0}])
         self.assertIn("no failed tool result", clean)
 
-    def test_action_guide_contains_skipped_and_risk(self):
-        self.assertIn("Skipped:", server.PONYTAIL_GUIDE)
-        self.assertIn("Risk:", server.PONYTAIL_GUIDE)
-        self.assertIn("Reuse", server.PONYTAIL_GUIDE)
+    def test_action_guide_is_short(self):
+        self.assertIn("reuse", server.PONYTAIL_GUIDE)
+        self.assertIn("smallest complete change", server.PONYTAIL_GUIDE)
+        self.assertLess(len(server.PONYTAIL_GUIDE), 220)
+        footer = server._action_footer("tools_invoked", [])
+        self.assertIn("Skipped:", footer)
+        self.assertIn("Risk:", footer)
 
 
 class CloudNormalizerTests(unittest.TestCase):

@@ -78,6 +78,16 @@ TAGS_LOCK = threading.Lock()
 HOME_DIR = os.getenv("HOME_DIR", os.path.expanduser("~"))
 
 # Compact, factual host context injected into every chat system prompt (~30 tokens).
+def _env_flag(name: str, default: bool = True) -> bool:
+    """Read a boolean feature flag from the environment (0/false/no/off = disabled)."""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
+
 HOST_CONTEXT = (
     f"Host facts: Ubuntu GNOME/Wayland, user {os.path.basename(HOME_DIR)}, shell bash, apt for packages, "
     f"Python venv at {HOME_DIR}/agent-bridge/venv. "
@@ -86,12 +96,8 @@ HOST_CONTEXT = (
 # Compact working-style guide (inspired by the MIT-licensed ponytail prompt, rewritten
 # for this bridge). Loaded only for action jobs so plain chat stays cheap.
 PONYTAIL_GUIDE = (
-    " Working style: read the code your change touches and list every caller, test and config it affects before editing. "
-    "Reuse what already exists in this codebase, then the standard library, then an installed dependency, before writing anything new. "
-    "Make the smallest complete change that works and leave one small test for real logic (branch, loop, parser, security, money). "
-    "Never cut validation at trust boundaries, error handling that prevents data loss, security, or accessibility/RTL. "
-    "Make the very LAST line of your final answer one short line in this exact form: Skipped: <what you intentionally left out> · Risk: <what the user must know>. "
-    "Write it after all other explanation and include it only once. "
+    " Action style: reuse existing code and the standard library, make the smallest complete change, "
+    "keep validation and security, and keep the final answer short. "
 )
 
 
@@ -2935,6 +2941,7 @@ def api_version():
         "python": sys.version.split()[0],
         "cloud_enabled": CLOUD_ENABLED,
         "auth_enabled": bool(BRIDGE_API_TOKEN),
+        "ponytail_guide_enabled": PONYTAIL_GUIDE_ENABLED,
     }
 
 
@@ -3766,7 +3773,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     chat_error = None
     ollama_queue_wait_ms = 0.0
     action_required = _requires_pc_action(action_context)
-    if action_required:
+    if action_required and PONYTAIL_GUIDE_ENABLED:
         system_prompt += PONYTAIL_GUIDE
     if (_is_cloud_model(req.model) and not action_required
             and not _is_website_build_request(action_context)):

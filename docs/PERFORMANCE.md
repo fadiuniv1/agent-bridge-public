@@ -56,3 +56,27 @@ directional, not a controlled benchmark. The chat case changed from `qwen3.5:4b`
 - Median wall time for a standard small website build under 120 s on this host.
 - `not_executed` website jobs return a clarifying question in under 60 s.
 - 95+ unit tests and 11/11 smoke checks stay green.
+
+## Ponytail guide A/B — controlled test (2026-11-29)
+
+Isolated bridge on `127.0.0.1:8082` (temp DB/logs), 3 samples per case, all jobs on
+`qwen3.5:4b`. Full data and per-job logs: `benchmarks/results/2026-11-29-ponytail-ab.md`.
+
+| Case | Mode | Prompt (last) | Output (last) | Wall s | Cumulative prompt | Cumulative output |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| File write | off | 1,366 | 34 | 34.6 | 3,919 | 120 |
+| File write | short | 1,394 | 35 | 54.7 | 4,005 | 118 |
+| File write | full | 1,508 | 25 | 51.6 | 4,347 | 108 |
+| Website | off | 1,624 | 78 | 107.3 | 6,628 | 307 |
+| Website | short | 1,646 | 52 | 94.9 | 5,710 | 252 |
+| Website | full | 1,806 | 48 | 114.0 | 8,456 | 320 |
+
+**Decision:** the original long guide was worse — cumulative prompt **+27.6%** on
+websites and output even rose 4%. The compressed guide (`PONYTAIL_GUIDE`, ~150 chars)
+kept the terse replies while **reducing cumulative website tokens 13.8%** and output
+**17.9%**, with roughly neutral file-write cost. The compressed guide is now the
+default; `PONYTAIL_GUIDE_ENABLED=0` remains available in the service environment and is
+reported by `GET /api/version` for future A/B tests.
+
+The `Skipped / Risk` line is generated deterministically server-side, so it does not
+depend on the model obeying a long prompt.
