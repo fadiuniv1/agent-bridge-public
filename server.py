@@ -2078,7 +2078,8 @@ def desktop_control(action: str, text: str = "", key: str = "", x: int = 0, y: i
                 choices.append(([sys.executable, native_x11_tools, output], 20))
         if env.get("DISPLAY") and not geometry and not (wayland and grim):
             message = "Screenshot skipped: X11/XWayland reports no valid screen size. Check that the desktop session has an active display; diagnostics include the geometry error."
-            logger.warning("Desktop screenshot preflight failed: %s", diag.get("display_geometry_error"))
+            logger.warning("Desktop screenshot preflight failed: %s",
+                           _redact(diag.get("display_geometry_error"))[:200])
             return {"error": message, "diagnostics": diag}
         if not wayland and shutil.which("gnome-screenshot"):
             choices.append(([shutil.which("gnome-screenshot"), "--file", output], 8))
@@ -2136,7 +2137,8 @@ def desktop_control(action: str, text: str = "", key: str = "", x: int = 0, y: i
         return {"error": "Action must be screenshot, type, key, or click."}
     result = _run_argv(argv, timeout=15, env=env)
     if result.get("exit_code") != 0:
-        logger.error("Desktop input action failed: %s | %s", action, result.get("stderr", ""))
+        logger.error("Desktop input action failed: %s | %s", action,
+                         _redact(result.get("stderr", ""))[:300])
     else:
         logger.info("Desktop input action completed: %s", action)
     return {"status": "ok" if result.get("exit_code") == 0 else "failed", **result}
@@ -2801,6 +2803,11 @@ def _looks_like_json_tool_call(text: str) -> bool:
         return False
     return bool(re.search(r"```json\s*\{[^{}]*\"name\"\s*:", value, re.S)
                 or re.match(r"^\s*\{[^{}]*\"name\"\s*:.*\"arguments\"", value, re.S))
+
+
+def _model_supports_tools(model: str) -> bool:
+    """gemma3:4b is used for fluent RTL chat but Ollama rejects tool schemas for it."""
+    return str(model or "") != _RTL_LOCAL_MODEL
 
 
 def _select_task_model(requested: str, available: list[str], agent_role: str = "auto") -> str:
@@ -3930,6 +3937,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "question briefly and accurately. Do not call tools for chat questions."
         )
     action_retry_used = False
+    cloud_fallback_used = False
 
     async def start_chat_software_task(args: dict):
         try:
@@ -3993,6 +4001,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "Keep file paths, tool names and code identifiers verbatim."
         )
     active_model = effective_model
+    if not _model_supports_tools(active_model):
+        request_tools = []
     logger.info("Request %s | Model routing: %s (fast_path=%s, action_required=%s)",
                 request_id, active_model, is_fast_path, action_required)
 
@@ -4036,6 +4046,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     if _is_cloud_model(active_model):
                         msg, cloud_stats, cloud_error = await _post_cloud_chat(client, ollama_payload)
                         if cloud_error:
+                            lowered = cloud_error.lower()
+                            if (not cloud_fallback_used and
+                                    ("429" in lowered or "rate limit" in lowered)):
+                                cloud_fallback_used = True
+                                logger.warning("Cloud rate limited; falling back to local qwen3.5:4b")
+                                active_model = "qwen3.5:4b"
+                                is_fast_path = False
+                                continue
                             chat_error = cloud_error
                             logger.error(chat_error)
                             break

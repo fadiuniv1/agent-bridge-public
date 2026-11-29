@@ -58,3 +58,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server unchanged
 - Pushed: app be6c1c4
 - Deferred: Tailscale timeouts themselves are environmental
+
+## 2026-11-30 01:40 — nightly QA pass
+- Reviewed commits: app abdd487 / server 47f5d0f
+- Log patterns: Ollama 400 "gemma3:4b does not support tools" (RTL model sent tool schemas); cloud 429 rate limits; two host-only log-redaction lines missing from public clone
+- Fixes: gemma3:4b now gets no tool schemas; cloud 429 falls back to local qwen3.5:4b once; host redactions synced to public clone
+- Verification: server 99/99 tests + smoke 11/11 + health/integrity ok (a first attempt broke chat with an undefined variable and was corrected before push)
+- Pushed: server <pending>
+- Deferred: cloud free-tier rate limits remain; fallback covers chat only
