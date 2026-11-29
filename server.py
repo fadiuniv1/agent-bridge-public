@@ -47,6 +47,34 @@ logging.basicConfig(
 )
 logger = logging.getLogger("agent-bridge")
 
+_URL_RE = re.compile(r"https?://[^\s\"']+")
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+
+
+def _redact(text) -> str:
+    """Strip URLs and bare IPs from anything written to the log."""
+    value = _URL_RE.sub("<url>", str(text or ""))
+    return _IP_RE.sub("<ip>", value)
+
+
+class _RedactFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            if isinstance(record.msg, str):
+                record.msg = _redact(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(_redact(a) if isinstance(a, str) else a for a in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {k: (_redact(v) if isinstance(v, str) else v)
+                               for k, v in record.args.items()}
+        except Exception:
+            pass
+        return True
+
+
+for _logger_name in ("httpx", "httpcore", "uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_logger_name).addFilter(_RedactFilter())
+
 app = FastAPI(title="Remote AI System Bridge (Multi-Session Async)")
 
 TAILSCALE_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))

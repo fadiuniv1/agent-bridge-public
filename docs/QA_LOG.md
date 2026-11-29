@@ -26,3 +26,11 @@ repeat the same audit.
 - Verification: app 43/43 tests; server unchanged (98/98 + smoke 11/11)
 - Pushed: app <pending>; server none
 - Deferred: underlying timeouts are Tailscale/network; app reconnect UX already handles them
+
+## 2026-11-29 19:30 — focus: both (IP leak cleanup)
+- Reviewed commits: none since last manual entry
+- Log patterns: server httpx/uvicorn logs contained the real Tailscale IP; app monitors logged full throwables with the bridge URL/IP
+- Fixes: redaction filter on httpx/httpcore/uvicorn logs; model/error logs sanitised; app monitor workers log one-line exception class only
+- Verification: server 98/98 tests + smoke 11/11; app 43/43 + debug APK; new logs show 0 real-IP hits and 0 logging errors
+- Pushed: app <pending>; server <pending>
+- Deferred: device was unavailable for an adb install/verification of the new APK
