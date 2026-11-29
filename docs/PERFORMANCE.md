@@ -103,3 +103,26 @@ per-job token log cross-checks. Full numbers: `benchmarks/results/2026-11-29-sch
 No failed tools in either mode, and neither full-mode job falsely claimed completion.
 **Decision:** keep compact schemas and default them **on**; `MINIMAL_TOOL_SCHEMAS_ENABLED=0`
 restores verbose schemas, and `GET /api/version` reports the active state.
+
+## Tool-result history compaction A/B (2026-11-29)
+
+Stored session history was already compact; the remaining waste was **within a job**:
+every tool result was re-sent in full on every subsequent model turn. With
+`TOOL_RESULT_COMPACTION_ENABLED=1`, older tool messages keep their `tool_name` and
+`tool_call_id` but their output is reduced to a one-line summary; the newest two tool
+results stay full, and full output remains in `tool_results`/DB/client cards.
+
+Isolated A/B with compact schemas also enabled: 3 samples per case (1 for slow full
+mode), pinned `qwen3.5:4b`, per-job token log cross-checks. Full numbers:
+`benchmarks/results/2026-11-29-tool-result-ab.md`.
+
+| Case | Cumulative prompt | Cumulative output | Failed tools |
+| :--- | ---: | ---: | ---: |
+| Chat | 0% | +20% (noise, ~7 tokens) | 0 → 0 |
+| File write | 0% | 0% | 0 → 0 |
+| Website | **−7.0%** | +2.3% | 0 → 0 |
+| Full mode | 0% | −11.2% | 0 → 0 |
+
+No failed tools and no false success in either mode. **Decision:** keep and default on —
+the multi-turn website case benefits and no case regresses materially.
+`TOOL_RESULT_COMPACTION_ENABLED=0` restores the old behavior; `GET /api/version` reports it.

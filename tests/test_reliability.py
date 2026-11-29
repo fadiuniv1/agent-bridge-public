@@ -1265,6 +1265,24 @@ class RTLModelRoutingTests(unittest.TestCase):
 class TokenEfficiencyTests(unittest.TestCase):
     """Phase 1 token-savings guards."""
 
+    def test_tool_result_history_compaction(self):
+        messages = [
+            {"role": "user", "content": "do the work"},
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_name": "read_file", "tool_call_id": "c1",
+             "content": "line one\n" + "x" * 3000},
+            {"role": "assistant", "tool_calls": [{"id": "c2"}]},
+            {"role": "tool", "tool_name": "write_file", "tool_call_id": "c2",
+             "content": "wrote 100 chars\n" + "y" * 3000},
+        ]
+        compact = server._compact_tool_history(messages, keep_recent=1)
+        self.assertEqual(compact[0], messages[0])
+        self.assertIn("[tool output compacted]", compact[2]["content"])
+        self.assertLess(len(compact[2]["content"]), 250)
+        self.assertEqual(compact[2]["tool_call_id"], "c1")
+        self.assertEqual(compact[4], messages[4])
+        self.assertEqual(len(messages[2]["content"]), 3000 + len("line one\n"))
+
     def test_compact_tool_schemas_keep_structure_and_shrink(self):
         full = server._select_tools_impl("Write a file", "full")
         with patch.object(server, "MINIMAL_TOOL_SCHEMAS_ENABLED", True):

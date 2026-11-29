@@ -89,6 +89,8 @@ def _env_flag(name: str, default: bool = True) -> bool:
 PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
 # Enabled by default after the 2026-11-29 A/B; set to 0 to restore verbose schemas.
 MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
+# Enabled after the 2026-11-29 A/B; set to 0 to keep every tool result in full.
+TOOL_RESULT_COMPACTION_ENABLED = _env_flag("TOOL_RESULT_COMPACTION_ENABLED", True)
 
 HOST_CONTEXT = (
     f"Host facts: Ubuntu GNOME/Wayland, user {os.path.basename(HOME_DIR)}, shell bash, apt for packages, "
@@ -112,6 +114,31 @@ def _action_footer(execution_status: str, tool_results: list) -> str:
     risk = ("one or more tool results failed; review them below"
             if failed else "no failed tool result observed")
     return f"Skipped: {skipped} · Risk: {risk}"
+
+
+def _compact_tool_history(messages: list, keep_recent: int = 2, limit: int = 200) -> list:
+    """Return a shallow copy with only the newest tool results kept in full.
+
+    Older tool messages keep their name/id (Ollama needs them for tool_call_id
+    correlation) but their output is reduced to a one-line summary. The full
+    output is still available in tool_results and in the client's tool cards.
+    """
+    tool_indices = [i for i, m in enumerate(messages or [])
+                    if isinstance(m, dict) and m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent:
+        return messages
+    older = set(tool_indices[:-keep_recent])
+    out = []
+    for i, message in enumerate(messages):
+        if i not in older:
+            out.append(message)
+            continue
+        clone = dict(message)
+        text = str(clone.get("content") or "").strip()
+        first = text.splitlines()[0] if text else ""
+        clone["content"] = (first[:limit].rstrip() + " [tool output compacted]") if first else "[tool output compacted]"
+        out.append(clone)
+    return out
 
 
 def _add_token_stats(totals: dict, r_json: dict) -> None:
@@ -3020,6 +3047,7 @@ def api_version():
         "auth_enabled": bool(BRIDGE_API_TOKEN),
         "ponytail_guide_enabled": PONYTAIL_GUIDE_ENABLED,
         "minimal_tool_schemas_enabled": MINIMAL_TOOL_SCHEMAS_ENABLED,
+        "tool_result_compaction_enabled": TOOL_RESULT_COMPACTION_ENABLED,
     }
 
 
@@ -3955,7 +3983,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 queued_at = time.monotonic()
                 ollama_payload = {
                     "model": active_model,
-                    "messages": messages,
+                    "messages": _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages,
                     "tools": [] if force_text_turn else request_tools,
                     "stream": bool(stream_request_id),
                     "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
