@@ -34,3 +34,11 @@ repeat the same audit.
 - Verification: server 98/98 tests + smoke 11/11; app 43/43 + debug APK; new logs show 0 real-IP hits and 0 logging errors
 - Pushed: app <pending>; server <pending>
 - Deferred: device was unavailable for an adb install/verification of the new APK
+
+## 2026-11-29 20:07 — device verification
+- Reviewed commits: app 027607e / server 0ccde27
+- Log patterns: 0 IP hits and 0 stack traces in new app logcat; SoftwareTaskMonitor warnings are one-line with exception class only
+- Fixes: none (verification only)
+- Verification: debug APK installed successfully on JNGYUOHU49N7D6JV; app launched; 43/43 + 98/98 + smoke 11/11 still green
+- Pushed: none
+- Deferred: underlying Tailscale timeouts remain environmental; reconnect UX already handles them
