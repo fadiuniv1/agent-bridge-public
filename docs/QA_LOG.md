@@ -18,3 +18,11 @@ Format:
 
 The QA agent reads the last three entries before each run so fresh sub-agents do not
 repeat the same audit.
+
+## 2026-11-29 16:45 — focus: app (manual log check)
+- Reviewed commits: none since last automated run
+- Log patterns: SoftwareTaskMonitor emitted repeated SocketTimeoutException stack traces containing the bridge IP during Tailscale dropouts (~10s retries)
+- Fixes: SoftwareTaskCompletionWorker now logs one line with exception class and retry delay, no throwable/IP
+- Verification: app 43/43 tests; server unchanged (98/98 + smoke 11/11)
+- Pushed: app <pending>; server none
+- Deferred: underlying timeouts are Tailscale/network; app reconnect UX already handles them
