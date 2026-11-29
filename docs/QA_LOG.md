@@ -50,3 +50,11 @@ repeat the same audit.
 - Verification: server 98/98 tests + smoke 11/11; service restarted and /api/tags + /api/health produced only <ip>/<url> placeholders
 - Pushed: server <pending>
 - Deferred: older log lines still contain pre-fix IPs until the log rotates
+
+## 2026-11-29 22:10 — app connection errors / automation pause
+- Reviewed commits: app be6c1c4 / server 48530e7
+- Log patterns: phone showed repeated SoftwareTaskMonitor SocketTimeoutException warnings for old/finished tasks at 30s backoff; QA sub-agent hit free usage limit
+- Fixes: restore only re-enqueues monitors for active tasks, cancels monitors for stale/finished/unreachable tasks, stops a worker after 3 connection failures, and resumes task restore on reconnect. Hourly QA automation paused to stop usage-limit errors.
+- Verification: app 43/43 tests + debug APK; server unchanged
+- Pushed: app be6c1c4
+- Deferred: Tailscale timeouts themselves are environmental
