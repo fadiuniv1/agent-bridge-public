@@ -57,16 +57,25 @@ def _redact(text) -> str:
     return _IP_RE.sub("<ip>", value)
 
 
+def _redact_arg(value):
+    """Redact string-like args while preserving numeric args for %d formatting."""
+    if isinstance(value, str):
+        return _redact(value)
+    text = str(value)
+    if "://" in text or _IP_RE.search(text):
+        return _redact(text)
+    return value
+
+
 class _RedactFilter(logging.Filter):
     def filter(self, record):
         try:
             if isinstance(record.msg, str):
                 record.msg = _redact(record.msg)
             if isinstance(record.args, tuple):
-                record.args = tuple(_redact(a) if isinstance(a, str) else a for a in record.args)
+                record.args = tuple(_redact_arg(a) for a in record.args)
             elif isinstance(record.args, dict):
-                record.args = {k: (_redact(v) if isinstance(v, str) else v)
-                               for k, v in record.args.items()}
+                record.args = {k: _redact_arg(v) for k, v in record.args.items()}
         except Exception:
             pass
         return True

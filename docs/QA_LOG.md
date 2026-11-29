@@ -42,3 +42,11 @@ repeat the same audit.
 - Verification: debug APK installed successfully on JNGYUOHU49N7D6JV; app launched; 43/43 + 98/98 + smoke 11/11 still green
 - Pushed: none
 - Deferred: underlying Tailscale timeouts remain environmental; reconnect UX already handles them
+
+## 2026-11-29 20:25 — log recheck (final)
+- Reviewed commits: server pending / app 027607e
+- Log patterns: 0 real IPs and 0 logging errors from the current uvicorn process; httpx/uvicorn args redacted while numeric args preserved
+- Fixes: type-safe arg redaction in the log filter; previous attempt broke %d formatting with uvicorn access logs
+- Verification: server 98/98 tests + smoke 11/11; service restarted and /api/tags + /api/health produced only <ip>/<url> placeholders
+- Pushed: server <pending>
+- Deferred: older log lines still contain pre-fix IPs until the log rotates
