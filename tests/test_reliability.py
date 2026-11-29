@@ -5,6 +5,7 @@ test and initialized with ``server.init_db``) and isolated directories, so no
 test touches the production database or real system state.
 """
 import asyncio
+import json
 import os
 import sqlite3
 import sys
@@ -1263,6 +1264,19 @@ class RTLModelRoutingTests(unittest.TestCase):
 
 class TokenEfficiencyTests(unittest.TestCase):
     """Phase 1 token-savings guards."""
+
+    def test_compact_tool_schemas_keep_structure_and_shrink(self):
+        full = server._select_tools_impl("Write a file", "full")
+        with patch.object(server, "MINIMAL_TOOL_SCHEMAS_ENABLED", True):
+            compact = server.select_tools("Write a file", "full")
+        self.assertEqual([t["function"]["name"] for t in compact],
+                         [t["function"]["name"] for t in full])
+        for before, after in zip(full, compact):
+            self.assertEqual(before["function"]["parameters"].get("required"),
+                             after["function"]["parameters"].get("required"))
+        before_chars = sum(len(json.dumps(t)) for t in full)
+        after_chars = sum(len(json.dumps(t)) for t in compact)
+        self.assertLess(after_chars, before_chars * 0.75)
 
     def test_env_flag_parsing(self):
         with patch.dict(os.environ, {"AB_FLAG": "0"}):

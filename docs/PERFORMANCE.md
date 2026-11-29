@@ -80,3 +80,26 @@ reported by `GET /api/version` for future A/B tests.
 
 The `Skipped / Risk` line is generated deterministically server-side, so it does not
 depend on the model obeying a long prompt.
+
+## Tool-schema compaction A/B (2026-11-29)
+
+`select_tools` already narrows tools by intent, so the target was schema **verbosity**,
+not tool count. Full mode sent 20 schemas totaling ~10,350 chars (~2,600 tokens) per
+turn; direct action sent 4 schemas (~2,510 chars). `MINIMAL_TOOL_SCHEMAS_ENABLED=1`
+keeps every tool name, parameter name, type and `required` list, but shortens tool
+descriptions and drops parameter prose. Result: full mode ~7,206 chars (−30%),
+direct action ~1,600 chars (−36%).
+
+Isolated A/B: 3 samples per case (1 for the slow full-mode case), pinned `qwen3.5:4b`,
+per-job token log cross-checks. Full numbers: `benchmarks/results/2026-11-29-schema-ab.md`.
+
+| Case | Cumulative prompt | Cumulative output |
+| :--- | ---: | ---: |
+| Chat | −18.7% | +14.9% |
+| File write | −17.8% | −0.6% |
+| Website | −16.6% | +12.1% |
+| Full mode | **−50.8%** | −13.8% |
+
+No failed tools in either mode, and neither full-mode job falsely claimed completion.
+**Decision:** keep compact schemas and default them **on**; `MINIMAL_TOOL_SCHEMAS_ENABLED=0`
+restores verbose schemas, and `GET /api/version` reports the active state.

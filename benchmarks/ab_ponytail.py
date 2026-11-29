@@ -23,8 +23,9 @@ CASES = [
     ("chat", CHAT_PROMPT, "direct"),
     ("file_write", "Write the text 'hello' to /home/snow/Desktop/ab-bench/note.txt and verify it", "direct"),
     ("website", "Create a tiny static HTML page with a heading in /home/snow/Desktop/ab-bench/site and verify it", "direct"),
+    ("full_mode", "Write a short README to /home/snow/Desktop/ab-bench/README.md and verify it", "full"),
 ]
-SAMPLES = 3
+SAMPLES_BY_CASE = {"chat": 3, "file_write": 3, "website": 3, "full_mode": 1}
 MODEL = "qwen3.5:4b"
 
 def post(path, body):
@@ -41,7 +42,7 @@ version = get("/api/version")
 mode = "on" if version.get("ponytail_guide_enabled") else "off"
 rows = []
 for case, prompt, tool_mode in CASES:
-    for sample in range(1, SAMPLES + 1):
+    for sample in range(1, SAMPLES_BY_CASE[case] + 1):
         started = time.time()
         ack = post("/api/chat/jobs", {
             "session_id": "ab-%s-%s-%s" % (mode, case, uuid4().hex[:8]),
@@ -49,7 +50,7 @@ for case, prompt, tool_mode in CASES:
         })
         rid = ack["request_id"]
         status = {}
-        for _ in range(300):
+        for _ in range(900):
             status = get("/api/chat/jobs/" + rid)
             if status.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                 break

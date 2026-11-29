@@ -87,6 +87,8 @@ def _env_flag(name: str, default: bool = True) -> bool:
 
 
 PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
+# Enabled by default after the 2026-11-29 A/B; set to 0 to restore verbose schemas.
+MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
 
 HOST_CONTEXT = (
     f"Host facts: Ubuntu GNOME/Wayland, user {os.path.basename(HOME_DIR)}, shell bash, apt for packages, "
@@ -2332,6 +2334,12 @@ TOOLS = [
 ]
 
 TOOL_BY_NAME = {tool["function"]["name"]: tool for tool in TOOLS}
+def select_tools(prompt: str, mode: str = "full") -> list:
+    """Select tool schemas, optionally compacting prose to save input tokens."""
+    tools = _select_tools_impl(prompt, mode)
+    return _compact_tools(tools) if MINIMAL_TOOL_SCHEMAS_ENABLED else tools
+
+
 SOFTWARE_TASK_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {
     "read_file", "list_files", "write_file", "transfer_file", "run_command", "start_background_command",
     "web_search", "fetch_url", "get_system_status", "list_processes", "manage_packages", "research",
@@ -2488,7 +2496,76 @@ DIRECT_TOOL_NAMES = [
 ]
 
 
-def select_tools(prompt: str, mode: str = "full") -> list:
+COMPACT_TOOL_DESCRIPTIONS = {
+    "research": "Research current facts, package metadata, or fetch a README. Returns source URLs.",
+    "write_file": "Create/overwrite a file at an absolute path. as_root forces sudo; confirm is required for privileged writes.",
+    "transfer_file": "Copy or move a file/directory; refuses overwrite. Privileged transfers need confirm.",
+    "read_file": "Read a text file at an absolute path. as_root forces sudo.",
+    "list_files": "List files in an absolute directory; skips virtual mounts and caps output.",
+    "run_command": "Run a Bash command as the logged-in user. Privileged use is allowlisted via manage_packages/manage_service.",
+    "fetch_url": "Fetch bounded web page or API documentation content.",
+    "web_search": "Search the web; return titles, URLs and snippets.",
+    "get_system_status": "Get uptime, memory, and root disk usage.",
+    "list_processes": "List the top 25 processes by CPU usage.",
+    "manage_process": "List processes or signal one owned process. Termination requires confirm.",
+    "network_diagnostics": "Read IPs, routes, Tailscale status and network health (read-only).",
+    "start_background_command": "Start a long command as a cancellable job; returns job_id; idempotency_key dedupes retries.",
+    "start_software_task": "Queue durable multi-step software work with acceptance criteria and verification. Returns task_id, not completion.",
+    "manage_service": "Inspect or control a systemd service. Stop/restart require confirm when requested.",
+    "manage_packages": "Search apt packages or run install/remove/update/upgrade as a cancellable job. Removal requires confirm.",
+    "manage_schedule": "List, create or cancel user systemd timers.",
+    "launch_application": "Launch a desktop app by ID or open a file/URL with its default application.",
+    "list_applications": "Find installed graphical application IDs by name.",
+    "desktop_control": "Screenshot or type/click/press a key in the logged-in user's desktop session (X11/xdotool).",
+}
+
+
+def _shorten_description(text: str, limit: int = 100) -> str:
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    first = value.split(".", 1)[0].strip()
+    result = first if first else value
+    if len(result) > limit:
+        result = result[:limit].rstrip() + "..."
+    return result
+
+
+def _compact_property(prop: dict) -> dict:
+    """Keep types/enums/items/required intact; drop prose parameter descriptions.
+
+    Critical constraints (confirm/as_root/absolute paths) are kept in the compact
+    top-level tool description, so the model still sees them.
+    """
+    out = {}
+    for key, value in prop.items():
+        if key == "description":
+            continue
+        if key == "items" and isinstance(value, dict):
+            out[key] = _compact_property(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _compact_tools(tools: list) -> list:
+    """Return shallow copies with short descriptions for the model prompt only."""
+    compacted = []
+    for tool in tools or []:
+        clone = json.loads(json.dumps(tool))
+        fn = clone.get("function") or {}
+        name = fn.get("name") or ""
+        if name in COMPACT_TOOL_DESCRIPTIONS:
+            fn["description"] = COMPACT_TOOL_DESCRIPTIONS[name]
+        params = fn.get("parameters") or {}
+        for prop_name, prop in (params.get("properties") or {}).items():
+            if isinstance(prop, dict):
+                params["properties"][prop_name] = _compact_property(prop)
+        compacted.append(clone)
+    return compacted
+
+
+def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     """Send only relevant schemas to Ollama to reduce prompt evaluation time."""
     if mode == "full":
         return TOOLS
@@ -2942,6 +3019,7 @@ def api_version():
         "cloud_enabled": CLOUD_ENABLED,
         "auth_enabled": bool(BRIDGE_API_TOKEN),
         "ponytail_guide_enabled": PONYTAIL_GUIDE_ENABLED,
+        "minimal_tool_schemas_enabled": MINIMAL_TOOL_SCHEMAS_ENABLED,
     }
 
 
