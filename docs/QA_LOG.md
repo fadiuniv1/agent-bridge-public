@@ -130,3 +130,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server <pending>
 - Deferred: device verification
+
+## 2026-11-30 06:00 — nightly QA pass 10
+- Reviewed commits: app 55c5082 / server adabea0
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: startup cleanup now prunes terminal chat requests and their events older than the job-history window, with a unit test
+- Verification: server 102/102 tests + smoke 11/11 + health/integrity ok; app 43/43 unchanged
+- Pushed: server <pending>
+- Deferred: device verification; app untouched this pass
