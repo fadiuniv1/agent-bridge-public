@@ -90,3 +90,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server QA log only
 - Deferred: remaining hardcoded strings in secondary dialogs; device-side verification
+
+## 2026-11-30 03:22 — nightly QA pass 5
+- Reviewed commits: app 1c01ea8 / server aaf95bb
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: localized agent-notes and system-stats dialogs (11 new keys per locale)
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server QA log only
+- Deferred: remaining hardcoded strings in secondary dialogs; device verification
