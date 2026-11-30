@@ -86,6 +86,29 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
+class QueueClearTests(IsolatedDatabaseTestCase):
+    async def test_requires_confirmation_and_cancels_active_items(self):
+        now = self._now()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,updated_at,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("queued-one", "q-key", "s", "h", "{}", "queued", now, now),
+            )
+            conn.commit()
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            denied = await client.post("/api/queue/clear")
+            self.assertEqual(denied.status_code, 409)
+            done = await client.post("/api/queue/clear?confirm=true")
+            self.assertEqual(done.status_code, 200)
+            self.assertGreaterEqual(done.json()["cleared"]["chat_jobs"], 1)
+        with self._db() as conn:
+            status = conn.execute(
+                "SELECT status FROM chat_requests WHERE request_id='queued-one'").fetchone()[0]
+        self.assertEqual(status, "cancelled")
+
+
 class ChatCleanupTests(IsolatedDatabaseTestCase):
     def test_prunes_old_terminal_chat_requests(self):
         old_id, fresh_id = "old-request", "fresh-request"

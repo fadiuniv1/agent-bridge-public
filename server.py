@@ -3316,6 +3316,40 @@ async def cancel_job_endpoint(job_id: str):
     return {"job": get_job(job_id), "cancelled": True}
 
 
+@app.post("/api/queue/clear")
+async def clear_queue(confirm: bool = False):
+    """Cancel every queued/running job and task. Requires explicit confirmation."""
+    if not confirm:
+        raise HTTPException(status_code=409, detail="Set confirm=true to clear the queue.")
+    counts = {"tasks": 0, "chat_jobs": 0, "jobs": 0}
+    with _db() as conn:
+        task_ids = [row[0] for row in conn.execute(
+            "SELECT task_id FROM software_tasks WHERE status IN ('queued','running','paused')")]
+        chat_ids = [row[0] for row in conn.execute(
+            "SELECT request_id FROM chat_requests WHERE status IN ('queued','running')")]
+        job_ids = [row[0] for row in conn.execute(
+            "SELECT job_id FROM jobs WHERE status IN ('queued','running')")]
+    for task_id in task_ids:
+        try:
+            result = await cancel_software_task(task_id)
+            counts["tasks"] += int(bool(result.get("cancelled")))
+        except Exception as exc:
+            logger.warning("Queue clear could not cancel task %s: %s", task_id, exc)
+    for request_id in chat_ids:
+        try:
+            result = await cancel_chat_request(request_id)
+            counts["chat_jobs"] += int(bool(result.get("cancelled")))
+        except Exception as exc:
+            logger.warning("Queue clear could not cancel chat job %s: %s", request_id, exc)
+    for job_id in job_ids:
+        try:
+            result = await cancel_job_endpoint(job_id)
+            counts["jobs"] += int(bool(result.get("cancelled")))
+        except Exception as exc:
+            logger.warning("Queue clear could not cancel job %s: %s", job_id, exc)
+    return {"cleared": counts}
+
+
 class ServiceReq(BaseModel):
     name: str
     action: str = "status"
