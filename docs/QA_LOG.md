@@ -201,3 +201,17 @@ repeat the same audit.
 - Fixes: extracted pure outcome helpers into outcomes.py; SIGKILL fallback, Windows venv path guard, guard ordering; test fixtures made path-separator agnostic; xdg-open test marked Linux-only; temp cleanup tolerant on Windows
 - Verification: app 43/43 tests + debug APK; server 123/123 tests + smoke 11/11 + health/integrity; py_compile clean
 - Pushed: app <unchanged>; server <pending>
+
+## 2026-11-30 21:45 — final plan complete (Phases 1-6)
+- Reviewed commits: app ca6209b / server 77abff2
+- Log patterns: no new server errors after Phase 5 CI fixes; Windows CI issues were genuine cross-OS bugs, now fixed
+- Delivered:
+  - Phase 1: confirmed queue-clear API and app Clear Queue action
+  - Phase 2: sequential J-/T-/B- IDs, prompt_class and outcome metadata with backfill
+  - Phase 3: two forced mutation-recovery turns plus automatic website-task fallback
+  - Phase 4: gemma stays tool-free RTL chat; tool work pinned to qwen3.5:4b with RTL guidance; research documented
+  - Phase 5: platform_adapters.py, install.ps1, install-mac.sh, generic path redaction, cross-OS CI matrix
+  - Phase 6: pure outcome helpers extracted into outcomes.py; readability cleanup
+- Verification: app 43/43 tests + debug APK; server 123/123 tests; smoke 11/11; health + DB integrity ok; CI green on ubuntu-latest, windows-latest and macos-latest; runtime/public clones identical
+- Security: no key files in source; Groq key remains host-only root systemd drop-in; both public repos keep secret scanning, push protection, branch protection and private vulnerability reporting
+- Deferred: deeper server.py module split (chat_engine/task_engine/api_routes) and the optional gemma-tools 20-task A/B (no tool-capable Gemma variant installed locally)
