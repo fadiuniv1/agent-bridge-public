@@ -126,3 +126,29 @@ mode), pinned `qwen3.5:4b`, per-job token log cross-checks. Full numbers:
 No failed tools and no false success in either mode. **Decision:** keep and default on —
 the multi-turn website case benefits and no case regresses materially.
 `TOOL_RESULT_COMPACTION_ENABLED=0` restores the old behavior; `GET /api/version` reports it.
+
+
+## Gemma tool-calling policy (2026-11-30)
+
+Research: Google's Gemma documentation confirms tool calling exists in the Gemma
+family (FunctionGemma / Gemma 4), but the locally installed `gemma3:4b` Ollama
+Modelfile uses a chat-only template: `<start_of_turn>user` /
+`<start_of_turn>model`, with no `{{ .Tools }}` section. Ollama therefore rejects
+tool schemas with `400 ... gemma3:4b does not support tools`.
+
+Available local models: `gemma3:4b`, `qwen3.5:4b`, `llama3.2:3b`,
+`qwen2.5-coder:1.5b`. No FunctionGemma or Gemma 4 variant is installed, so the
+bounded gemma-tools experiment was **not run** — pulling a new model would make
+the comparison environment-dependent, and a custom template only fixes the
+protocol, not the model's ability to call tools reliably.
+
+**Decision:**
+- Plain `gemma3:4b` stays chat-only (`_model_supports_tools` strips its tool
+  schemas). Used for fluent RTL chat with no action requested.
+- All tool work (chat actions, background jobs, software tasks) uses
+  `qwen3.5:4b`; `_select_task_model` promotes an explicit gemma request to qwen.
+- RTL tool work gets an extra system instruction: fluent Hebrew/Arabic for the
+  user-facing answer, while tool names, paths, commands and identifiers stay
+  exactly as provided (left-to-right).
+- Revisit only if a tool-capable Gemma variant is installed locally and a 20-task
+  A/B shows accuracy at least equal to `qwen3.5:4b`.

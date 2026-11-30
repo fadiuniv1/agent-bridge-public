@@ -86,6 +86,38 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
+class ToolModelPolicyTests(unittest.TestCase):
+    def test_gemma_never_receives_tools(self):
+        self.assertFalse(server._model_supports_tools("gemma3:4b"))
+        self.assertTrue(server._model_supports_tools("qwen3.5:4b"))
+        self.assertTrue(server._model_supports_tools("qwen2.5-coder:1.5b"))
+
+    def test_rtl_action_routes_to_tool_model(self):
+        available = ["gemma3:4b", "qwen3.5:4b"]
+        model, fast = server.select_chat_model(
+            "auto", "בנה אתר עם טופס", True, [], available, language="he")
+        self.assertEqual(model, "qwen3.5:4b")
+        self.assertFalse(fast)
+        chat_model, chat_fast = server.select_chat_model(
+            "auto", "מה זה טיילסקייל?", False, [], available, language="he")
+        self.assertEqual(chat_model, "gemma3:4b")
+        self.assertFalse(chat_fast)
+
+    def test_rtl_tool_instruction(self):
+        he = server._rtl_tool_instruction("he")
+        self.assertIn("Hebrew", he)
+        self.assertIn("right-to-left", he)
+        self.assertIn("left-to-right", he)
+        ar = server._rtl_tool_instruction("ar")
+        self.assertIn("Arabic", ar)
+        self.assertEqual(server._rtl_tool_instruction("en"), "")
+
+    def test_task_model_promotes_gemma_to_qwen(self):
+        model = server._select_task_model(
+            "gemma3:4b", ["gemma3:4b", "qwen3.5:4b"])
+        self.assertEqual(model, "qwen3.5:4b")
+
+
 class WebsiteRecoveryTests(unittest.TestCase):
     def test_first_recovery_turn_asks_for_a_change(self):
         msg = server._mutation_recovery_message(1, "direct")

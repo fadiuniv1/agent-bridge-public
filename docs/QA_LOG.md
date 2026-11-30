@@ -178,3 +178,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 110/110 tests + smoke 11/11 + health/integrity; service active after restart
 - Pushed: app <unchanged>; server <pending>
 - Deferred: Phase 4 gemma policy, Phase 5 cross-OS, Phase 6 refactor
+
+## 2026-11-30 20:30 — final plan Phase 4: gemma tool policy
+- Reviewed commits: app a2b8e38 / server 7f7a6ba
+- Log patterns: no new server errors; gemma Modelfile confirmed chat-only, Ollama rejects its tools
+- Fixes: gemma stays tool-free for RTL chat; all tool work pinned to qwen3.5:4b; strengthened RTL guidance for Hebrew/Arabic tool answers; research decision recorded in docs/PERFORMANCE.md
+- Verification: app 43/43 tests + debug APK (unchanged); server 114/114 tests + smoke 11/11 + health/integrity; bounded gemma experiment skipped (no tool-capable variant installed)
+- Pushed: app <unchanged>; server <pending>
+- Deferred: Phase 5 cross-OS, Phase 6 refactor

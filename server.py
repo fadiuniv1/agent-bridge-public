@@ -2881,6 +2881,25 @@ _RTL_LOCAL_MODEL = "gemma3:4b"
 _RTL_LANGUAGE_CODES = {"he", "iw", "ar"}
 
 
+def _rtl_tool_instruction(language: str) -> str:
+    """Extra guidance for RTL tool work routed to the tool-capable model.
+
+    Plain gemma3:4b stays chat-only; tool work uses qwen3.5:4b. Keep tool
+    arguments and identifiers left-to-right while the user-facing answer is
+    fluent Hebrew or Arabic.
+    """
+    code = str(language or "").strip().lower()[:2]
+    if code not in _RTL_LANGUAGE_CODES:
+        return ""
+    name = "Arabic" if code == "ar" else "Hebrew"
+    return (
+        f" Reply to the user in fluent, natural {name} with correct right-to-left text. "
+        f"Keep tool names, file paths, commands, identifiers and code exactly as provided "
+        f"(left-to-right) inside tool calls; only the user-facing explanation is in {name}. "
+        f"Do not mix languages or translate identifiers."
+    )
+
+
 def select_chat_model(requested: str, prompt: str, action_required: bool, images: list,
                       available: list[str], simple_code: bool = False,
                       language: str = "") -> tuple[str, bool]:
@@ -4111,6 +4130,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     chat_error = None
     ollama_queue_wait_ms = 0.0
     action_required = _requires_pc_action(action_context)
+    if action_required or req.tool_mode == "direct":
+        system_prompt += _rtl_tool_instruction(language_code)
     if action_required and PONYTAIL_GUIDE_ENABLED:
         system_prompt += PONYTAIL_GUIDE
     if (_is_cloud_model(req.model) and not action_required
