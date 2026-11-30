@@ -146,3 +146,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 102/102 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server QA log only
 - Deferred: device verification
+
+## 2026-11-30 06:50 — nightly QA pass 12
+- Reviewed commits: app 61ee894 / server 88f4c34
+- Log patterns: no server errors in the last 20 minutes; app logcat unavailable (device disconnected)
+- Fixes: none this pass — all trees clean, CI green, no new errors. (Pass 11 shipped the notification-target merge.)
+- Verification: app 43/43 tests; server 102/102 tests + smoke 11/11 + health/integrity ok
+- Pushed: QA log only
+- Deferred: on-device verification; remaining secondary labels
