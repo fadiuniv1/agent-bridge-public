@@ -86,6 +86,43 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
+class WebsiteRecoveryTests(unittest.TestCase):
+    def test_first_recovery_turn_asks_for_a_change(self):
+        msg = server._mutation_recovery_message(1, "direct")
+        self.assertIn("write_file", msg)
+        self.assertIn("no change tool", msg)
+
+    def test_second_recovery_turn_forces_explicit_mutation(self):
+        msg = server._mutation_recovery_message(2, "assistant")
+        self.assertIn("start_software_task", msg)
+        self.assertIn("Do not reply with text", msg)
+
+    def test_auto_queue_only_after_both_recovery_turns(self):
+        base = dict(action_required=True, has_software_task=False,
+                    has_mutating_tool=False, is_website=True)
+        self.assertFalse(server._should_auto_queue_website(
+            **{**base, "mutation_recovery_turns": 0}))
+        self.assertFalse(server._should_auto_queue_website(
+            **{**base, "mutation_recovery_turns": 1}))
+        self.assertTrue(server._should_auto_queue_website(
+            **{**base, "mutation_recovery_turns": 2}))
+
+    def test_auto_queue_skipped_when_work_already_done(self):
+        base = dict(action_required=True, mutation_recovery_turns=2, is_website=True)
+        self.assertFalse(server._should_auto_queue_website(
+            **{**base, "has_software_task": True, "has_mutating_tool": False}))
+        self.assertFalse(server._should_auto_queue_website(
+            **{**base, "has_software_task": False, "has_mutating_tool": True}))
+        self.assertFalse(server._should_auto_queue_website(
+            **{**base, "has_software_task": False, "has_mutating_tool": False,
+               "is_website": False}))
+
+    def test_website_prompt_classification(self):
+        for prompt in ("enhance the website further with gui ui ux",
+                       "build a website for my shop", "create a web app with a form"):
+            self.assertTrue(server._is_website_build_request(prompt), prompt)
+
+
 class DisplayIdTests(IsolatedDatabaseTestCase):
     def test_display_ids_are_sequential_and_classified(self):
         conn = self._db_conn()

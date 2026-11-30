@@ -170,3 +170,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 105/105 tests + smoke 11/11 + DB integrity; live backfill 297 IDs (J up to 000274)
 - Pushed: app <pending>; server <pending>
 - Deferred: Phase 3 website no-op fix, Phase 4 gemma policy, Phase 5 cross-OS, Phase 6 refactor
+
+## 2026-11-30 20:10 — final plan Phase 3: website no-op recovery
+- Reviewed commits: app 36ceced / server 642e924
+- Log patterns: no new server errors; 33/240 completed jobs had not_executed, dominated by website follow-ups
+- Fixes: two forced mutation-recovery turns (first asks for a change, second explicitly forbids text-only replies), then an automatic software-task fallback for website-class requests when no change was made; classifier aligned with production website detection
+- Verification: app 43/43 tests + debug APK; server 110/110 tests + smoke 11/11 + health/integrity; service active after restart
+- Pushed: app <unchanged>; server <pending>
+- Deferred: Phase 4 gemma policy, Phase 5 cross-OS, Phase 6 refactor

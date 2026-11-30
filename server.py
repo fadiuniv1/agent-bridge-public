@@ -464,8 +464,8 @@ def _classify_prompt(prompt: str) -> str:
         return "chat"
     if re.match(r"^(plan|make a plan|write a plan|show me a plan)\b", text):
         return "plan"
-    if (re.search(r"\b(website|web\s*site|site)\b", text)
-            and re.search(r"\b(build|create|make|enhance|improve|update|fix)\b", text)):
+    if (re.search(r"\b(website|web\s*site|full[- ]stack|web\s*app)\b", text)
+            and re.search(r"\b(make|create|build|implement|write|enhance|improve|update|upgrade|redesign|add|fix)\b", text)):
         return "website"
     if re.match(r"^(review|check|audit|inspect|explain|what|why|how|when|where|who)\b", text):
         return "review"
@@ -3679,6 +3679,33 @@ def _has_mutating_tool_attempt(tool_results: list) -> bool:
     return False
 
 
+def _mutation_recovery_message(turn: int, tool_mode: str) -> str:
+    """Prompt text for the first/second forced mutation-recovery turn."""
+    if turn <= 1:
+        return (
+            "Execution check: your response only described or inspected the work; no change tool has been called. "
+            + ("Make the change now with write_file/run_command. " if tool_mode == "direct"
+               else "For multi-step software work call start_software_task with the existing workspace, acceptance criteria, and verification commands; for a small change use write_file/run_command. ")
+            + "If an essential detail blocks the work, ask one short question and do not claim the change was made."
+        )
+    return (
+        "Final execution check: the previous turn still made no change. You must call a change tool now. "
+        + ("Call write_file with the exact absolute path and full content, then run_command to verify. " if tool_mode == "direct"
+           else "Call start_software_task with the existing workspace, concrete acceptance criteria and verification commands, or call write_file/run_command for a small change. ")
+        + "Do not reply with text, a plan, or another inspection. If a detail truly blocks the work, state exactly what is missing."
+    )
+
+
+def _should_auto_queue_website(action_required: bool, mutation_recovery_turns: int,
+                               has_software_task: bool, has_mutating_tool: bool,
+                               is_website: bool) -> bool:
+    """True only after recovery turns are exhausted with no durable task and no change."""
+    return bool(
+        action_required and mutation_recovery_turns >= 2
+        and not has_software_task and not has_mutating_tool and is_website
+    )
+
+
 def _chat_software_tasks(tool_results: list) -> list:
     tasks = []
     for item in tool_results:
@@ -4098,6 +4125,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "question briefly and accurately. Do not call tools for chat questions."
         )
     action_retry_used = False
+    mutation_recovery_turns = 0
     cloud_fallback_used = False
 
     async def start_chat_software_task(args: dict):
@@ -4137,6 +4165,63 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             return await create_software_task(task_request, idempotency_key=task_key)
         except HTTPException as exc:
             return {"error": str(exc.detail), "status_code": exc.status_code}
+
+    async def maybe_auto_queue_website() -> bool:
+        """Queue durable website work when the model produced no change tool
+        after both mutation-recovery turns were exhausted."""
+        if not _should_auto_queue_website(
+            action_required, mutation_recovery_turns,
+            bool(_chat_software_tasks(tool_results)),
+            _has_mutating_tool_attempt(tool_results),
+            _is_website_build_request(action_context),
+        ):
+            return False
+        workspace = os.path.join(HOME_DIR, "Desktop", "website")
+        has_express_scaffold = (
+            os.path.isfile(os.path.join(workspace, "backend", "package.json"))
+            and os.path.isdir(os.path.join(workspace, "backend", "node_modules", "express"))
+        )
+        if has_express_scaffold:
+            implementation_stack = (
+                "Reuse the existing Node/Express dependencies and backend/frontend directories. Build a small original task-board demo with a vanilla HTML/CSS/JavaScript UI, "
+                "Express JSON API, and lightweight JSON-file persistence. Add no new packages, authentication, or database server. "
+                "Provide backend/src/server.js, frontend/index.html, frontend/src/app.js, a meaningful backend npm test, and README.md."
+            )
+            verify_commands = [
+                "test -f backend/src/server.js && test -f frontend/index.html && test -f frontend/src/app.js && test -f README.md",
+                "node --check backend/src/server.js && node --check frontend/src/app.js && npm --prefix backend test"
+            ]
+        else:
+            implementation_stack = (
+                "Build a small original task-board demo with a working browser UI, a Python standard-library backend, and SQLite persistence. "
+                "Provide index.html, server.py, and README.md; use no third-party dependencies."
+            )
+            verify_commands = [
+                "test -f index.html && test -f server.py && test -f README.md",
+                "python3 -m py_compile server.py"
+            ]
+        task_args = {
+            "objective": (
+                f"Fulfill this website request: {action_context}\n"
+                f"Complete the project in the existing workspace {workspace}. Inspect and reuse existing files and dependencies first. "
+                f"{implementation_stack} Implement the essential end-to-end path first, document setup and usage, and preserve existing user files."
+            ),
+            "workspace": workspace,
+            "acceptance_criteria": [
+                "The workspace contains a working frontend and backend implementation.",
+                "The UI demonstrates at least one complete user workflow backed by the local backend.",
+                "README.md explains how to run the demo and describes its routes and data storage.",
+                "The implementation includes useful error handling and a meaningful automated smoke test.",
+                "The implementation adds no new packages or services unless the existing project cannot run without them."
+            ],
+            "verify_commands": verify_commands
+        }
+        result = await start_chat_software_task(task_args)
+        output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
+        tool_results.append({"tool": "start_software_task", "arguments": task_args, "output": output, "data": result})
+        actions_taken.append("start_software_task(automatic website-build fallback)")
+        logger.info("Request %s | Automatically queued website task after recovery turns produced no change", request_id)
+        return True
 
     request_dispatch = dict(DISPATCH)
     request_dispatch["start_software_task"] = start_chat_software_task
@@ -4304,66 +4389,16 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    if (action_required and action_retry_used and not _chat_software_tasks(tool_results)
-                            and _is_website_build_request(action_context)
-                            and any(item.get("function", {}).get("name") == "start_software_task" for item in request_tools)):
-                        workspace = os.path.join(HOME_DIR, "Desktop", "website")
-                        has_express_scaffold = (
-                            os.path.isfile(os.path.join(workspace, "backend", "package.json"))
-                            and os.path.isdir(os.path.join(workspace, "backend", "node_modules", "express"))
-                        )
-                        if has_express_scaffold:
-                            implementation_stack = (
-                                "Reuse the existing Node/Express dependencies and backend/frontend directories. Build a small original task-board demo with a vanilla HTML/CSS/JavaScript UI, "
-                                "Express JSON API, and lightweight JSON-file persistence. Add no new packages, authentication, or database server. "
-                                "Provide backend/src/server.js, frontend/index.html, frontend/src/app.js, a meaningful backend npm test, and README.md."
-                            )
-                            verify_commands = [
-                                "test -f backend/src/server.js && test -f frontend/index.html && test -f frontend/src/app.js && test -f README.md",
-                                "node --check backend/src/server.js && node --check frontend/src/app.js && npm --prefix backend test"
-                            ]
-                        else:
-                            implementation_stack = (
-                                "Build a small original task-board demo with a working browser UI, a Python standard-library backend, and SQLite persistence. "
-                                "Provide index.html, server.py, and README.md; use no third-party dependencies."
-                            )
-                            verify_commands = [
-                                "test -f index.html && test -f server.py && test -f README.md",
-                                "python3 -m py_compile server.py"
-                            ]
-                        task_args = {
-                            "objective": (
-                                f"Fulfill this website request: {action_context}\n"
-                                f"Complete the project in the existing workspace {workspace}. Inspect and reuse existing files and dependencies first. "
-                                f"{implementation_stack} Implement the essential end-to-end path first, document setup and usage, and preserve existing user files."
-                            ),
-                            "workspace": workspace,
-                            "acceptance_criteria": [
-                                "The workspace contains a working frontend and backend implementation.",
-                                "The UI demonstrates at least one complete user workflow backed by the local backend.",
-                                "README.md explains how to run the demo and describes its routes and data storage.",
-                                "The implementation includes useful error handling and a meaningful automated smoke test.",
-                                "The implementation adds no new packages or services unless the existing project cannot run without them."
-                            ],
-                            "verify_commands": verify_commands
-                        }
-                        result = await start_chat_software_task(task_args)
-                        output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
-                        tool_results.append({"tool": "start_software_task", "arguments": task_args, "output": output, "data": result})
-                        actions_taken.append("start_software_task(automatic website-build fallback)")
-                        logger.info("Request %s | Automatically queued website task because no durable project task was created", request_id)
-                    if action_required and not _has_mutating_tool_attempt(tool_results) and not action_retry_used:
+                    if action_required and not _has_mutating_tool_attempt(tool_results) and mutation_recovery_turns < 2:
+                        mutation_recovery_turns += 1
                         action_retry_used = True
-                        logger.info("Request %s | Model returned no change tool for an action request; issuing one recovery turn", request_id)
-                        messages.append({"role": "user", "content": (
-                            "Execution check: your response only described or inspected the work; no change tool has been called. "
-                            + ("Make the change now with write_file/run_command. " if req.tool_mode == "direct"
-                               else "For multi-step software work call start_software_task with the existing workspace, acceptance criteria, and verification commands; for a small change use write_file/run_command. ")
-                            + "If an essential detail blocks the work, ask one short question and do not claim the change was made."
-                        )})
+                        logger.info("Request %s | No change tool; issuing mutation recovery turn %d", request_id, mutation_recovery_turns)
+                        messages.append({"role": "user", "content": _mutation_recovery_message(
+                            mutation_recovery_turns, req.tool_mode)})
                         continue
                     # The clean model answer is the user-facing text; tool cards and the
                     # verified-change block carry the execution details instead of a raw dump.
+                    await maybe_auto_queue_website()
                     final_content = _localize_final_answer(assistant_content, reply_language)
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
@@ -4384,8 +4419,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         )
                         if question:
                             final_content += "\n\n" + question
-                    logger.info("Request %s | execution_status=%s | recovery_turn=%s | tool_count=%d",
-                                request_id, execution_status, action_retry_used, len(tool_results))
+                    logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
+                                request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
                     logger.info("Request %s | tokens prompt=%d output=%d turns=%d model=%s",
                                 request_id, token_totals["prompt"], token_totals["eval"],
                                 len(tool_results) + 1, active_model)
@@ -4490,6 +4525,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             f"### {item['tool']}\n```text\n{_safe_tool_excerpt(item['output'])}\n```" for item in tool_results
         )
         clean_answer = chat_error or ""
+    await maybe_auto_queue_website()
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
@@ -4510,8 +4546,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         )
         if question:
             fallback += "\n\n" + question
-    logger.info("Request %s | execution_status=%s | recovery_turn=%s | tool_count=%d",
-                request_id, execution_status, action_retry_used, len(tool_results))
+    logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
+                request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
     return {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
 
