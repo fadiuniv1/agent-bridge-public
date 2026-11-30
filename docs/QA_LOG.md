@@ -122,3 +122,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server QA log only
 - Deferred: remaining secondary labels; device verification
+
+## 2026-11-30 05:25 — nightly QA pass 9
+- Reviewed commits: app 052b255 / server da7b80e
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: notification targets now use SharedFlow so rapid taps are not coalesced; docs test counts synced to 43/43 app + 101/101 server
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server <pending>
+- Deferred: device verification
