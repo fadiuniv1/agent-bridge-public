@@ -66,3 +66,11 @@ repeat the same audit.
 - Verification: server 99/99 tests + smoke 11/11 + health/integrity ok (a first attempt broke chat with an undefined variable and was corrected before push)
 - Pushed: server <pending>
 - Deferred: cloud free-tier rate limits remain; fallback covers chat only
+
+## 2026-11-30 01:58 — nightly QA pass 2
+- Reviewed commits: app abdd487 / server 904dc37
+- Log patterns: no new server errors after the previous pass; older 01:34 errors were the already-fixed regression
+- Fixes: software tasks never select the no-tools gemma3:4b model; completed_job_id notifications now work while the app is open
+- Verification: app 43/43 tests + debug APK; server 100/100 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server <pending>
+- Deferred: app logcat unavailable (device disconnected)

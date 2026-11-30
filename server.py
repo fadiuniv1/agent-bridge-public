@@ -2812,6 +2812,9 @@ def _model_supports_tools(model: str) -> bool:
 
 def _select_task_model(requested: str, available: list[str], agent_role: str = "auto") -> str:
     """Prefer the requested model when it is locally installed; otherwise choose a local fallback."""
+    # The RTL chat model cannot accept tool schemas; software tasks always need tools.
+    if requested == _RTL_LOCAL_MODEL:
+        requested = "qwen3.5:4b"
     if requested in available:
         return requested
     try:

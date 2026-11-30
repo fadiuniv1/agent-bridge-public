@@ -1306,6 +1306,10 @@ class TokenEfficiencyTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(server._env_flag("AB_FLAG"))
 
+    def test_task_model_never_uses_rtl_chat_model(self):
+        available = ["qwen3.5:4b", "gemma3:4b"]
+        self.assertEqual(server._select_task_model("gemma3:4b", available), "qwen3.5:4b")
+
     def test_rtl_model_has_no_tool_support(self):
         self.assertFalse(server._model_supports_tools("gemma3:4b"))
         self.assertTrue(server._model_supports_tools("qwen3.5:4b"))
