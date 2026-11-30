@@ -162,3 +162,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 103/103 tests + smoke 11/11 + health/integrity; live clear returned zero active items
 - Pushed: app <pending>; server <pending>
 - Deferred: Phases 2-6 of the final plan
+
+## 2026-11-30 19:40 — final plan Phase 2: sequential IDs + outcomes
+- Reviewed commits: app 2d62397 / server 543f110
+- Log patterns: no new server errors; 240 completed jobs analyzed (114 chat, 83 work, 33 no-change, 10 delegated)
+- Fixes: sequential J-/T-/B- display IDs with backfill, prompt_class and outcome on jobs/tasks, app shows Job ID + outcome in response details
+- Verification: app 43/43 tests + debug APK; server 105/105 tests + smoke 11/11 + DB integrity; live backfill 297 IDs (J up to 000274)
+- Pushed: app <pending>; server <pending>
+- Deferred: Phase 3 website no-op fix, Phase 4 gemma policy, Phase 5 cross-OS, Phase 6 refactor

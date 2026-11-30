@@ -86,6 +86,29 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
+class DisplayIdTests(IsolatedDatabaseTestCase):
+    def test_display_ids_are_sequential_and_classified(self):
+        conn = self._db_conn()
+        first = server._assign_display_id_locked(conn, "c1", "chat", "chat")
+        second = server._assign_display_id_locked(conn, "c2", "chat", "website")
+        task = server._assign_display_id_locked(conn, "t1", "task", "file_change")
+        conn.commit()
+        conn.close()
+        self.assertEqual(first, "J-000001")
+        self.assertEqual(second, "J-000002")
+        self.assertEqual(task, "T-000001")
+
+    def test_prompt_classification(self):
+        self.assertEqual(server._classify_prompt("what is Tailscale?"), "review")
+        self.assertEqual(server._classify_prompt("build a website"), "website")
+        self.assertEqual(server._classify_prompt("write a file"), "file_change")
+        self.assertEqual(server._classify_prompt("hello"), "chat")
+
+    def _db_conn(self):
+        import sqlite3
+        return sqlite3.connect(str(self.db_path))
+
+
 class QueueClearTests(IsolatedDatabaseTestCase):
     async def test_requires_confirmation_and_cancels_active_items(self):
         now = self._now()
@@ -255,7 +278,7 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
     # --- Database initialization and migrations ---
 
     def test_init_db_creates_all_tables_and_is_idempotent(self):
-        expected = {"messages", "jobs", "agent_notes", "software_tasks", "software_task_events", "chat_requests", "chat_request_events"}
+        expected = {"messages", "jobs", "agent_notes", "software_tasks", "software_task_events", "chat_requests", "chat_request_events", "id_counters", "display_ids"}
         with self._db() as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue(expected <= tables, tables)

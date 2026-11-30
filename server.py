@@ -248,6 +248,22 @@ SERVER_STARTED_MONOTONIC = time.monotonic()
 def _init_db_schema(conn):
     cursor = conn.cursor()
     cursor.execute("""
+        CREATE TABLE IF NOT EXISTS id_counters (
+            kind TEXT PRIMARY KEY,
+            next INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS display_ids (
+            entity_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            display_id TEXT NOT NULL UNIQUE,
+            prompt_class TEXT NOT NULL DEFAULT 'chat',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_display_ids_display ON display_ids(display_id)")
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             session_id TEXT,
             role TEXT,
@@ -416,7 +432,95 @@ def _init_db_schema(conn):
             updated_at TEXT NOT NULL
         )
     """)
+    # Backfill display IDs for rows created before this feature existed.
+    for table, id_column, kind in (("chat_requests", "request_id", "chat"),
+                                   ("software_tasks", "task_id", "task"),
+                                   ("jobs", "job_id", "job")):
+        rows = cursor.execute(
+            f"SELECT {id_column} FROM {table} ORDER BY created_at, rowid").fetchall()
+        for row in rows:
+            entity_id = row[0]
+            if not cursor.execute("SELECT 1 FROM display_ids WHERE entity_id=?", (entity_id,)).fetchone():
+                prompt_class = ""
+                if kind == "chat":
+                    payload = cursor.execute(
+                        "SELECT payload_json FROM chat_requests WHERE request_id=?", (entity_id,)).fetchone()
+                    try:
+                        data = json.loads(payload[0] or "{}") if payload else {}
+                        prompt_class = _classify_prompt(str(data.get("prompt") or ""))
+                    except (ValueError, TypeError):
+                        pass
+                _assign_display_id_locked(cursor, entity_id, kind, prompt_class)
     conn.commit()
+
+
+_DISPLAY_PREFIX = {"chat": "J", "task": "T", "job": "B"}
+
+
+def _classify_prompt(prompt: str) -> str:
+    """Self-contained classifier (safe to call during schema setup)."""
+    text = str(prompt or "").strip().lower()
+    if not text:
+        return "chat"
+    if re.match(r"^(plan|make a plan|write a plan|show me a plan)\b", text):
+        return "plan"
+    if (re.search(r"\b(website|web\s*site|site)\b", text)
+            and re.search(r"\b(build|create|make|enhance|improve|update|fix)\b", text)):
+        return "website"
+    if re.match(r"^(review|check|audit|inspect|explain|what|why|how|when|where|who)\b", text):
+        return "review"
+    if re.search(
+        r"\b(make|create|build|implement|fix|edit|modify|change|update|write|add|"
+        r"install|delete|remove|run|execute|save|move|copy)\b", text):
+        return "file_change"
+    return "chat"
+
+
+def _next_display_id_locked(cursor, kind: str) -> str:
+    prefix = _DISPLAY_PREFIX.get(kind, "J")
+    row = cursor.execute("SELECT next FROM id_counters WHERE kind=?", (kind,)).fetchone()
+    number = int(row[0]) if row else 1
+    cursor.execute(
+        "INSERT INTO id_counters(kind,next) VALUES(?,?) "
+        "ON CONFLICT(kind) DO UPDATE SET next=excluded.next", (kind, number + 1))
+    return f"{prefix}-{number:06d}"
+
+
+def _assign_display_id_locked(cursor, entity_id: str, kind: str, prompt_class: str = "") -> str:
+    existing = cursor.execute(
+        "SELECT display_id FROM display_ids WHERE entity_id=?", (entity_id,)).fetchone()
+    if existing:
+        return existing[0]
+    display_id = _next_display_id_locked(cursor, kind)
+    cursor.execute(
+        "INSERT INTO display_ids(entity_id,kind,display_id,prompt_class,created_at) "
+        "VALUES(?,?,?,?,datetime('now'))",
+        (entity_id, kind, display_id, prompt_class or _classify_prompt("")))
+    return display_id
+
+
+def _display_info(entity_id: str) -> dict:
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT display_id,prompt_class FROM display_ids WHERE entity_id=?",
+                           (entity_id,)).fetchone()
+    return dict(row) if row else {}
+
+
+_OUTCOMES = {
+    "not_needed": "chat_ok",
+    "tools_invoked": "work_done",
+    "not_executed": "no_change",
+    "task_queued": "delegated",
+    "task_failed": "failed",
+}
+
+
+def _outcome_for(status: str, response: Optional[dict] = None) -> str:
+    if status in ("failed", "cancelled", "interrupted"):
+        return status
+    execution = str((response or {}).get("execution_status") or "")
+    return _OUTCOMES.get(execution, "unknown")
 
 
 def init_db():
@@ -1251,7 +1355,11 @@ def get_job(job_id: str) -> Optional[dict]:
     with _db() as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    job = dict(row)
+    job["display_id"] = _display_info(job_id).get("display_id", "")
+    return job
 
 
 async def _flush_job_output(job_id: str, buffers: dict, flush_state: dict):
@@ -1424,6 +1532,7 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
                 "INSERT INTO jobs(job_id,kind,status,command,cwd,timeout_seconds,created_at,updated_at,idempotency_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (job_id, kind, "queued", command, cwd, timeout_seconds, now, now, idempotency_key, request_hash),
             )
+            _assign_display_id_locked(conn.cursor(), job_id, "job", "shell")
             conn.commit()
     except sqlite3.OperationalError as exc:
         raise HTTPException(status_code=503, detail=f"Job storage is busy: {exc}") from exc
@@ -4701,6 +4810,10 @@ def _chat_request_public(request_id: str) -> Optional[dict]:
     if created:
         result["elapsed_seconds"] = round(max(0.0, (updated or created) - created), 1)
     result["stream_url"] = f"/api/chat/jobs/{request_id}/events/stream"
+    info = _display_info(request_id)
+    result["display_id"] = info.get("display_id", "")
+    result["prompt_class"] = info.get("prompt_class", "chat")
+    result["outcome"] = _outcome_for(str(result.get("status") or ""), result.get("response"))
     return result
 
 
@@ -4880,6 +4993,7 @@ async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = He
                 raise HTTPException(status_code=429, detail=f"Chat request capacity reached ({MAX_PENDING_CHAT_REQUESTS} queued or running). Retry after an existing request completes.")
             conn.execute("INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?)",
                          (request_id, stable_key, req.session_id, fingerprint, payload_json, now, now))
+            _assign_display_id_locked(conn.cursor(), request_id, "chat", _classify_prompt(str(req.prompt or "")))
             conn.commit()
     except sqlite3.OperationalError as exc:
         raise HTTPException(status_code=503, detail=f"Chat request storage is busy: {exc}") from exc
@@ -5684,7 +5798,13 @@ def _git_review_summary(cwd: str) -> str:
 
 def _public_task(task_id: str) -> dict:
     task = _task_row(task_id)
-    return task or {}
+    if not task:
+        return {}
+    info = _display_info(task_id)
+    task["display_id"] = info.get("display_id", "")
+    task["prompt_class"] = info.get("prompt_class", "file_change")
+    task["outcome"] = _outcome_for(str(task.get("status") or ""))
+    return task
 
 
 @app.post("/api/tasks", status_code=202)
@@ -5727,6 +5847,7 @@ async def create_software_task(req: SoftwareTaskReq, idempotency_key: Optional[s
                 "INSERT INTO software_tasks(task_id,idempotency_key,objective,workspace,use_worktree,model,acceptance_json,verify_json,max_steps,max_seconds,status,phase,created_at,updated_at,agent_role,checkpoint_json,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,'queued','queued',?,?,?,'{}',?)",
                 (task_id, idempotency_key, req.objective, workspace, int(req.use_worktree), req.model, json.dumps(req.acceptance_criteria, ensure_ascii=False), json.dumps(req.verify_commands, ensure_ascii=False), max_steps, max_seconds, now, now, req.agent_role, now),
             )
+            _assign_display_id_locked(conn.cursor(), task_id, "task", "file_change")
             conn.commit()
     except sqlite3.OperationalError as exc:
         raise HTTPException(status_code=503, detail=f"Software task storage is busy: {exc}") from exc
