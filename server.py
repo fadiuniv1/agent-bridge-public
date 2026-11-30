@@ -1866,9 +1866,22 @@ def startup_resource_cleanup():
             "DELETE FROM software_tasks WHERE status IN ('completed','failed','cancelled') AND datetime(updated_at) < datetime('now', ?)",
             (f"-{SOFTWARE_TASK_HISTORY_DAYS} days",),
         )
+        chat_events_deleted = conn.execute(
+            "DELETE FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests "
+            "WHERE status IN ('completed','delegated','failed','cancelled','interrupted') "
+            "AND datetime(updated_at) < datetime('now', ?))",
+            (f"-{JOB_HISTORY_DAYS} days",),
+        ).rowcount
+        chat_deleted = conn.execute(
+            "DELETE FROM chat_requests WHERE status IN ('completed','delegated','failed','cancelled','interrupted') "
+            "AND datetime(updated_at) < datetime('now', ?)",
+            (f"-{JOB_HISTORY_DAYS} days",),
+        ).rowcount
         conn.commit()
     if deleted:
         logger.info("Startup cleanup pruned %d old terminal job records", deleted)
+    if chat_deleted:
+        logger.info("Startup cleanup pruned %d old chat requests (%d events)", chat_deleted, chat_events_deleted)
 
 
 def _is_complete_png(path: str) -> bool:

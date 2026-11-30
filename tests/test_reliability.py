@@ -86,6 +86,31 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
+class ChatCleanupTests(IsolatedDatabaseTestCase):
+    def test_prunes_old_terminal_chat_requests(self):
+        old_id, fresh_id = "old-request", "fresh-request"
+        with self._db() as conn:
+            for rid, updated in ((old_id, self._old(60 * 24 * 30)),
+                                 (fresh_id, self._now())):
+                conn.execute(
+                    "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,updated_at,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (rid, rid + "-key", "s", "h", "{}", "completed", updated, updated),
+                )
+                conn.execute(
+                    "INSERT INTO chat_request_events(request_id,event_type,message,created_at) VALUES(?,?,?,?)",
+                    (rid, "token", "x", updated),
+                )
+            conn.commit()
+        with patch.object(server, "HOME_DIR", str(self.home_root)):
+            server.startup_resource_cleanup()
+        with self._db() as conn:
+            ids = {r[0] for r in conn.execute("SELECT request_id FROM chat_requests")}
+            events = [r[0] for r in conn.execute("SELECT request_id FROM chat_request_events")]
+        self.assertEqual(ids, {fresh_id})
+        self.assertEqual(events, [fresh_id])
+
+
 class ReliabilityAPITests(IsolatedDatabaseTestCase):
     async def asyncSetUp(self):
         transport = httpx.ASGITransport(app=server.app)
