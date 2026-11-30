@@ -82,3 +82,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server <pending>
 - Deferred: device-side verification awaits reconnection
+
+## 2026-11-30 02:58 — nightly QA pass 4
+- Reviewed commits: app 89ad90b / server 3de9976
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: localized review dialog, composer stop/send content descriptions, and health dialog strings in English/Hebrew/Arabic (3 new keys per locale)
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server QA log only
+- Deferred: remaining hardcoded strings in secondary dialogs; device-side verification
