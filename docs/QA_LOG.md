@@ -186,3 +186,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK (unchanged); server 114/114 tests + smoke 11/11 + health/integrity; bounded gemma experiment skipped (no tool-capable variant installed)
 - Pushed: app <unchanged>; server <pending>
 - Deferred: Phase 5 cross-OS, Phase 6 refactor
+
+## 2026-11-30 21:00 — final plan Phase 5: cross-OS adapters and installers
+- Reviewed commits: app 2ff7c1c / server 40dcda2
+- Log patterns: no new server errors
+- Fixes: platform_adapters.py centralizes shell, elevation, process termination, packages, services, schedules, paths and desktop control; server.py wired to adapters with Linux behavior unchanged; install.ps1 (Windows scheduled task) and install-mac.sh (brew + launchd) added; CI matrix runs server tests on Ubuntu, Windows and macOS; history path redaction generalized to /home, /Users and C:\Users
+- Verification: app 43/43 tests + debug APK (unchanged); server 123/123 tests + smoke 11/11 + health/integrity; py_compile clean; service active after restart
+- Pushed: app <pending docs>; server <pending>
+- Deferred: Phase 6 readability refactor

@@ -33,6 +33,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
+import platform_adapters as pa
 
 load_dotenv()
 
@@ -114,7 +115,7 @@ TAGS_CACHE_TTL_SECONDS = max(10, int(os.getenv("TAGS_CACHE_TTL_SECONDS", "60")))
 TAGS_MIN_REFRESH_SECONDS = max(60, int(os.getenv("TAGS_MIN_REFRESH_SECONDS", "60")))
 TAGS_CACHE = {"value": None, "expires_at": 0.0, "last_attempt_at": 0.0}
 TAGS_LOCK = threading.Lock()
-HOME_DIR = os.getenv("HOME_DIR", os.path.expanduser("~"))
+HOME_DIR = os.getenv("HOME_DIR", pa.home_dir())
 
 # Compact, factual host context injected into every chat system prompt (~30 tokens).
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -132,8 +133,9 @@ MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
 TOOL_RESULT_COMPACTION_ENABLED = _env_flag("TOOL_RESULT_COMPACTION_ENABLED", True)
 
 HOST_CONTEXT = (
-    f"Host facts: Ubuntu GNOME/Wayland, user {os.path.basename(HOME_DIR)}, shell bash, apt for packages, "
-    f"Python venv at {HOME_DIR}/agent-bridge/venv. "
+    f"Host facts: {pa.SYSTEM}, user {os.path.basename(HOME_DIR)}, "
+    f"package manager {pa.package_manager()}, service manager "
+    f"{pa.platform_info()['service_manager']}, Python venv at {HOME_DIR}/agent-bridge/venv. "
 )
 
 # Compact working-style guide (inspired by the MIT-licensed ponytail prompt, rewritten
@@ -820,10 +822,7 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
                 "ORDER BY ROWID DESC LIMIT 30 OFFSET ?", (session_id, limit)
             ).fetchall()
         for (content,) in earlier:
-            for match in re.findall(
-                r"(?:/home/snow/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+|\b[a-zA-Z0-9_-]+\.(?:html|css|js|py|txt|json|sh|md)\b)",
-                content or "",
-            ):
+            for match in re.findall(pa.USER_PATH_PATTERN, content or ""):
                 if not match.startswith("/tmp"):
                     earlier_files.add(match)
         if earlier_files:
@@ -941,6 +940,8 @@ def _validate_privileged_shell(command: str) -> Optional[str]:
 def _root_access_error(result) -> str:
     detail = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-1200:]
     if not detail or re.search(r"password is required|interactive authentication|not allowed to execute|a terminal is required", detail, re.IGNORECASE):
+        if pa.IS_WINDOWS:
+            return "Elevation is not available on Windows. Run the bridge elevated or use a dedicated administrative tool."
         setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enable_server_sudo.sh")
         service_user = os.path.basename(os.path.abspath(HOME_DIR))
         return f"Agent Bridge needs noninteractive sudo for this path. Install it with: sudo {setup} {service_user}"
@@ -1304,25 +1305,25 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         working_dir = expand_path(cwd) if cwd else HOME_DIR
         if not os.path.isdir(working_dir):
             return {"exit_code": None, "stdout": "", "stderr": f"Working directory does not exist: {working_dir}", "timed_out": False}
-        if as_root and os.geteuid() != 0:
-            command = "sudo -n -- /bin/bash -lc " + shlex.quote(command)
+        if as_root and not pa.is_root():
+            command = pa.wrap_privileged_shell(command)
         proc = subprocess.Popen(
             command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True, executable="/bin/bash",
+            text=True, **pa.shell_popen_kwargs(),
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                pa.terminate_process_tree(proc, graceful=True)
             except ProcessLookupError:
                 pass
             try:
                 stdout, stderr = proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    pa.terminate_process_tree(proc, graceful=False)
                 except ProcessLookupError:
                     pass
                 stdout, stderr = proc.communicate()
@@ -1333,7 +1334,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
     except Exception as e:
         if proc and proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                pa.terminate_process_tree(proc, graceful=False)
                 proc.communicate(timeout=2)
             except Exception:
                 pass
@@ -1381,7 +1382,7 @@ async def _terminate_job_process_group(proc, grace_seconds: float = 2.0):
     if not proc:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        pa.terminate_process_tree(proc, graceful=True)
     except ProcessLookupError:
         pass
     try:
@@ -1391,7 +1392,7 @@ async def _terminate_job_process_group(proc, grace_seconds: float = 2.0):
     # Also clean descendants when the shell leader exited but its children kept
     # stdout/stderr pipes open. The group is isolated with start_new_session.
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        pa.terminate_process_tree(proc, graceful=False)
     except ProcessLookupError:
         pass
     if proc.returncode is None:
@@ -1442,8 +1443,7 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
             cwd=working_dir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            executable="/bin/bash",
+            **pa.shell_popen_kwargs(),
         )
         JOB_PROCESSES[job_id] = proc
         flush_task = asyncio.create_task(_periodic_job_output_flush(job_id, buffers, flush_state))
@@ -1508,8 +1508,8 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
         logger.warning("PRIVILEGED command job kind=%s cwd=%s digest=%s", kind, cwd or HOME_DIR, request_hash[:16])
     job_id = str(uuid.uuid4())
     timeout_seconds = max(1, min(int(timeout_seconds), 3600))
-    if as_root and os.geteuid() != 0:
-        command = "sudo -n -- /bin/bash -lc " + shlex.quote(command)
+    if as_root and not pa.is_root():
+        command = pa.wrap_privileged_shell(command)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         with _db() as conn:
@@ -1837,9 +1837,14 @@ def manage_process(action: str, pid: int = 0, signal_name: str = "TERM", confirm
         return {"error": "action must be list or terminate"}
     if not confirm:
         return {"error": "confirmation_required", "detail": "Set confirm=true after identifying the exact process to terminate."}
+    if not pa.IS_LINUX:
+        return {"error": "Direct process signalling is available on Linux only."}
     if pid <= 1 or pid in {os.getpid(), os.getppid()}:
         return {"error": "Refusing to signal PID 1, Agent Bridge, or its parent process."}
-    signal_values = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "HUP": signal.SIGHUP}
+    signal_values = {
+        "TERM": signal.SIGTERM, "INT": signal.SIGINT,
+        "HUP": getattr(signal, "SIGHUP", signal.SIGTERM),
+    }
     if signal_name not in signal_values:
         return {"error": "Allowed signals are TERM, INT, and HUP; SIGKILL is not exposed."}
     try:
@@ -1883,6 +1888,8 @@ def _desktop_environment() -> dict:
 
 
 def desktop_diagnostics() -> dict:
+    if not pa.IS_LINUX:
+        return {"error": pa.desktop_unavailable_message(), "backend": pa.desktop_backend(), "available": False}
     env = _desktop_environment()
     tools = ("gnome-screenshot", "grim", "gdbus", "maim", "scrot", "import", "xdotool", "gtk-launch", "xdg-open", "python3")
     display_geometry = None
@@ -2018,14 +2025,14 @@ def _run_argv(argv: list, timeout: int = 30, env: Optional[dict] = None) -> dict
             return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                pa.terminate_process_tree(proc, graceful=True)
             except ProcessLookupError:
                 pass
             try:
                 stdout, stderr = proc.communicate(timeout=1)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    pa.terminate_process_tree(proc, graceful=False)
                 except ProcessLookupError:
                     pass
                 stdout, stderr = proc.communicate()
@@ -2035,7 +2042,7 @@ def _run_argv(argv: list, timeout: int = 30, env: Optional[dict] = None) -> dict
     except Exception as e:
         if proc and proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                pa.terminate_process_tree(proc, graceful=False)
                 proc.communicate(timeout=2)
             except Exception:
                 pass
@@ -2049,9 +2056,10 @@ def manage_service(name: str, action: str = "status", confirm: bool = False) -> 
         return {"error": "Action must be status, start, stop, or restart."}
     if action in {"stop", "restart"} and not confirm:
         return {"error": "confirmation_required", "detail": f"Confirm the requested {action} of {name} by setting confirm=true."}
-    argv = ["systemctl", action, "--no-pager", "--full", name] if action == "status" else ["systemctl", action, name]
-    if action != "status" and os.geteuid() != 0:
-        argv = ["sudo", "-n", "--"] + argv
+    try:
+        argv = pa.service_argv(name, action, elevated=action != "status" and not pa.is_root())
+    except pa.PlatformError as exc:
+        return {"error": str(exc)}
     if action != "status":
         logger.warning("PRIVILEGED service operation action=%s unit=%s", action, name)
     return _run_argv(argv, timeout=45)
@@ -2064,27 +2072,18 @@ async def manage_package(action: str, package: str = "", confirm: bool = False) 
         return {"error": "Invalid package name."}
     if action == "search":
         if not package: return {"error": "Provide a search term."}
-        return await asyncio.to_thread(_run_argv, ["apt-cache", "search", "--", package], 30)
+        return await asyncio.to_thread(_run_argv, pa.package_search_argv(package), 30)
     if action == "show":
         if not package: return {"error": "Provide a package name."}
-        return await asyncio.to_thread(_run_argv, ["apt-cache", "show", package], 30)
+        return await asyncio.to_thread(_run_argv, pa.package_show_argv(package), 30)
     if action == "list-upgradable":
-        return await asyncio.to_thread(_run_argv, ["apt", "list", "--upgradable"], 45)
+        return await asyncio.to_thread(_run_argv, pa.package_list_argv(), 45)
 
     if action in {"install", "remove"} and not package:
         return {"error": f"Provide a package name to {action}."}
     if action == "remove" and not confirm:
         return {"error": "confirmation_required", "detail": f"Confirm removal of package {package!r} by setting confirm=true."}
-    apt = ["apt-get"]
-    if os.geteuid() != 0:
-        apt.insert(0, "sudo")
-        apt.insert(1, "-n")
-    if action in {"install", "remove"}:
-        argv = apt + [action, "-y", "--", package]
-    elif action == "upgrade":
-        argv = apt + ["upgrade", "-y"]
-    else:
-        argv = apt + ["update"]
+    argv = pa.package_mutate_argv(action, package, elevated=not pa.is_root())
     command = shlex.join(argv)
     logger.warning("PRIVILEGED package operation action=%s package=%s", action, package or "(all)")
     return await create_command_job(command, timeout_seconds=1800, kind=f"package:{action}", trusted_admin=True)
@@ -2092,13 +2091,11 @@ async def manage_package(action: str, package: str = "", confirm: bool = False) 
 
 async def manage_schedule(action: str, schedule: str = "", command: str = "", unit: str = "") -> dict:
     if action == "list":
-        return await asyncio.to_thread(_run_argv, ["systemctl", "list-timers", "--all", "--no-pager"], 20)
+        return await asyncio.to_thread(_run_argv, pa.schedule_list_argv(), 20)
     if action == "cancel":
         if not re.fullmatch(r"agent-bridge-[a-f0-9-]{8,40}", unit):
             return {"error": "Invalid Agent Bridge timer unit."}
-        timer_result = await asyncio.to_thread(_run_argv, ["systemctl", "--user", "stop", unit + ".timer"], 20)
-        service_result = await asyncio.to_thread(_run_argv, ["systemctl", "--user", "stop", unit + ".service"], 20)
-        return {"timer": timer_result, "service": service_result}
+        return await asyncio.to_thread(_run_argv, pa.schedule_cancel_argv(unit), 20)
     if action != "create":
         return {"error": "Action must be list, create, or cancel."}
     if not schedule or len(schedule) > 100 or "\n" in schedule:
@@ -2613,7 +2610,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "restart": "Queued parent requests resume. Running chat requests become interrupted because model tool side effects may be uncertain. Software tasks resume automatically only if the last operation was read-only or fully recorded."
         },
         "capability_notes": {
-            "direct_command": "POST /api/command returns structured result, assistant-style message, and duration_ms without an Ollama round trip. Chat commands and background jobs execute with /bin/bash.",
+            "direct_command": "POST /api/command returns structured result, assistant-style message, and duration_ms without an Ollama round trip. Commands use the host shell (bash on Linux/macOS, PowerShell-aware on Windows).",
             "chat_execution": "Action requests, including clear follow-ups such as 'start building it', inherit the previous actionable user request and get one recovery turn if the model only narrates or performs read-only calls. Empty model responses also get one recovery turn and are never saved as blank assistant messages. Explicit website-build requests that still have no successfully queued durable task are automatically queued as a small educational full-stack demo in ~/Desktop/website, even if the model made partial setup changes. The fallback reuses an existing Express scaffold when present, otherwise it uses Python's standard library. Other requests that still omit a change tool return execution_status=not_executed and state no changes were made. Task creation retries only report an error when no task was successfully queued. The top-level software_tasks list contains task_id and status/events/diff URLs; task_queued means the task is still running, not complete.",
             "model_catalog": f"GET /api/tags caches Ollama results for {TAGS_CACHE_TTL_SECONDS} seconds by default. Refreshes, including ?refresh=true, are serialized and limited to one upstream lookup per {TAGS_MIN_REFRESH_SECONDS} seconds; stale cached results are returned during that interval or when Ollama is unavailable. If no stale catalog exists and Ollama is unreachable, models is empty and error explains why; Android should not poll more often than once per minute.",
             "long_tasks": f"POST /api/jobs returns a job; poll GET /api/jobs/{{job_id}}, cancel with DELETE /api/jobs/{{job_id}}. Up to {MAX_ACTIVE_JOBS} run at once with {MAX_QUEUED_JOBS} additional queued; excess requests return HTTP 429. Output is capped at {JOB_OUTPUT_MAX_CHARS} characters per stream and terminal records are pruned after {JOB_HISTORY_DAYS} days.",
@@ -2625,7 +2622,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "web": "GET /api/search?q=... supports direct search; model tool web_search tries DuckDuckGo then Bing and returns source URLs.",
             "desktop": "GET /api/desktop/diagnostics reports GUI prerequisites and X11 display geometry. Wayland capture calls the GNOME Shell Screenshot D-Bus interface directly (and can try grim when installed); it does not attempt XWayland root capture because that cannot read the composited desktop. X11 sessions use available native X11 backends. Input uses xdotool and requires X11/XWayland.",
             "files": "Browse the whole filesystem one directory at a time with GET /api/files. Read text with GET /api/files/content; write with PUT /api/file JSON {path,content,as_root,confirm}; copy/move with POST /api/files/transfer JSON {source,destination,operation,as_root,confirm}; upload with POST /api/upload?destination=...&as_root=true&confirm=true; download with GET /api/download; delete a file with DELETE /api/file?path=...&as_root=true&confirm=true. Privileged mutations require confirmation and transfers refuse to overwrite.",
-            "admin": "The service runs as snow. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
+            "admin": "The service runs as the bridge user. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
             "remote_connection": "Use the server's Tailscale IP or MagicDNS hostname and configured port as the base URL. This manifest reports the address used for the current request."
         },
         "file_browser_contract": {
@@ -3238,6 +3235,7 @@ def api_version():
         "ponytail_guide_enabled": PONYTAIL_GUIDE_ENABLED,
         "minimal_tool_schemas_enabled": MINIMAL_TOOL_SCHEMAS_ENABLED,
         "tool_result_compaction_enabled": TOOL_RESULT_COMPACTION_ENABLED,
+        "platform": pa.platform_info(),
     }
 
 

@@ -7,7 +7,11 @@ on:
 
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,6 +20,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Compile
-        run: python -m py_compile server.py watchdog.py benchmark_routes.py
+        run: python -m py_compile server.py platform_adapters.py watchdog.py benchmark_routes.py
       - name: Unit tests
         run: python -m unittest discover -s tests -v
