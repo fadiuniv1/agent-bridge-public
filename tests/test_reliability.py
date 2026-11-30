@@ -29,6 +29,7 @@ os.environ["AGENT_BRIDGE_DB_FILE"] = str(Path(_runtime.name) / "unused-at-import
 os.environ["AGENT_BRIDGE_LOG_FILE"] = str(Path(_runtime.name) / "test.log")
 
 import server  # noqa: E402
+import platform_adapters as pa  # noqa: E402
 import watchdog  # noqa: E402
 
 TEST_HTTP_TIMEOUT = 20.0
@@ -58,7 +59,7 @@ class IsolatedDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
     """Per-test isolated database, patching server.DB_FILE and running init_db."""
 
     def setUp(self):
-        self._temp = tempfile.TemporaryDirectory(prefix="agent-bridge-test-")
+        self._temp = tempfile.TemporaryDirectory(prefix="agent-bridge-test-", ignore_cleanup_errors=True)
         self.addCleanup(self._temp.cleanup)
         self.db_path = Path(self._temp.name) / "test.db"
         self.workspace = Path(self._temp.name) / "workspace"
@@ -794,7 +795,7 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
 
     def test_venv_interpreter_write_is_refused(self):
         with patch.object(server, "HOME_DIR", str(self.home_root)):
-            target = self.home_root / "venv" / "bin" / "python"
+            target = self.home_root / "venv" / ("Scripts" if pa.IS_WINDOWS else "bin") / "python"
             result = server.write_file(str(target), "malicious")
         self.assertIn("refusing", result)
         self.assertFalse(target.exists())
@@ -1091,7 +1092,7 @@ class WebsiteScaffoldTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             records = server._scaffold_website(tmp)
         self.assertEqual(len(records), 3)
-        self.assertEqual([r["arguments"]["path"].rsplit("/", 1)[-1] for r in records],
+        self.assertEqual([Path(r["arguments"]["path"]).name for r in records],
                          ["index.html", "styles.css", "README.md"])
         self.assertTrue(all(r["data"]["fallback_scaffold"] for r in records))
 
@@ -1099,6 +1100,7 @@ class WebsiteScaffoldTests(unittest.TestCase):
 class LaunchApplicationTests(unittest.TestCase):
     """Open-on-PC uses xdg-open for real absolute file paths."""
 
+    @unittest.skipUnless(pa.IS_LINUX, "xdg-open is Linux-specific")
     def test_absolute_file_path_uses_xdg_open(self):
         import tempfile
         from unittest.mock import MagicMock, patch
@@ -1163,7 +1165,7 @@ class WebsiteCompletionTests(unittest.TestCase):
             existing.write_text("<html><body>custom</body></html>")
             added = server._complete_website_files(tmp)
             self.assertEqual(len(added), 2)
-            self.assertEqual([a["arguments"]["path"].rsplit("/", 1)[-1] for a in added],
+            self.assertEqual([Path(a["arguments"]["path"]).name for a in added],
                              ["styles.css", "README.md"])
             self.assertEqual(existing.read_text(), "<html><body>custom</body></html>")
 

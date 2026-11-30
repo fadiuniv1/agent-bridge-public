@@ -194,3 +194,10 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK (unchanged); server 123/123 tests + smoke 11/11 + health/integrity; py_compile clean; service active after restart
 - Pushed: app <pending docs>; server <pending>
 - Deferred: Phase 6 readability refactor
+
+## 2026-11-30 21:30 — final plan Phase 6 + CI matrix fixes
+- Reviewed commits: app ca6209b / server d80179b
+- Log patterns: Windows CI exposed three genuine cross-OS bugs (SIGKILL constant, venv path guard, process-guard ordering) plus POSIX-only test fixtures
+- Fixes: extracted pure outcome helpers into outcomes.py; SIGKILL fallback, Windows venv path guard, guard ordering; test fixtures made path-separator agnostic; xdg-open test marked Linux-only; temp cleanup tolerant on Windows
+- Verification: app 43/43 tests + debug APK; server 123/123 tests + smoke 11/11 + health/integrity; py_compile clean
+- Pushed: app <unchanged>; server <pending>

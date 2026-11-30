@@ -104,7 +104,7 @@ def is_root() -> bool:
 def termination_signals() -> tuple[Any, Any]:
     if IS_WINDOWS:
         return getattr(signal, "CTRL_BREAK_EVENT", None), None
-    return signal.SIGTERM, signal.SIGKILL
+    return signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def terminate_process_tree(proc: Any, graceful: bool = True) -> None:
