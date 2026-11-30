@@ -24,7 +24,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-_runtime = tempfile.TemporaryDirectory(prefix="agent-bridge-tests-")
+_runtime = tempfile.TemporaryDirectory(prefix="agent-bridge-tests-", ignore_cleanup_errors=True)
 os.environ["AGENT_BRIDGE_DB_FILE"] = str(Path(_runtime.name) / "unused-at-import.db")
 os.environ["AGENT_BRIDGE_LOG_FILE"] = str(Path(_runtime.name) / "test.log")
 

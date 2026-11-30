@@ -1836,14 +1836,14 @@ def manage_process(action: str, pid: int = 0, signal_name: str = "TERM", confirm
         return {"error": "confirmation_required", "detail": "Set confirm=true after identifying the exact process to terminate."}
     if pid <= 1 or pid in {os.getpid(), os.getppid()}:
         return {"error": "Refusing to signal PID 1, Agent Bridge, or its parent process."}
+    if signal_name not in {"TERM", "INT", "HUP"}:
+        return {"error": "Allowed signals are TERM, INT, and HUP; SIGKILL is not exposed."}
     if not pa.IS_LINUX:
         return {"error": "Direct process signalling is available on Linux only."}
     signal_values = {
         "TERM": signal.SIGTERM, "INT": signal.SIGINT,
         "HUP": getattr(signal, "SIGHUP", signal.SIGTERM),
     }
-    if signal_name not in signal_values:
-        return {"error": "Allowed signals are TERM, INT, and HUP; SIGKILL is not exposed."}
     try:
         status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
         uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
