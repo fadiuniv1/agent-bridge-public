@@ -1306,6 +1306,11 @@ class TokenEfficiencyTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(server._env_flag("AB_FLAG"))
 
+    def test_redact_hides_org_ids_and_endpoints(self):
+        safe = server._redact("429 org_abc123 at http://100.67.1.2:8081")
+        self.assertNotIn("org_abc123", safe)
+        self.assertNotIn("100.67.1.2", safe)
+
     def test_task_model_never_uses_rtl_chat_model(self):
         available = ["qwen3.5:4b", "gemma3:4b"]
         self.assertEqual(server._select_task_model("gemma3:4b", available), "qwen3.5:4b")

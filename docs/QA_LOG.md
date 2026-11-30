@@ -74,3 +74,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 100/100 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server <pending>
 - Deferred: app logcat unavailable (device disconnected)
+
+## 2026-11-30 02:25 — nightly QA pass 3
+- Reviewed commits: app 13a923b / server b97e97c
+- Log patterns: no new server errors; app logcat still unavailable (device disconnected)
+- Fixes: queue dialog move/cancel buttons now have localized content descriptions; cloud org ids redacted from logs
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server <pending>
+- Deferred: device-side verification awaits reconnection

@@ -49,12 +49,14 @@ logger = logging.getLogger("agent-bridge")
 
 _URL_RE = re.compile(r"https?://[^\s\"']+")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+_ORG_RE = re.compile(r"org_[A-Za-z0-9_-]+")
 
 
 def _redact(text) -> str:
     """Strip URLs and bare IPs from anything written to the log."""
     value = _URL_RE.sub("<url>", str(text or ""))
-    return _IP_RE.sub("<ip>", value)
+    value = _IP_RE.sub("<ip>", value)
+    return _ORG_RE.sub("<org>", value)
 
 
 def _redact_arg(value):
