@@ -106,3 +106,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server QA log only
 - Deferred: remaining secondary-dialog strings; device verification
+
+## 2026-11-30 04:33 — nightly QA pass 7
+- Reviewed commits: app 928153e / server e4fcbfd
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: localized Bridge Tools section titles/descriptions and Done button (8 new keys per locale)
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server QA log only
+- Deferred: remaining chip labels; device verification
