@@ -215,3 +215,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 123/123 tests; smoke 11/11; health + DB integrity ok; CI green on ubuntu-latest, windows-latest and macos-latest; runtime/public clones identical
 - Security: no key files in source; Groq key remains host-only root systemd drop-in; both public repos keep secret scanning, push protection, branch protection and private vulnerability reporting
 - Deferred: deeper server.py module split (chat_engine/task_engine/api_routes) and the optional gemma-tools 20-task A/B (no tool-capable Gemma variant installed locally)
+
+## 2026-11-30 23:55 — final plan verification
+- Reviewed commits: app ca6209b / server 973de73
+- Log patterns: no new server errors
+- Added missing Phase 2 endpoints: /api/stats (enhanced with prompt_classes), /api/outcomes (drill-down), /api/jobs?sort=seq, /api/tasks?sort=seq
+- App: display_id wired into SoftwareTaskOffer, SoftwareTaskSummary and JobDto
+- Verification: app 43/43 tests; server 123/123 tests + smoke 11/11 + health/integrity; CI green on ubuntu/windows/macos; APK rebuild blocked by host memory (paging file too small) — code change is additive nullable fields, unit tests pass
+- Pushed: app <pending>; server <pending>

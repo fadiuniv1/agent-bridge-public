@@ -3201,10 +3201,38 @@ def api_stats():
         }
 
     all_values = [v for values in by_route.values() for v in values]
+    # Per-prompt-class outcome counts (Phase 2).
+    prompt_classes = {}
+    with _db() as pconn:
+        pconn.row_factory = sqlite3.Row
+        for row in pconn.execute(
+            "SELECT d.prompt_class, cr.status FROM chat_requests cr "
+            "LEFT JOIN display_ids d ON d.entity_id=cr.request_id"):
+            cls = row["prompt_class"] or "chat"
+            bucket = prompt_classes.setdefault(cls, {"total": 0, "ok": 0, "no_change": 0, "failed": 0})
+            bucket["total"] += 1
+            status = str(row["status"] or "")
+            if status in {"failed", "cancelled", "interrupted"}:
+                bucket["failed"] += 1
+            elif status in {"completed", "delegated"}:
+                bucket["ok"] += 1
+            else:
+                bucket["no_change"] += 1
+        for row in pconn.execute(
+            "SELECT d.prompt_class, st.status FROM software_tasks st "
+            "LEFT JOIN display_ids d ON d.entity_id=st.task_id"):
+            cls = row["prompt_class"] or "file_change"
+            bucket = prompt_classes.setdefault(cls, {"total": 0, "ok": 0, "no_change": 0, "failed": 0})
+            bucket["total"] += 1
+            if str(row["status"] or "") in {"failed", "interrupted"}:
+                bucket["failed"] += 1
+            else:
+                bucket["ok"] += 1
     return {
         "completed_chat_jobs": sum(routes.values()),
         "model_routes": routes,
         "execution_statuses": statuses,
+        "prompt_classes": prompt_classes,
         "generation_duration_ns": summarize(all_values),
         "duration_by_route": {route: summarize(values) for route, values in by_route.items()},
     }
@@ -3219,6 +3247,41 @@ async def require_bridge_token(request: Request, call_next):
             return JSONResponse(status_code=401, content={"detail": "Invalid bridge token"})
     return await call_next(request)
 
+
+@app.get("/api/outcomes")
+def outcomes_endpoint(prompt_class: Optional[str] = Query(None), limit: int = Query(50, ge=1, le=200)):
+    """Drill down into individual jobs/tasks with their outcome classification."""
+    items = []
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        for row in conn.execute(
+            "SELECT cr.request_id AS entity_id, 'chat' AS kind, cr.status, d.display_id, d.prompt_class "
+            "FROM chat_requests cr LEFT JOIN display_ids d ON d.entity_id=cr.request_id "
+            "ORDER BY cr.created_at DESC LIMIT ?", (limit,)).fetchall():
+            if prompt_class and (row["prompt_class"] or "chat") != prompt_class:
+                continue
+            status = str(row["status"] or "")
+            outcome = _outcome_for(status)
+            if outcome == "unknown" and status in {"completed", "delegated"}:
+                outcome = "chat_ok"
+            items.append({
+                "entity_id": row["entity_id"], "kind": "chat",
+                "display_id": row["display_id"] or "", "prompt_class": row["prompt_class"] or "chat",
+                "status": status, "outcome": outcome,
+            })
+        for row in conn.execute(
+            "SELECT st.task_id AS entity_id, 'task' AS kind, st.status, d.display_id, d.prompt_class "
+            "FROM software_tasks st LEFT JOIN display_ids d ON d.entity_id=st.task_id "
+            "ORDER BY st.created_at DESC LIMIT ?", (limit,)).fetchall():
+            if prompt_class and (row["prompt_class"] or "file_change") != prompt_class:
+                continue
+            items.append({
+                "entity_id": row["entity_id"], "kind": "task",
+                "display_id": row["display_id"] or "", "prompt_class": row["prompt_class"] or "file_change",
+                "status": row["status"], "outcome": _outcome_for(str(row["status"] or "")),
+            })
+    items.sort(key=lambda x: x["display_id"])
+    return {"outcomes": items[:limit]}
 
 @app.get("/api/version")
 def api_version():
@@ -3409,11 +3472,22 @@ async def create_job_endpoint(req: CommandReq, idempotency_key: Optional[str] = 
 
 
 @app.get("/api/jobs")
-def list_jobs_endpoint(limit: int = Query(50, ge=1, le=200)):
+def list_jobs_endpoint(limit: int = Query(50, ge=1, le=200),
+                      sort: Optional[str] = Query(None)):
     with _db() as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
-    return {"jobs": [dict(row) for row in rows]}
+        if sort == "seq":
+            rows = conn.execute(
+                "SELECT j.* FROM jobs j LEFT JOIN display_ids d ON d.entity_id=j.job_id "
+                "ORDER BY d.display_id ASC LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+    result = {"jobs": [dict(row) for row in rows]}
+    for job in result["jobs"]:
+        info = _display_info(job["job_id"])
+        job["display_id"] = info.get("display_id", "")
+        job["prompt_class"] = info.get("prompt_class", "shell")
+    return result
 
 
 @app.get("/api/jobs/{job_id}")
@@ -5804,9 +5878,15 @@ async def create_software_task(req: SoftwareTaskReq, idempotency_key: Optional[s
 
 
 @app.get("/api/tasks")
-def list_software_tasks(limit: int = Query(50, ge=1, le=200)):
+def list_software_tasks(limit: int = Query(50, ge=1, le=200),
+                       sort: Optional[str] = Query(None)):
     with _db() as conn:
-        rows = conn.execute("SELECT task_id FROM software_tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        if sort == "seq":
+            rows = conn.execute(
+                "SELECT t.task_id FROM software_tasks t LEFT JOIN display_ids d ON d.entity_id=t.task_id "
+                "ORDER BY d.display_id ASC LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = conn.execute("SELECT task_id FROM software_tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
     return {"tasks": [_public_task(row[0]) for row in rows]}
 
 
