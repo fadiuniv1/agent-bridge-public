@@ -98,3 +98,11 @@ repeat the same audit.
 - Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
 - Pushed: app <pending>; server QA log only
 - Deferred: remaining hardcoded strings in secondary dialogs; device verification
+
+## 2026-11-30 04:02 — nightly QA pass 6
+- Reviewed commits: app 24a9d34 / server ca2eafc
+- Log patterns: no new server errors; app logcat unavailable (device disconnected)
+- Fixes: task form labels localized in EN/HE/AR and the hardcoded /home/snow/project placeholder replaced with a generic <workspace> hint
+- Verification: app 43/43 tests + debug APK; server 101/101 tests + smoke 11/11 + health/integrity ok
+- Pushed: app <pending>; server QA log only
+- Deferred: remaining secondary-dialog strings; device verification
