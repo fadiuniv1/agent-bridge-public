@@ -1522,5 +1522,50 @@ class CloudNormalizerTests(unittest.TestCase):
         ], set())
         self.assertEqual(stale, [{"role": "assistant", "content": "Earlier answer"}])
 
+class StatsClassificationTests(IsolatedDatabaseTestCase):
+    def test_not_executed_counts_as_no_change(self):
+        import json
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,response_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("stats-noop", "stats-noop-key", "s", "h", "{}", "completed",
+                 json.dumps({"execution_status": "not_executed"}), now, now),
+            )
+            conn.execute(
+                "INSERT INTO display_ids(entity_id,kind,display_id,prompt_class) VALUES(?,?,?,?)",
+                ("stats-noop", "chat", "J-999990", "website"),
+            )
+            conn.commit()
+        result = server.api_stats()
+        bucket = result["prompt_classes"].get("website")
+        self.assertIsNotNone(bucket)
+        self.assertEqual(bucket["no_change"], 1)
+        self.assertEqual(bucket["ok"], 0)
+
+    def test_tools_invoked_counts_as_ok(self):
+        import json
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,response_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("stats-work", "stats-work-key", "s", "h", "{}", "completed",
+                 json.dumps({"execution_status": "tools_invoked"}), now, now),
+            )
+            conn.execute(
+                "INSERT INTO display_ids(entity_id,kind,display_id,prompt_class) VALUES(?,?,?,?)",
+                ("stats-work", "chat", "J-999991", "file_change"),
+            )
+            conn.commit()
+        bucket = server.api_stats()["prompt_classes"].get("file_change")
+        self.assertIsNotNone(bucket)
+        self.assertEqual(bucket["ok"], 1)
+        self.assertEqual(bucket["no_change"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

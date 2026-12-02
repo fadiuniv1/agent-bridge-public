@@ -3203,21 +3203,44 @@ def api_stats():
     all_values = [v for values in by_route.values() for v in values]
     # Per-prompt-class outcome counts (Phase 2).
     prompt_classes = {}
+
+    def _bucket(cls):
+        return prompt_classes.setdefault(
+            cls, {"total": 0, "ok": 0, "no_change": 0, "failed": 0})
+
     with _db() as pconn:
         pconn.row_factory = sqlite3.Row
+        # Chat requests: classify by execution_status from response_json,
+        # not by job status. A completed chat job can still be a no-op.
         for row in pconn.execute(
-            "SELECT d.prompt_class, cr.status FROM chat_requests cr "
+            "SELECT d.prompt_class, cr.status, cr.response_json FROM chat_requests cr "
             "LEFT JOIN display_ids d ON d.entity_id=cr.request_id"):
             cls = row["prompt_class"] or "chat"
-            bucket = prompt_classes.setdefault(cls, {"total": 0, "ok": 0, "no_change": 0, "failed": 0})
+            bucket = _bucket(cls)
             bucket["total"] += 1
+            raw = row["response_json"] or ""
+            execution = ""
+            try:
+                execution = str((json.loads(raw) or {}).get("execution_status") or "")
+            except (ValueError, TypeError):
+                pass
             status = str(row["status"] or "")
-            if status in {"failed", "cancelled", "interrupted"}:
-                bucket["failed"] += 1
-            elif status in {"completed", "delegated"}:
-                bucket["ok"] += 1
-            else:
+            outcome = _OUTCOMES.get(execution, "")
+            if outcome == "no_change":
                 bucket["no_change"] += 1
+            elif outcome in {"chat_ok", "work_done", "delegated"}:
+                bucket["ok"] += 1
+            elif outcome == "failed" or execution == "task_failed" or status in {"failed", "cancelled", "interrupted"}:
+                bucket["failed"] += 1
+            elif status in {"failed", "cancelled", "interrupted"}:
+                bucket["failed"] += 1
+            else:
+                # Unknown execution: treat as ok only if job completed cleanly,
+                # otherwise as a possible no-op so we never silently hide it.
+                if status in {"completed", "delegated"}:
+                    bucket["ok"] += 1
+                else:
+                    bucket["no_change"] += 1
         for row in pconn.execute(
             "SELECT d.prompt_class, st.status FROM software_tasks st "
             "LEFT JOIN display_ids d ON d.entity_id=st.task_id"):

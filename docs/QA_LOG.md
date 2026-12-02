@@ -223,3 +223,13 @@ repeat the same audit.
 - App: display_id wired into SoftwareTaskOffer, SoftwareTaskSummary and JobDto
 - Verification: app 43/43 tests; server 123/123 tests + smoke 11/11 + health/integrity; CI green on ubuntu/windows/macos; APK rebuild blocked by host memory (paging file too small) — code change is additive nullable fields, unit tests pass
 - Pushed: app <pending>; server <pending>
+
+## 2026-12-02 09:30 — log review + clearance
+- Reviewed logs: active agent_bridge.log (8 ERROR, all historical 2026-11-29/30: Groq 429, gemma tools, 2 chat failures); rotated .1 (25 ERROR, Nov 22-28, all pre-fix); journal since Dec 1 (6861 lines, zero errors/restarts); service uptime ~26h
+- DB before: chat 292 (7 failed, 26 interrupted), jobs 3 failed, tasks 17 dead, events 10957, msgs 566, display_ids 315; zero rows older than 14 days (retention policy already current)
+- Fixes: /api/stats per-class classification now reads execution_status from response_json (was using job status, reported no_change=0 despite 34 not_executed); added 2 regression tests (125/125 green)
+- Rotation: active log -> .2.gz, previous .1 -> .3.gz (compressed, verified); fresh active log started
+- DB cleanup: removed 33 dead chat jobs + 3 failed jobs + 17 dead tasks + 594 orphan events; kept all completed/delegated history, all 566 messages, all 315 display_ids and counters; VACUUM done; integrity ok
+- Verification: server 125/125 tests; smoke 11/11; stats now show no_change=34 (chat 10, website 15, review 1, file_change 8) matching raw execution_statuses; health zero active; DB integrity ok
+- Blocked: on-device queue clear — phone disconnected (adb devices empty, TCP 5555 refused); no app-side verification possible
+- Pushed: app <unchanged>; server <pending>
