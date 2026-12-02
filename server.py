@@ -3322,6 +3322,57 @@ def api_version():
     }
 
 
+AGENT_BRIDGE_VERSION = "1.0.0"
+AGENT_BRIDGE_RELEASES_URL = (
+    "https://api.github.com/repos/fadiuniv1/agent-bridge-public/releases/latest"
+)
+
+
+def _version_is_newer(candidate: str, current: str) -> bool:
+    """True if `candidate` semver-like string is strictly newer than `current`."""
+    def core(v: str):
+        v = str(v or "").strip().lstrip("vV").split("+", 1)[0]
+        main = v.split("-", 1)[0]
+        parts = [int("".join(ch for ch in seg if ch.isdigit()) or "0")
+                 for seg in main.split(".")]
+        return parts
+    c, cur = core(candidate), core(current)
+    for i in range(max(len(c), len(cur))):
+        a = c[i] if i < len(c) else 0
+        b = cur[i] if i < len(cur) else 0
+        if a != b:
+            return a > b
+    return False
+
+
+@app.get("/api/update/check")
+async def update_check():
+    """Report current server version and whether a newer bridge release exists."""
+    current = AGENT_BRIDGE_VERSION
+    latest = None
+    checked = False
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                AGENT_BRIDGE_RELEASES_URL,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "agent-bridge"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                latest = str(data.get("tag_name") or "").strip() or None
+                checked = True
+    except Exception:
+        checked = False
+    update_available = bool(latest and _version_is_newer(latest, current))
+    return {
+        "current_version": current,
+        "latest_version": latest,
+        "update_available": update_available,
+        "checked": checked,
+        "releases_url": AGENT_BRIDGE_RELEASES_URL.replace("/latest", ""),
+    }
+
+
 @app.get("/api/health")
 def api_health():
     """Return lightweight bridge liveness, uptime, job counts, and configured capacity."""
