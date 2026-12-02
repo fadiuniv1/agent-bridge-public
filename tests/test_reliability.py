@@ -283,6 +283,17 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         network = await self.get("/api/network/diagnostics")
         self.assertIn(network.status_code, (200, 503))
 
+    async def test_every_response_carries_a_request_correlation_id(self):
+        first = await self.get("/api/health")
+        self.assertEqual(first.status_code, 200)
+        generated = first.headers.get("X-Request-ID", "")
+        self.assertTrue(generated, "health response must include X-Request-ID")
+
+        supplied = "android-report-123"
+        second = await self.get("/api/version", headers={"X-Request-ID": supplied})
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.headers.get("X-Request-ID"), supplied)
+
     async def test_chat_job_persists_and_deduplicates_before_model_work(self):
         response = {"session_id": "test", "message": {"role": "assistant", "content": "ok"}, "software_tasks": []}
         with patch.object(server, "agent_chat", new=AsyncMock(return_value=response)) as model:
