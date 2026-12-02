@@ -3443,8 +3443,12 @@ def _host_resource_status() -> dict:
     except (AttributeError, OSError):
         result["load_average"] = None
     try:
-        result["disk_root_free_bytes"] = shutil.disk_usage("/").free
-        result["disk_home_free_bytes"] = shutil.disk_usage(HOME_DIR).free
+        root_disk = shutil.disk_usage("/")
+        result["disk_root_total_bytes"] = root_disk.total
+        result["disk_root_free_bytes"] = root_disk.free
+        home_disk = shutil.disk_usage(HOME_DIR)
+        result["disk_home_total_bytes"] = home_disk.total
+        result["disk_home_free_bytes"] = home_disk.free
     except OSError as exc:
         result["disk_error"] = str(exc)[:200]
     temperatures = []
