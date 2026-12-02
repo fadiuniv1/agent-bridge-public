@@ -3271,6 +3271,27 @@ async def require_bridge_token(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def request_correlation_id(request: Request, call_next):
+    """Attach a request-scoped correlation id to every HTTP response.
+
+    Callers may send their own X-Request-ID (echoed back) so a report from the
+    Android app can be matched to the exact bridge log lines. Generated ids are
+    random hex; no client-supplied value is written to logs verbatim beyond
+    this header, and the existing redaction filter still applies to messages.
+    """
+    supplied = request.headers.get("X-Request-ID", "").strip()[:64]
+    request_id = supplied or uuid.uuid4().hex
+    request.state.request_id = request_id
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.error("Request %s | unhandled error on %s %s", request_id, request.method, request.url.path)
+        raise
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
 @app.get("/api/outcomes")
 def outcomes_endpoint(prompt_class: Optional[str] = Query(None), limit: int = Query(50, ge=1, le=200)):
     """Drill down into individual jobs/tasks with their outcome classification."""
