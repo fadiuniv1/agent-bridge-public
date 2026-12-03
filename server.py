@@ -1110,9 +1110,10 @@ _PROTECTED_WRITE_PREFIXES = (
 def _is_protected_write_path(path: str) -> bool:
     """Refuse writes that could replace system binaries or a venv interpreter."""
     full = os.path.realpath(expand_path(path))
-    if any(full == prefix or full.startswith(prefix + os.sep)
-           for prefix in _PROTECTED_WRITE_PREFIXES):
-        return True
+    for prefix in _PROTECTED_WRITE_PREFIXES:
+        real_prefix = os.path.realpath(expand_path(prefix))
+        if full == real_prefix or full.startswith(real_prefix + os.sep):
+            return True
     normalized = full.replace(os.sep, "/") + "/"
     return any(marker in normalized for marker in (
         "/venv/bin/", "/.venv/bin/", "/venv/Scripts/", "/.venv/Scripts/",
