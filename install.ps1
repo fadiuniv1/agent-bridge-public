@@ -55,7 +55,7 @@ $Lines = @(
     "AGENT_BRIDGE_PORT=$Port",
     "HOME_DIR=$HOME"
 )
-if ($env:BRIDGE_API_TOKEN) { $Lines += "AGENT_BRIDGE_API_TOKEN=$($env:BRIDGE_API_TOKEN)" }
+if ($env:BRIDGE_API_TOKEN) { $Lines += "BRIDGE_API_TOKEN=$($env:BRIDGE_API_TOKEN)" }
 $Lines | Set-Content -Encoding UTF8 $EnvFile
 
 # Launcher (PowerShell-aware; no sudo/systemd)

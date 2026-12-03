@@ -82,7 +82,7 @@ Android guidance: poll `status_url` until terminal, then read `response` (same s
 
 ### Security controls (verified, not weakened)
 
-- Direct `sudo` in shell commands is blocked; privileged shell commands are allowlisted (`apt-get update/upgrade/install`, read-only systemctl/journalctl); arbitrary interpreters are disabled.
+- Direct `sudo` in shell commands is blocked; privileged shell commands are allowlisted (`apt-get update/upgrade/install`, read-only systemctl/journalctl); arbitrary interpreters are disabled. Shell expansions (`$...`, backticks) are also refused, since they can expand into `sudo` after the token check.
 - Privileged operations log a digest; `manage_packages` removal and `manage_service` start/stop/restart require `confirm=true`; `manage_process` refuses PID 1 and the service/parent PIDs, allows only TERM/INT/HUP, and only signals same-user processes.
 - File writes/uploads use atomic replace; deletes and privileged operations require confirmation; path handling uses `expand_path` with absolute-path policy; `transfer_file` now refuses overwrite (409).
 

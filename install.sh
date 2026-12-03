@@ -10,7 +10,10 @@
 #   CLOUD_BASE_URL / CLOUD_API_KEY / CLOUD_FAST_MODEL / CLOUD_STRONG_MODEL
 #   INSTALL_OLLAMA=1   install Ollama if missing (default 1)
 #   PULL_MODEL=...     optional model to pull after install (default: none)
+#   INSTALL_SUDOERS=1  opt in to passwordless sudo for the service user (default 0)
 set -euo pipefail
+# Keep the generated .env, venv and systemd drop-ins private to this user.
+umask 077
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${PORT:-8081}"
@@ -18,7 +21,7 @@ BIND_IP="${BIND_IP:-}"
 INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
 PULL_MODEL="${PULL_MODEL:-}"
 SERVICE_NAME="${SERVICE_NAME:-agent-bridge}"
-INSTALL_SUDOERS="${INSTALL_SUDOERS:-1}"
+INSTALL_SUDOERS="${INSTALL_SUDOERS:-0}"
 USER_NAME="${USER:-snow}"
 
 say() { printf '\n\033[36m[*]\033[0m %s\n' "$*"; }
@@ -65,6 +68,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   } >> "$ENV_FILE"
   say "Created $ENV_FILE (gitignored). Edit it to configure cloud models/token."
 fi
+chmod 600 "$ENV_FILE"
 
 # 5. Ollama (optional)
 if [[ "$INSTALL_OLLAMA" == "1" ]] && ! command -v ollama >/dev/null 2>&1; then
@@ -78,10 +82,12 @@ if [[ -n "$PULL_MODEL" ]] && command -v ollama >/dev/null 2>&1; then
   ollama pull "$PULL_MODEL" || warn "Model pull failed; run 'ollama pull $PULL_MODEL' later."
 fi
 
-# 6. Sudoers helper for bounded privileged operations
+# 6. Optional passwordless sudo for privileged tools (full root for the service user)
 if [[ "$INSTALL_SUDOERS" == "1" && -f "$INSTALL_DIR/enable_server_sudo.sh" ]]; then
-  say "Installing restricted sudoers rule for $USER_NAME"
+  warn "INSTALL_SUDOERS=1 grants $USER_NAME passwordless root. Only enable this on a trusted host."
   sudo "$INSTALL_DIR/enable_server_sudo.sh" "$USER_NAME" || warn "Sudoers rule not installed; privileged tools will require confirmation."
+else
+  say "Skipping passwordless sudo. Set INSTALL_SUDOERS=1 and rerun if you need privileged tools."
 fi
 
 # 7. systemd service

@@ -781,7 +781,8 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         result = await asyncio.to_thread(server.run_command, "sudo ls")
         self.assertIsNone(result["exit_code"])
         self.assertIn("blocked", result["stderr"])
-        ok = await asyncio.to_thread(server.run_command, "true")
+        # `true` is not a cmd.exe builtin; `echo` works on both bash and cmd.
+        ok = await asyncio.to_thread(server.run_command, "echo ok")
         self.assertEqual(ok["exit_code"], 0)
 
     async def test_absolute_sudo_path_is_blocked(self):
@@ -791,6 +792,66 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertIsNotNone(server._validate_privileged_shell("/usr/bin/sudo -n id"))
         self.assertTrue(server._has_sudo("/usr/bin/sudo -n id"))
         self.assertFalse(server._has_sudo("echo sudoers"))
+
+    async def test_file_endpoints_refuse_protected_paths(self):
+        protected = self.home_root / "protected"
+        protected.mkdir(exist_ok=True)
+        target = protected / "passwd"
+        target.write_text("original", encoding="utf-8")
+        source = self.workspace / "source.txt"
+        source.write_text("data", encoding="utf-8")
+        with patch.object(server, "_PROTECTED_WRITE_PREFIXES", (str(protected),)):
+            upload = await self.post(
+                "/api/upload",
+                params={"destination": str(protected)},
+                files={"file": ("new.txt", b"x")},
+            )
+            copy = await self.post(
+                "/api/files/transfer",
+                json={"source": str(source), "destination": str(protected / "copied.txt"), "operation": "copy"},
+            )
+            move = await self.post(
+                "/api/files/transfer",
+                json={"source": str(target), "destination": str(self.workspace / "stolen.txt"), "operation": "move"},
+            )
+            delete = await self.delete("/api/file", params={"path": str(target)})
+        self.assertEqual(upload.status_code, 403, upload.text)
+        self.assertEqual(copy.status_code, 403, copy.text)
+        self.assertEqual(move.status_code, 403, move.text)
+        self.assertEqual(delete.status_code, 403, delete.text)
+        self.assertTrue(target.exists())
+        self.assertFalse((protected / "new.txt").exists())
+        self.assertFalse((protected / "copied.txt").exists())
+
+    async def test_scheduled_commands_reject_shell_bypasses(self):
+        with patch.object(server, "_run_argv", new=MagicMock(return_value={"exit_code": 0})) as runner:
+            expansion = await server.manage_schedule("create", "daily", "echo $(id)")
+            sudo = await server.manage_schedule("create", "daily", "sudo id")
+            allowed = await server.manage_schedule("create", "daily", "echo ok")
+        self.assertIn("error", expansion)
+        self.assertIn("error", sudo)
+        self.assertEqual(allowed.get("exit_code"), 0)
+        self.assertEqual(runner.call_count, 1)
+
+    async def test_shell_expansion_cannot_bypass_sudo_policy(self):
+        # bash expands these into `sudo ...` after shlex.split has already
+        # decided there is no sudo token. They must never reach a shell.
+        payloads = (
+            "$(echo sudo) id -u",
+            "${x:-sudo} id -u",
+            "`echo sudo` id -u",
+            "$'\\x73udo' id -u",
+        )
+        for command in payloads:
+            with self.subTest(command=command):
+                self.assertTrue(server._has_shell_expansion(command))
+                result = await asyncio.to_thread(server.run_command, command)
+                self.assertIsNone(result["exit_code"])
+                self.assertIn("expansions", result["stderr"])
+        from starlette.exceptions import HTTPException
+        with self.assertRaises(HTTPException) as ctx:
+            await server.create_command_job("$(which sudo) id -u")
+        self.assertEqual(ctx.exception.status_code, 403)
 
     async def test_logs_line_count_is_bounded(self):
         self.assertEqual((await self.get("/api/logs?lines=0")).status_code, 422)

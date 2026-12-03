@@ -48,6 +48,9 @@ from outcomes import (
 )
 
 load_dotenv()
+# The macOS and Windows installers write their environment to this file because
+# launchd and the scheduled task do not use systemd's EnvironmentFile.
+load_dotenv(os.path.expanduser("~/.agent-bridge/agent-bridge.env"))
 
 LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_LOG_FILE", "~/agent-bridge/agent_bridge.log"))
 DB_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_DB_FILE", "~/agent-bridge/sessions.db"))
@@ -909,6 +912,16 @@ def _has_sudo(command: str) -> bool:
         return "sudo" in (command or "")
 
 
+def _has_shell_expansion(command: str) -> bool:
+    """Detect expansions the shell applies after the token-level sudo check.
+
+    `shlex.split("$(echo sudo) id")` sees no `sudo` token, but bash expands the
+    substitution and runs `sudo id`. The same applies to backticks, `${...}`
+    and `$'...'`. Refuse those constructs in commands that run through a shell.
+    """
+    return any(marker in (command or "") for marker in ("$", "`"))
+
+
 def _validate_privileged_shell(command: str) -> Optional[str]:
     """Allow only narrow administrative commands; arbitrary root shell is not exposed."""
     if _has_sudo(command):
@@ -1106,9 +1119,10 @@ _PROTECTED_WRITE_PREFIXES = (
 def _is_protected_write_path(path: str) -> bool:
     """Refuse writes that could replace system binaries or a venv interpreter."""
     full = os.path.realpath(expand_path(path))
-    if any(full == prefix or full.startswith(prefix + os.sep)
-           for prefix in _PROTECTED_WRITE_PREFIXES):
-        return True
+    for prefix in _PROTECTED_WRITE_PREFIXES:
+        real_prefix = os.path.realpath(expand_path(prefix))
+        if full == real_prefix or full.startswith(real_prefix + os.sep):
+            return True
     normalized = full.replace(os.sep, "/") + "/"
     return any(marker in normalized for marker in (
         "/venv/bin/", "/.venv/bin/", "/venv/Scripts/", "/.venv/Scripts/",
@@ -1248,6 +1262,10 @@ async def transfer_file_endpoint(req: FileTransferReq):
     source, destination = os.path.abspath(expand_path(req.source)), os.path.abspath(expand_path(req.destination))
     if source == destination:
         raise HTTPException(status_code=400, detail="Source and destination must differ.")
+    if _is_protected_write_path(destination):
+        raise HTTPException(status_code=403, detail="Refusing to transfer to a protected system or virtualenv path.")
+    if req.operation == "move" and _is_protected_write_path(source):
+        raise HTTPException(status_code=403, detail="Refusing to move a protected system or virtualenv path.")
     if os.path.isdir(source):
         try:
             if os.path.commonpath((source, destination)) == source:
@@ -1301,6 +1319,8 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
             return {"exit_code": None, "stdout": "", "stderr": "Command string is empty.", "timed_out": False}
         if len(command) > MAX_COMMAND_CHARS:
             return {"exit_code": None, "stdout": "", "stderr": f"Command exceeds {MAX_COMMAND_CHARS} characters.", "timed_out": False}
+        if _has_shell_expansion(command):
+            return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
         if not as_root and _has_sudo(command):
             return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
         if as_root:
@@ -1502,6 +1522,8 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
 async def create_command_job(command: str, cwd: str = "", timeout_seconds: int = 120, kind: str = "command", as_root: bool = False, idempotency_key: Optional[str] = None, trusted_admin: bool = False) -> dict:
     if not command or len(command) > MAX_COMMAND_CHARS:
         raise HTTPException(status_code=400, detail=f"Command must contain 1 to {MAX_COMMAND_CHARS} characters.")
+    if _has_shell_expansion(command):
+        raise HTTPException(status_code=403, detail="Shell expansions ($..., backticks) are not allowed in command jobs; they can bypass the sudo policy.")
     if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
     if as_root:
@@ -2149,6 +2171,10 @@ async def manage_schedule(action: str, schedule: str = "", command: str = "", un
         return {"error": "Provide a valid systemd calendar expression, such as 'daily' or '2026-12-01 09:00'."}
     if not command or len(command) > 4000:
         return {"error": "Provide a command (maximum 4000 characters)."}
+    if _has_shell_expansion(command):
+        return {"error": "Shell expansions ($..., backticks) are not allowed in scheduled commands; they can bypass the sudo policy."}
+    if _has_sudo(command):
+        return {"error": "Direct sudo in scheduled commands is blocked. Use the dedicated package, service, or privileged-file tools."}
     token = str(uuid.uuid4())
     unit = "agent-bridge-" + token
     argv = ["systemd-run", "--user", "--on-calendar", schedule, "--unit", unit, "--collect", "/bin/sh", "-lc", command]
@@ -6396,3 +6422,11 @@ def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(F
     except IsADirectoryError:
         raise HTTPException(status_code=400, detail="Directories are not supported by this route.")
     return {"status": "success", "path": full_path, "elevated": as_root or not os.access(os.path.dirname(full_path) or "/", os.W_OK)}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    _host = os.getenv("AGENT_BRIDGE_HOST") or os.getenv("BIND_IP") or "127.0.0.1"
+    _port = int(os.getenv("AGENT_BRIDGE_PORT") or os.getenv("PORT") or "8081")
+    uvicorn.run(app, host=_host, port=_port)

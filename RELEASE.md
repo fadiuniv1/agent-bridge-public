@@ -15,8 +15,10 @@ Optional env overrides: `BIND_IP`, `PORT`, `BRIDGE_API_TOKEN`, `AGENT_BRIDGE_API
 `CLOUD_API_KEY`, `CLOUD_FAST_MODEL`, `CLOUD_STRONG_MODEL`, `INSTALL_OLLAMA=0`,
 `PULL_MODEL`, `SERVICE_NAME`.
 
-It installs packages, venv, Ollama (optional), the restricted sudoers rule, writes and
-enables the systemd service at boot, runs all tests, then prints health URLs.
+It installs packages, venv, Ollama (optional), writes and enables the systemd service
+at boot, runs all tests, then prints health URLs. Passwordless sudo is opt-in with
+`INSTALL_SUDOERS=1` and grants the service user full root; leave it off unless you
+need privileged tools.
 
 ## Publishing a release (needs a GitHub token locally)
 This environment has no GitHub API token, so the release itself could not be created
