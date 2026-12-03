@@ -130,12 +130,12 @@ class WebsiteRecoveryTests(unittest.TestCase):
         self.assertIn("start_software_task", msg)
         self.assertIn("Do not reply with text", msg)
 
-    def test_auto_queue_only_after_both_recovery_turns(self):
+    def test_auto_queue_after_first_noop_recovery_turn(self):
         base = dict(action_required=True, has_software_task=False,
                     has_mutating_tool=False, is_website=True)
         self.assertFalse(server._should_auto_queue_website(
             **{**base, "mutation_recovery_turns": 0}))
-        self.assertFalse(server._should_auto_queue_website(
+        self.assertTrue(server._should_auto_queue_website(
             **{**base, "mutation_recovery_turns": 1}))
         self.assertTrue(server._should_auto_queue_website(
             **{**base, "mutation_recovery_turns": 2}))
