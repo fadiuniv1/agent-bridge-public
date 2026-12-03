@@ -20,12 +20,13 @@ import threading
 import tempfile
 import hashlib
 import ipaddress
+import socket
 import hmac
 from contextlib import asynccontextmanager, contextmanager
 import glob
 import httpx
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request, Header
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -848,10 +849,18 @@ def save_message_to_db(session_id: str, role: str, content: str):
         conn.commit()
 
 
-def clear_session_history(session_id: str):
+def reset_session_data(session_id: str):
     with _db() as conn:
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_turns WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_turns_archive WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM session_summaries WHERE session_id = ?", (session_id,))
         conn.commit()
+
+
+def clear_session_history(session_id: str):
+    reset_session_data(session_id)
 
 # --- Helper Functions & Tools ---
 def expand_path(path: str) -> str:
@@ -1247,6 +1256,8 @@ async def transfer_file_endpoint(req: FileTransferReq):
             pass
     if os.path.lexists(destination):
         raise HTTPException(status_code=409, detail="Destination already exists; overwrite is not supported.")
+    if _is_protected_write_path(destination) or (req.operation == "move" and _is_protected_write_path(source)):
+        raise HTTPException(status_code=403, detail="Refusing to transfer to/from a protected system or virtualenv executable path.")
     elevated = req.as_root
     if req.as_root and not req.confirm:
         raise HTTPException(status_code=409, detail="Privileged copy/move requires confirm=true after an explicit user request.")
@@ -1788,14 +1799,53 @@ def research(args: dict) -> dict:
         result["readme"] = {"url": readme_url, "content": content[:4000]}
     return result
 
+def _is_unsafe_fetch_host(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or host in {"localhost"} or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return True
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str.split("%")[0])
+        except Exception:
+            return True
+        if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return True
+        if ip.is_private and not ipaddress.ip_network("100.64.0.0/10").supernet_of(ipaddress.ip_network(f"{ip}/32")):
+            return True
+        if str(ip) == "169.254.169.254":
+            return True
+    return False
+
+
 def fetch_url(url: str) -> str:
     try:
         if not url.startswith("http"): url = "https://" + url
-        res = httpx.get(url, timeout=10, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
-        res.raise_for_status()
-        parser = TextOnlyParser()
-        parser.feed(res.text)
-        return " ".join(parser.parts)[:8000]
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return "Error fetching URL: only http/https URLs are allowed."
+        if _is_unsafe_fetch_host(parsed.hostname):
+            return "Error fetching URL: refusing to fetch private, loopback, or metadata addresses."
+        with httpx.Client(timeout=10, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            current = url
+            for _ in range(5):
+                res = client.get(current)
+                if res.is_redirect:
+                    loc = res.headers.get("location", "")
+                    current = urljoin(current, loc)
+                    p2 = urlparse(current)
+                    if p2.scheme not in {"http", "https"} or not p2.hostname or _is_unsafe_fetch_host(p2.hostname):
+                        return "Error fetching URL: redirect target is not allowed."
+                    continue
+                res.raise_for_status()
+                parser = TextOnlyParser()
+                parser.feed(res.text)
+                return " ".join(parser.parts)[:8000]
+        return "Error fetching URL: too many redirects."
     except Exception as e: return f"Error fetching URL: {str(e)}"
 
 
@@ -3163,11 +3213,8 @@ def api_session_state(session_id: str):
 
 @app.post("/api/session-state/reset")
 def api_reset_session_state(session_id: str):
-    """Forget a chat tab's task memory after the user explicitly asks to start fresh."""
-    with _db() as conn:
-        conn.execute("DELETE FROM session_state WHERE session_id=?", (session_id,))
-        conn.execute("DELETE FROM session_turns WHERE session_id=?", (session_id,))
-        conn.commit()
+    """Forget a chat tab's server-side messages and task memory after the user explicitly asks to start fresh."""
+    reset_session_data(session_id)
     return {"session_id": session_id, "reset": True}
 
 
@@ -4097,6 +4144,36 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     request_started = time.monotonic()
     if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
+    chat_idempotency_fingerprint = None
+    if idempotency_key:
+        _idem_payload = _chat_request_payload(req)
+        _idem_json = json.dumps(_idem_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        chat_idempotency_fingerprint = hashlib.sha256(_idem_json.encode("utf-8")).hexdigest()
+        with _db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT request_id,payload_hash,status,response_json FROM chat_requests WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            if existing:
+                ex_id, ex_hash, ex_status, ex_resp = existing
+                if ex_hash != chat_idempotency_fingerprint:
+                    conn.rollback()
+                    raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different chat request.")
+                if ex_status == "completed" and ex_resp:
+                    conn.rollback()
+                    try:
+                        cached = json.loads(ex_resp)
+                        cached["reused"] = True
+                        return cached
+                    except Exception:
+                        pass
+                if ex_status in ("queued", "running"):
+                    conn.rollback()
+                    raise HTTPException(status_code=409, detail="Duplicate Idempotency-Key is already in progress for /api/chat.")
+                conn.rollback()
+            else:
+                now = datetime.now(timezone.utc).isoformat()
+                conn.execute("INSERT OR IGNORE INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,created_at,updated_at) VALUES(?,?,?,?,?,'running',?,?)",
+                             (request_id, idempotency_key, req.session_id, chat_idempotency_fingerprint, _idem_json, now, now))
+                conn.commit()
     # Backward compatibility fallback: extract prompt if client sent 'messages' instead
     user_prompt = req.prompt
     if not user_prompt and req.messages:
@@ -4532,7 +4609,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     # Android client strips them before display anyway.
                     visible_content = final_content
                     save_message_to_db(req.session_id, "assistant", visible_content)
-                    return {
+                    _chat_result = {
                         "request_id": request_id,
                         "session_id": req.session_id,
                         "message": {"role": "assistant", "content": visible_content},
@@ -4549,6 +4626,15 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         "software_tasks": software_tasks,
                         "error": task_start_error or ("No change tool was invoked for this action request." if execution_status == "not_executed" else chat_error if not software_tasks else None),
                     }
+                    if idempotency_key and chat_idempotency_fingerprint:
+                        try:
+                            with _db() as conn:
+                                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, updated_at=? WHERE idempotency_key=? AND payload_hash=?",
+                                             (json.dumps(_chat_result, ensure_ascii=False, default=str), datetime.now(timezone.utc).isoformat(), idempotency_key, chat_idempotency_fingerprint))
+                                conn.commit()
+                        except Exception:
+                            pass
+                    return _chat_result
 
                 for tc in tool_calls:
                     fn = tc["function"]["name"]
@@ -4574,6 +4660,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         result = await handler(args)
                     else:
                         result = await asyncio.to_thread(handler, args)
+                        if inspect.isawaitable(result):
+                            result = await result
                     action = f"{fn}({list(args.values())[0] if args else ''})"
                     actions_taken.append(action)
                     if fn == "run_command" and isinstance(result, dict):
@@ -4653,7 +4741,16 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
-    return {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
+    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
+    if idempotency_key and chat_idempotency_fingerprint:
+        try:
+            with _db() as conn:
+                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, updated_at=? WHERE idempotency_key=? AND payload_hash=?",
+                             (json.dumps(_chat_result, ensure_ascii=False, default=str), datetime.now(timezone.utc).isoformat(), idempotency_key, chat_idempotency_fingerprint))
+                conn.commit()
+        except Exception:
+            pass
+    return _chat_result
 
 
 
@@ -5651,6 +5748,8 @@ async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str) -> A
         result = await handler(args)
     else:
         result = await asyncio.to_thread(handler, args)
+        if inspect.isawaitable(result):
+            result = await result
     if name == "manage_packages" and isinstance(result, dict) and result.get("job_id"):
         return await _wait_for_task_job(task_id, result)
     return result
@@ -6194,6 +6293,8 @@ async def upload_file(file: UploadFile = File(...), destination: str = Query("")
         if not filename or filename in {".", ".."}:
             raise HTTPException(status_code=400, detail="Invalid upload filename")
         file_path = os.path.join(target_dir, filename)
+        if _is_protected_write_path(file_path):
+            raise HTTPException(status_code=403, detail="Refusing to upload to a protected system or virtualenv executable path.")
         if as_root and not confirm:
             raise HTTPException(status_code=409, detail="Privileged upload requires confirm=true after an explicit user request.")
         total_bytes = 0
@@ -6271,6 +6372,8 @@ def download_file(path: str, as_root: bool = Query(False)):
 def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(False)):
     """Delete a single file at any filesystem path, using sudo when requested or required."""
     full_path = expand_path(path)
+    if _is_protected_write_path(full_path):
+        raise HTTPException(status_code=403, detail="Refusing to delete a protected system or virtualenv executable path.")
     if as_root and not confirm:
         raise HTTPException(status_code=409, detail="Privileged file deletion requires confirm=true after an explicit user request.")
     try:
