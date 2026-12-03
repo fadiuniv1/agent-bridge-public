@@ -47,6 +47,9 @@ from outcomes import (
 )
 
 load_dotenv()
+# The macOS and Windows installers write their environment to this file because
+# launchd and the scheduled task do not use systemd's EnvironmentFile.
+load_dotenv(os.path.expanduser("~/.agent-bridge/agent-bridge.env"))
 
 LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_LOG_FILE", "~/agent-bridge/agent_bridge.log"))
 DB_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_DB_FILE", "~/agent-bridge/sessions.db"))
@@ -1249,6 +1252,10 @@ async def transfer_file_endpoint(req: FileTransferReq):
     source, destination = os.path.abspath(expand_path(req.source)), os.path.abspath(expand_path(req.destination))
     if source == destination:
         raise HTTPException(status_code=400, detail="Source and destination must differ.")
+    if _is_protected_write_path(destination):
+        raise HTTPException(status_code=403, detail="Refusing to transfer to a protected system or virtualenv path.")
+    if req.operation == "move" and _is_protected_write_path(source):
+        raise HTTPException(status_code=403, detail="Refusing to move a protected system or virtualenv path.")
     if os.path.isdir(source):
         try:
             if os.path.commonpath((source, destination)) == source:
@@ -2113,6 +2120,10 @@ async def manage_schedule(action: str, schedule: str = "", command: str = "", un
         return {"error": "Provide a valid systemd calendar expression, such as 'daily' or '2026-12-01 09:00'."}
     if not command or len(command) > 4000:
         return {"error": "Provide a command (maximum 4000 characters)."}
+    if _has_shell_expansion(command):
+        return {"error": "Shell expansions ($..., backticks) are not allowed in scheduled commands; they can bypass the sudo policy."}
+    if _has_sudo(command):
+        return {"error": "Direct sudo in scheduled commands is blocked. Use the dedicated package, service, or privileged-file tools."}
     token = str(uuid.uuid4())
     unit = "agent-bridge-" + token
     argv = ["systemd-run", "--user", "--on-calendar", schedule, "--unit", unit, "--collect", "/bin/sh", "-lc", command]
@@ -6206,6 +6217,8 @@ async def upload_file(file: UploadFile = File(...), destination: str = Query("")
         if not filename or filename in {".", ".."}:
             raise HTTPException(status_code=400, detail="Invalid upload filename")
         file_path = os.path.join(target_dir, filename)
+        if _is_protected_write_path(file_path):
+            raise HTTPException(status_code=403, detail="Refusing to upload to a protected system or virtualenv path.")
         if as_root and not confirm:
             raise HTTPException(status_code=409, detail="Privileged upload requires confirm=true after an explicit user request.")
         total_bytes = 0
@@ -6283,6 +6296,8 @@ def download_file(path: str, as_root: bool = Query(False)):
 def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(False)):
     """Delete a single file at any filesystem path, using sudo when requested or required."""
     full_path = expand_path(path)
+    if _is_protected_write_path(full_path):
+        raise HTTPException(status_code=403, detail="Refusing to delete a protected system or virtualenv path.")
     if as_root and not confirm:
         raise HTTPException(status_code=409, detail="Privileged file deletion requires confirm=true after an explicit user request.")
     try:
@@ -6306,3 +6321,11 @@ def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(F
     except IsADirectoryError:
         raise HTTPException(status_code=400, detail="Directories are not supported by this route.")
     return {"status": "success", "path": full_path, "elevated": as_root or not os.access(os.path.dirname(full_path) or "/", os.W_OK)}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    _host = os.getenv("AGENT_BRIDGE_HOST") or os.getenv("BIND_IP") or "127.0.0.1"
+    _port = int(os.getenv("AGENT_BRIDGE_PORT") or os.getenv("PORT") or "8081")
+    uvicorn.run(app, host=_host, port=_port)

@@ -53,12 +53,16 @@ if [[ "$INSTALL_OLLAMA" == "1" ]] && ! command -v ollama >/dev/null; then
 fi
 
 ENV_FILE="$BRIDGE_DIR/agent-bridge.env"
-{
-  echo "AGENT_BRIDGE_HOST=$BIND_IP"
-  echo "AGENT_BRIDGE_PORT=$PORT"
-  echo "HOME_DIR=$HOME"
-  [[ -n "${BRIDGE_API_TOKEN:-}" ]] && echo "AGENT_BRIDGE_API_TOKEN=$BRIDGE_API_TOKEN"
-} > "$ENV_FILE"
+(
+  umask 077
+  {
+    echo "AGENT_BRIDGE_HOST=$BIND_IP"
+    echo "AGENT_BRIDGE_PORT=$PORT"
+    echo "HOME_DIR=$HOME"
+    [[ -n "${BRIDGE_API_TOKEN:-}" ]] && echo "BRIDGE_API_TOKEN=$BRIDGE_API_TOKEN"
+  } > "$ENV_FILE"
+)
+chmod 600 "$ENV_FILE"
 
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 LOG="$BRIDGE_DIR/agent-bridge.log"

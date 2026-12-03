@@ -19,7 +19,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-The installer sets up Python deps, systemd service, and basic checks. Useful env vars: `BIND_IP`, `PORT`, `BRIDGE_API_TOKEN`, `AGENT_BRIDGE_API_TOKEN`, `CLOUD_*`, `INSTALL_OLLAMA`, `PULL_MODEL`, `SERVICE_NAME`.
+The installer sets up Python deps, systemd service, and basic checks. Useful env vars: `BIND_IP`, `PORT`, `BRIDGE_API_TOKEN`, `CLOUD_*`, `INSTALL_OLLAMA`, `PULL_MODEL`, `SERVICE_NAME`. `BRIDGE_API_TOKEN` enables the `X-Bridge-Token` header used by the Android client; `AGENT_BRIDGE_API_TOKEN` enables Bearer auth for non-loopback requests.
 
 ## Running manually
 
@@ -84,8 +84,8 @@ python -m unittest discover -s tests -p "test_*.py"
 
 - Keep the bridge bound to localhost/Tailscale as appropriate for your setup.
 - Use auth tokens if needed.
-- Shell commands reject `sudo` tokens and any `$...`/backtick expansion, so a command cannot expand into a privileged one after validation.
-- Passwordless sudo is off by default. Set `INSTALL_SUDOERS=1` only when you need privileged tools, and only on a trusted host; it grants the service user full root. Generated `.env` files are created with mode `600`.
+- Shell commands reject `sudo` tokens and any `$...`/backtick expansion, so a command cannot expand into a privileged one after validation. This applies to one-off commands, command jobs, and scheduled commands.
+- Passwordless sudo is off by default. Set `INSTALL_SUDOERS=1` only when you need privileged tools, and only on a trusted host; it grants the service user full root. `install.sh` and `install-mac.sh` create the generated env file with mode `600`.
 - Review `SECURITY.md` and `RUNBOOK.md` before exposing or publishing changes.
 
 ## License
