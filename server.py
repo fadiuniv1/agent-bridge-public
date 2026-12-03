@@ -2236,7 +2236,10 @@ def desktop_control(action: str, text: str = "", key: str = "", x: int = 0, y: i
                 os.unlink(output)
         except OSError:
             logger.warning("Could not remove incomplete screenshot %s", output)
-        message = ("Wayland screenshot capture failed. Review the GNOME Shell D-Bus error in attempts; XWayland root capture is unsupported."
+        message = ("Wayland screenshot capture failed. On GNOME 50+, the systemd service may be denied org.gnome.Shell.Screenshot D-Bus access. "
+                   "Run the bridge as the logged-in desktop user (not a root/system service without a desktop session), or grant the service the required GNOME screenshot permission. "
+                   "Alternative: capture manually with GNOME Screenshot and attach/upload the file. "
+                   "Review attempts and desktop diagnostics for details."
                    if wayland else "All screenshot utilities failed or timed out. Review attempts and desktop diagnostics.")
         return {"error": message, "attempts": attempts, "diagnostics": desktop_diagnostics()}
 
@@ -2434,7 +2437,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "start_software_task",
-            "description": "Queue durable multi-step software work that may take minutes or hours. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder.",
+            "description": "Experimental: queue durable multi-step software work that may take minutes or hours. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder. Prefer inline chat/direct tools for small or uncertain changes.",
             "parameters": {"type": "object", "properties": {
                 "objective": {"type": "string", "description": "Complete implementation request, including the requested deliverable and destination"},
                 "workspace": {"type": "string", "description": "Existing project/workspace directory, e.g. ~/Desktop"},
@@ -4483,13 +4486,16 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    if action_required and not _has_mutating_tool_attempt(tool_results) and mutation_recovery_turns < 2:
-                        mutation_recovery_turns += 1
-                        action_retry_used = True
-                        logger.info("Request %s | No change tool; issuing mutation recovery turn %d", request_id, mutation_recovery_turns)
-                        messages.append({"role": "user", "content": _mutation_recovery_message(
-                            mutation_recovery_turns, req.tool_mode)})
-                        continue
+                    if action_required and not _has_mutating_tool_attempt(tool_results):
+                        max_mutation_recovery = 2 if _is_website_build_request(action_context) else 1
+                        if mutation_recovery_turns < max_mutation_recovery:
+                            mutation_recovery_turns += 1
+                            action_retry_used = True
+                            logger.info("Request %s | No change tool; issuing mutation recovery turn %d/%d", request_id, mutation_recovery_turns, max_mutation_recovery)
+                            messages.append({"role": "user", "content": _mutation_recovery_message(
+                                mutation_recovery_turns, req.tool_mode)})
+                            continue
+                        logger.info("Request %s | No change tool after %d recovery turn(s); returning not_executed", request_id, mutation_recovery_turns)
                     # The clean model answer is the user-facing text; tool cards and the
                     # verified-change block carry the execution details instead of a raw dump.
                     await maybe_auto_queue_website()
