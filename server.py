@@ -4487,7 +4487,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
                     if action_required and not _has_mutating_tool_attempt(tool_results):
-                        max_mutation_recovery = 2 if _is_website_build_request(action_context) else 1
+                        max_mutation_recovery = 1
                         if mutation_recovery_turns < max_mutation_recovery:
                             mutation_recovery_turns += 1
                             action_retry_used = True

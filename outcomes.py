@@ -57,9 +57,9 @@ def _mutation_recovery_message(turn: int, tool_mode: str) -> str:
 def _should_auto_queue_website(action_required: bool, mutation_recovery_turns: int,
                                has_software_task: bool, has_mutating_tool: bool,
                                is_website: bool) -> bool:
-    """True only after recovery turns are exhausted with no durable task and no change."""
+    """True after a no-op recovery turn for explicit website builds with no durable task/change."""
     return bool(
-        action_required and mutation_recovery_turns >= 2
+        action_required and mutation_recovery_turns >= 1
         and not has_software_task and not has_mutating_tool and is_website
     )
 
