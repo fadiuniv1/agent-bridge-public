@@ -4518,6 +4518,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             "No PC changes were made: the model did not invoke a change tool.",
                             reply_language,
                         )
+                        if _is_website_build_request(action_context):
+                            final_content += "\n\nTip: for heavy website builds on this host, selecting cloud:strong in the app can be faster when a cloud key is configured."
                         if question:
                             final_content += "\n\n" + question
                     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
