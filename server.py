@@ -900,6 +900,16 @@ def _has_sudo(command: str) -> bool:
         return "sudo" in (command or "")
 
 
+def _has_shell_expansion(command: str) -> bool:
+    """Detect expansions the shell applies after the token-level sudo check.
+
+    `shlex.split("$(echo sudo) id")` sees no `sudo` token, but bash expands the
+    substitution and runs `sudo id`. The same applies to backticks, `${...}`
+    and `$'...'`. Refuse those constructs in commands that run through a shell.
+    """
+    return any(marker in (command or "") for marker in ("$", "`"))
+
+
 def _validate_privileged_shell(command: str) -> Optional[str]:
     """Allow only narrow administrative commands; arbitrary root shell is not exposed."""
     if _has_sudo(command):
@@ -1290,6 +1300,8 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
             return {"exit_code": None, "stdout": "", "stderr": "Command string is empty.", "timed_out": False}
         if len(command) > MAX_COMMAND_CHARS:
             return {"exit_code": None, "stdout": "", "stderr": f"Command exceeds {MAX_COMMAND_CHARS} characters.", "timed_out": False}
+        if _has_shell_expansion(command):
+            return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
         if not as_root and _has_sudo(command):
             return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
         if as_root:
@@ -1491,6 +1503,8 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
 async def create_command_job(command: str, cwd: str = "", timeout_seconds: int = 120, kind: str = "command", as_root: bool = False, idempotency_key: Optional[str] = None, trusted_admin: bool = False) -> dict:
     if not command or len(command) > MAX_COMMAND_CHARS:
         raise HTTPException(status_code=400, detail=f"Command must contain 1 to {MAX_COMMAND_CHARS} characters.")
+    if _has_shell_expansion(command):
+        raise HTTPException(status_code=403, detail="Shell expansions ($..., backticks) are not allowed in command jobs; they can bypass the sudo policy.")
     if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
     if as_root:

@@ -781,7 +781,8 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         result = await asyncio.to_thread(server.run_command, "sudo ls")
         self.assertIsNone(result["exit_code"])
         self.assertIn("blocked", result["stderr"])
-        ok = await asyncio.to_thread(server.run_command, "true")
+        # `true` is not a cmd.exe builtin; `echo` works on both bash and cmd.
+        ok = await asyncio.to_thread(server.run_command, "echo ok")
         self.assertEqual(ok["exit_code"], 0)
 
     async def test_absolute_sudo_path_is_blocked(self):
@@ -791,6 +792,26 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertIsNotNone(server._validate_privileged_shell("/usr/bin/sudo -n id"))
         self.assertTrue(server._has_sudo("/usr/bin/sudo -n id"))
         self.assertFalse(server._has_sudo("echo sudoers"))
+
+    async def test_shell_expansion_cannot_bypass_sudo_policy(self):
+        # bash expands these into `sudo ...` after shlex.split has already
+        # decided there is no sudo token. They must never reach a shell.
+        payloads = (
+            "$(echo sudo) id -u",
+            "${x:-sudo} id -u",
+            "`echo sudo` id -u",
+            "$'\\x73udo' id -u",
+        )
+        for command in payloads:
+            with self.subTest(command=command):
+                self.assertTrue(server._has_shell_expansion(command))
+                result = await asyncio.to_thread(server.run_command, command)
+                self.assertIsNone(result["exit_code"])
+                self.assertIn("expansions", result["stderr"])
+        from starlette.exceptions import HTTPException
+        with self.assertRaises(HTTPException) as ctx:
+            await server.create_command_job("$(which sudo) id -u")
+        self.assertEqual(ctx.exception.status_code, 403)
 
     async def test_logs_line_count_is_bounded(self):
         self.assertEqual((await self.get("/api/logs?lines=0")).status_code, 422)

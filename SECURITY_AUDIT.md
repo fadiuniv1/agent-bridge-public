@@ -17,7 +17,7 @@
 | Private vulnerability reporting | **enabled** on both (GitHub API) |
 | Issue/PR templates + `SECURITY.md` reporting link | **added** on both |
 | CI | green — app `verify`, server `server tests` |
-| Tests | app 43/43; server 123/123; smoke 11/11 |
+| Tests | CI green on both repos; server suite currently 127 tests (1 environment skip) |
 | Local Android signing | optional gitignored `keystore.properties`; public clones build unsigned |
 | Signing keystore | outside git (`Temp\opencode\my-local-ai.jks`) — back it up if long-term continuity matters |
 

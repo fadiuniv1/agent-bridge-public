@@ -84,6 +84,8 @@ python -m unittest discover -s tests -p "test_*.py"
 
 - Keep the bridge bound to localhost/Tailscale as appropriate for your setup.
 - Use auth tokens if needed.
+- Shell commands reject `sudo` tokens and any `$...`/backtick expansion, so a command cannot expand into a privileged one after validation.
+- Passwordless sudo is off by default. Set `INSTALL_SUDOERS=1` only when you need privileged tools, and only on a trusted host; it grants the service user full root. Generated `.env` files are created with mode `600`.
 - Review `SECURITY.md` and `RUNBOOK.md` before exposing or publishing changes.
 
 ## License
