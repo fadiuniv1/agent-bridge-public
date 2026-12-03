@@ -2588,7 +2588,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
                 "compact": "Uses keyword-based tool selection to reduce prompt size and latency; may omit a relevant tool when wording is unusual.",
                 "direct": "Small inline tool set (read/write/run/research) with a short prompt. Work stays in the conversation; no task or background-job tools. Best for phone chat."
             },
-            "response_fields": ["request_id", "session_id", "message.role", "message.content", "assistant_text", "actions", "tool_results", "ollama_queue_wait_ms", "ollama", "error", "execution_status", "tool_retry_used", "software_tasks"],
+            "response_fields": ["request_id", "session_id", "message.role", "message.content", "assistant_text", "actions", "tool_results", "ollama_queue_wait_ms", "phase_timings_ms", "ollama", "error", "execution_status", "tool_retry_used", "software_tasks"],
             "image_input": "Optionally send images as base64 strings in an images array on the chat request. Up to 4 images and 16 MB total encoded data are accepted; the selected Ollama model must support vision.",
             "idempotency_key": "Legacy POST /api/chat remains synchronous. POST /api/chat/jobs accepts Idempotency-Key for the entire persisted request. POST /api/jobs accepts the same header for command jobs. Reuse a key only for the same payload; mismatched payloads return HTTP 409.",
             "client_requirements": [
@@ -4094,6 +4094,7 @@ async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb
 @app.post("/api/chat")
 async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"), stream_request_id: Optional[str] = None):
     request_id = uuid.uuid4().hex
+    request_started = time.monotonic()
     if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
     # Backward compatibility fallback: extract prompt if client sent 'messages' instead
@@ -4537,6 +4538,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         "actions": actions_taken,
                         "tool_results": tool_results,
                         "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1),
+                        "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)},
                         "ollama": {k: r_json[k] for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count") if k in r_json},
                         "execution_status": execution_status,
                         "tool_retry_used": action_retry_used,
@@ -4649,7 +4651,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
-    return {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
+    return {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
 
 
 
