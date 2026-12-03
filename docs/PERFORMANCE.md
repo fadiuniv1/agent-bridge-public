@@ -46,10 +46,19 @@ directional, not a controlled benchmark. The chat case changed from `qwen3.5:4b`
 
 ## Levers still available (Phase 2, not implemented)
 
-- Tool schemas are re-sent every turn — the largest fixed cost. Trim by task type and
+- Tool schemas are re-sent every turn - the largest fixed cost. Trim by task type and
   move long manifest text to an on-demand help endpoint.
 - Compact consumed tool results in history to one-line summaries.
 - Route long website builds to `cloud:strong` when the free key is configured.
+
+## 2026-12-03 website no-op fast-fail
+
+Explicit website-build requests that produce no mutating tool now skip the mutation-recovery
+model turn and auto-queue the durable `start_software_task` path immediately
+(`mutation_recovery_turns >= 0`, `max_mutation_recovery=0` for website builds). This saves
+one wasted model round trip on the common "minutes of generation, no file changes" case.
+It does **not** meet the <120 s median target for local `qwen3.5:4b` builds; that still
+needs schema trimming, stronger cloud routing/defaults, or host/model changes.
 
 ## Acceptance criteria for further work
 
