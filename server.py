@@ -4342,8 +4342,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             return {"error": str(exc.detail), "status_code": exc.status_code}
 
     async def maybe_auto_queue_website() -> bool:
-        """Queue durable website work when the model produced no change tool
-        after both mutation-recovery turns were exhausted."""
+        """Queue durable website work when the model produced no change tool."""
         if not _should_auto_queue_website(
             action_required, mutation_recovery_turns,
             bool(_chat_software_tasks(tool_results)),
@@ -4565,7 +4564,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
                     if action_required and not _has_mutating_tool_attempt(tool_results):
-                        max_mutation_recovery = 1
+                        max_mutation_recovery = 0 if _is_website_build_request(action_context) else 1
                         if mutation_recovery_turns < max_mutation_recovery:
                             mutation_recovery_turns += 1
                             action_retry_used = True
