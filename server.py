@@ -2705,7 +2705,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "write_text": {"method": "PUT", "route": "/api/file", "body": ["path", "content (maximum 2000000 characters)", "as_root", "confirm (required for privileged write)"], "response": ["status", "path", "chars", "elevated"]},
             "transfer": {"method": "POST", "route": "/api/files/transfer", "body": ["source", "destination", "operation (copy|move)", "as_root", "confirm"], "response": ["status", "operation", "source", "destination", "elevated"], "overwrite": "refused"},
             "upload": {"method": "POST", "route": "/api/upload", "query": ["destination", "as_root", "confirm"], "multipart_field": "file", "response": ["status", "path", "bytes", "elevated"], "limit_bytes": MAX_UPLOAD_BYTES},
-            "download": {"method": "GET", "route": "/api/download", "query": ["path", "as_root"], "response": "file stream"},
+            "download": {"method": "GET", "route": "/api/download", "query": ["path", "as_root", "confirm"], "response": "file stream"},
             "delete_file": {"method": "DELETE", "route": "/api/file", "query": ["path", "as_root", "confirm"], "response": ["status", "path", "elevated"], "directories": "not supported"},
             "elevation": "Requires host noninteractive sudo setup; otherwise elevated requests return HTTP 403 with setup instructions."
         },
@@ -6366,23 +6366,32 @@ async def upload_file(file: UploadFile = File(...), destination: str = Query("")
 
 
 @app.get("/api/download")
-def download_file(path: str, as_root: bool = Query(False)):
-    """Download a file from any filesystem path, using sudo when requested or required."""
+def download_file(path: str, as_root: bool = Query(False), confirm: bool = Query(False)):
+    """Download a file from any filesystem path, using sudo when requested and confirmed."""
     full_path = expand_path(path)
     if os.path.isdir(full_path):
         raise HTTPException(status_code=404, detail="File not found")
     try:
         if as_root:
+            if not confirm:
+                raise HTTPException(status_code=409, detail="Privileged download requires confirm=true after an explicit user request.")
             raise PermissionError("Elevated download requested")
         with open(full_path, "rb"):
             pass
         return FileResponse(full_path, filename=os.path.basename(full_path))
+    except HTTPException:
+        raise
     except PermissionError:
+        if as_root and not confirm:
+            raise HTTPException(status_code=409, detail="Privileged download requires confirm=true after an explicit user request.")
         fd, temporary = tempfile.mkstemp(prefix="agentbridge-download-")
         os.close(fd)
         result = _run_as_root_python(_ROOT_COPY_FILE_SCRIPT, [full_path, temporary], timeout=120)
         if result.returncode != 0:
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
             error = _root_access_error(result)
             status = 404 if "No such file or directory" in error else 403
             raise HTTPException(status_code=status, detail="Download needs elevated access: " + error)
