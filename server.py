@@ -146,6 +146,8 @@ PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
 MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
 # Enabled after the 2026-11-29 A/B; set to 0 to keep every tool result in full.
 TOOL_RESULT_COMPACTION_ENABLED = _env_flag("TOOL_RESULT_COMPACTION_ENABLED", True)
+# Durable/autonomous software delegation is experimental (issue #5); opt-in only.
+DURABLE_DELEGATION_ENABLED = _env_flag("DURABLE_DELEGATION_ENABLED", False)
 
 HOST_CONTEXT = (
     f"Host facts: {pa.SYSTEM}, user {os.path.basename(HOME_DIR)}, "
@@ -3411,6 +3413,7 @@ def api_version():
         "cloud_enabled": CLOUD_ENABLED,
         "auth_enabled": bool(BRIDGE_API_TOKEN),
         "ponytail_guide_enabled": PONYTAIL_GUIDE_ENABLED,
+        "durable_delegation_enabled": DURABLE_DELEGATION_ENABLED,
         "minimal_tool_schemas_enabled": MINIMAL_TOOL_SCHEMAS_ENABLED,
         "tool_result_compaction_enabled": TOOL_RESULT_COMPACTION_ENABLED,
         "platform": pa.platform_info(),
@@ -4328,6 +4331,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     cloud_fallback_used = False
 
     async def start_chat_software_task(args: dict):
+        if not DURABLE_DELEGATION_ENABLED:
+            return {"error": "Durable software-task delegation is experimental and disabled. Set DURABLE_DELEGATION_ENABLED=true to opt in (see issue #5)."}
         try:
             available_models = await asyncio.to_thread(_available_ollama_model_names)
             requested_model = args.get("model") or req.model
@@ -4367,6 +4372,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     async def maybe_auto_queue_website() -> bool:
         """Queue durable website work when the model produced no change tool."""
+        if not DURABLE_DELEGATION_ENABLED:
+            return False
         if not _should_auto_queue_website(
             action_required, mutation_recovery_turns,
             bool(_chat_software_tasks(tool_results)),
