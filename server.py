@@ -1263,9 +1263,9 @@ async def transfer_file_endpoint(req: FileTransferReq):
     if source == destination:
         raise HTTPException(status_code=400, detail="Source and destination must differ.")
     if _is_protected_write_path(destination):
-        raise HTTPException(status_code=403, detail="Refusing to transfer to a protected system or virtualenv path.")
+        raise HTTPException(status_code=403, detail="Refusing to transfer to a protected system or virtualenv executable path.")
     if req.operation == "move" and _is_protected_write_path(source):
-        raise HTTPException(status_code=403, detail="Refusing to move a protected system or virtualenv path.")
+        raise HTTPException(status_code=403, detail="Refusing to move a protected system or virtualenv executable path.")
     if os.path.isdir(source):
         try:
             if os.path.commonpath((source, destination)) == source:
@@ -1274,8 +1274,6 @@ async def transfer_file_endpoint(req: FileTransferReq):
             pass
     if os.path.lexists(destination):
         raise HTTPException(status_code=409, detail="Destination already exists; overwrite is not supported.")
-    if _is_protected_write_path(destination) or (req.operation == "move" and _is_protected_write_path(source)):
-        raise HTTPException(status_code=403, detail="Refusing to transfer to/from a protected system or virtualenv executable path.")
     elevated = req.as_root
     if req.as_root and not req.confirm:
         raise HTTPException(status_code=409, detail="Privileged copy/move requires confirm=true after an explicit user request.")
