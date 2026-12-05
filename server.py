@@ -6380,7 +6380,7 @@ def download_file(path: str, as_root: bool = Query(False), confirm: bool = Query
     """Download a file from any filesystem path, using sudo when requested and confirmed."""
     full_path = expand_path(path)
     if os.path.isdir(full_path):
-        raise HTTPException(status_code=404, detail="File not found")
+        raise HTTPException(status_code=400, detail="Directory download is not supported. Download a file path or archive the directory first.")
     try:
         if as_root:
             if not confirm:
