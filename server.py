@@ -3908,6 +3908,10 @@ def _extract_path_from_prompt(prompt: str) -> str:
     return m.group(1).rstrip('.,;:?!') if m else ""
 
 
+def _is_explicit_tool_request(prompt: str) -> bool:
+    return bool(re.search(r"\b(use tools?|use the tools?|check now|verify now|run (a|the) command|look up now|use tool)\b", prompt or "", re.I))
+
+
 def _live_status_kind(prompt: str) -> str:
     text = prompt.strip().lower()
     if re.search(r"\b(server logs?|bridge logs?|agent logs?|recent logs?|show logs?)\b", text):
@@ -4991,7 +4995,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     )
     if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results):
         execution_status = "not_executed"
-    explicit_tool_request = bool(re.search(r"\b(use tools?|use the tools?|check now|verify now|run (a|the) command|look up now|use tool)\b", action_context or "", re.I))
+    explicit_tool_request = _is_explicit_tool_request(action_context or "")
     grounded_by_tool = bool(tool_results)
     if explicit_tool_request and not grounded_by_tool and execution_status == "not_needed":
         fallback = (fallback.rstrip() + "\n\n[Note: No tools were run for this answer, so live system data was not verified.]").strip()
