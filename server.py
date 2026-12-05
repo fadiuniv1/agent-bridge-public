@@ -3895,20 +3895,24 @@ def _is_website_build_request(prompt: str) -> bool:
 def _is_live_system_status_request(prompt: str) -> bool:
     text = prompt.strip().lower()
     asks_status = re.search(
-        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address)\b",
+        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address|logs?|service|running)\b",
         text,
     )
-    asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b|which\b|is\b)\b", text)
+    asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b|which\b|is\b|tail\b|recent\b)\b", text)
     asks_howto = re.match(r"^(how do|how to|why|explain|teach|what does|what is a|what are)\b", text)
     return bool(asks_status and asks_live and not asks_howto)
 
 
 def _live_status_kind(prompt: str) -> str:
     text = prompt.strip().lower()
+    if re.search(r"\b(server logs?|bridge logs?|agent logs?|recent logs?|show logs?)\b", text):
+        return "logs"
     if re.search(r"\b(process(es)?|top\s+cpu|top\s+memory|running apps?|what('?s| is) running)\b", text):
         return "processes"
     if re.search(r"\b(network|tailscale|internet|connection|ip address|wifi|dns|ping)\b", text):
         return "network"
+    if re.search(r"\b(service|systemctl|running\?|is .*running|status of)\b", text) and re.search(r"\b(agent-bridge|agent bridge|ollama|tailscale|docker)\b", text):
+        return "service"
     return "system"
 
 
@@ -4461,7 +4465,35 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         status_data = await asyncio.to_thread(get_system_stats)
         tool_results.append({"tool": "get_system_status", "arguments": {}, "output": json.dumps(status_data, ensure_ascii=False, default=str), "data": status_data})
         actions_taken.append("get_system_status()")
-        if status_kind == "processes":
+        if status_kind == "logs":
+            logs = await asyncio.to_thread(get_server_logs, 40)
+            tool_results.append({"tool": "get_server_logs", "arguments": {"lines": 40}, "output": json.dumps(logs, ensure_ascii=False, default=str)[:12000], "data": logs})
+            actions_taken.append("get_server_logs(lines=40)")
+            log_text = (logs or {}).get("logs") if isinstance(logs, dict) else str(logs)
+            log_lines = [l for l in str(log_text or "").splitlines() if l.strip()][-20:]
+            lines = ["Recent agent-bridge logs (from live host tools):"]
+            lines.extend([f"- {l[:300]}" for l in log_lines] or ["- No logs returned."])
+        elif status_kind == "service":
+            svc = "agent-bridge"
+            lower = action_context.lower()
+            for name in ["agent-bridge", "ollama", "tailscale", "docker"]:
+                if name in lower:
+                    svc = name
+                    break
+            svc_data = await asyncio.to_thread(manage_service, svc, "status", False)
+            tool_results.append({"tool": "manage_service", "arguments": {"name": svc, "action": "status"}, "output": json.dumps(svc_data, ensure_ascii=False, default=str)[:12000], "data": svc_data})
+            actions_taken.append(f"manage_service(name={svc!r}, action='status')")
+            lines = [f"Service status for {svc} (from live host tools):"]
+            if isinstance(svc_data, dict):
+                for k in ["status", "active", "enabled", "details", "error"]:
+                    v = svc_data.get(k)
+                    if v not in (None, ""):
+                        lines.append(f"- {k}: {str(v)[:300]}")
+                if len(lines) == 1:
+                    lines.append(f"- {json.dumps(svc_data, ensure_ascii=False, default=str)[:800]}")
+            else:
+                lines.append(f"- {str(svc_data)[:800]}")
+        elif status_kind == "processes":
             processes = await asyncio.to_thread(list_processes)
             tool_results.append({"tool": "list_processes", "arguments": {}, "output": processes if isinstance(processes, str) else json.dumps(processes, ensure_ascii=False, default=str)})
             actions_taken.append("list_processes()")
