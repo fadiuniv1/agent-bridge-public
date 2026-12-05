@@ -3912,6 +3912,10 @@ def _is_explicit_tool_request(prompt: str) -> bool:
     return bool(re.search(r"\b(use tools?|use the tools?|check now|verify now|run (a|the) command|look up now|use tool)\b", prompt or "", re.I))
 
 
+def _no_guess_note() -> str:
+    return "[Note: No tools were run for this answer, so live system data was not verified.]"
+
+
 def _live_status_kind(prompt: str) -> str:
     text = prompt.strip().lower()
     if re.search(r"\b(server logs?|bridge logs?|agent logs?|recent logs?|show logs?)\b", text):
@@ -4998,8 +5002,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     explicit_tool_request = _is_explicit_tool_request(action_context or "")
     grounded_by_tool = bool(tool_results)
     if explicit_tool_request and not grounded_by_tool and execution_status == "not_needed":
-        fallback = (fallback.rstrip() + "\n\n[Note: No tools were run for this answer, so live system data was not verified.]").strip()
-        clean_answer = (clean_answer.rstrip() + "\n\n[Note: No tools were run for this answer, so live system data was not verified.]").strip() if clean_answer else clean_answer
+        note = _no_guess_note()
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
     if execution_status == "not_executed":
         bare_text = chat_error or ""
         question = _clean_noop_answer(bare_text)

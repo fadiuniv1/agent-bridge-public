@@ -1680,7 +1680,8 @@ class LiveStatusIntentTests(unittest.TestCase):
         self.assertEqual(_extract_path_from_prompt('How much disk space is left on /home/snow?'), '/home/snow')
 
     def test_explicit_tool_request_detected(self):
-        from server import _is_explicit_tool_request
+        from server import _is_explicit_tool_request, _no_guess_note
         self.assertTrue(_is_explicit_tool_request('What is the current system CPU and memory status? Use tools if needed and answer briefly.'))
         self.assertTrue(_is_explicit_tool_request('check now'))
         self.assertFalse(_is_explicit_tool_request('What is the current system CPU and memory status?'))
+        self.assertIn('No tools were run', _no_guess_note())
