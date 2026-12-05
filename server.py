@@ -4649,6 +4649,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "tool_retry_used": False,
             "model_route": "deterministic-status",
             "model_used": "system_status_tool",
+            "requested_model": req.model,
+            "route_reason": "grounded_live_status",
             "grounded_by_tool": True,
             "software_tasks": [],
         }
@@ -5003,7 +5005,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
-    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
+    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "requested_model": req.model, "route_reason": ("fast_path" if is_fast_path else "strong_path"), "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
     if idempotency_key and chat_idempotency_fingerprint:
         try:
             with _db() as conn:
