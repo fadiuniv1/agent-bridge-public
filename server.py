@@ -4986,6 +4986,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     )
     if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results):
         execution_status = "not_executed"
+    explicit_tool_request = bool(re.search(r"\b(use tools?|use the tools?|check now|verify now|run (a|the) command|look up now|use tool)\b", action_context or "", re.I))
+    grounded_by_tool = bool(tool_results)
+    if explicit_tool_request and not grounded_by_tool and execution_status == "not_needed":
+        fallback = (fallback.rstrip() + "\n\n[Note: No tools were run for this answer, so live system data was not verified.]").strip()
+        clean_answer = (clean_answer.rstrip() + "\n\n[Note: No tools were run for this answer, so live system data was not verified.]").strip() if clean_answer else clean_answer
     if execution_status == "not_executed":
         bare_text = chat_error or ""
         question = _clean_noop_answer(bare_text)
@@ -4998,7 +5003,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
-    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks}
+    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": "fast" if is_fast_path else "strong", "model_used": active_model, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
     if idempotency_key and chat_idempotency_fingerprint:
         try:
             with _db() as conn:
