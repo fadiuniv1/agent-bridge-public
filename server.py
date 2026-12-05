@@ -3895,12 +3895,17 @@ def _is_website_build_request(prompt: str) -> bool:
 def _is_live_system_status_request(prompt: str) -> bool:
     text = prompt.strip().lower()
     asks_status = re.search(
-        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address|logs?|service|running|ollama|models?)\b",
+        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address|logs?|service|running|ollama|models?|jobs?|tasks?|queue)\b",
         text,
     )
     asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b|which\b|is\b|tail\b|recent\b)\b", text)
     asks_howto = re.match(r"^(how do|how to|why|explain|teach|what does|what is a|what are)\b", text)
     return bool(asks_status and asks_live and not asks_howto)
+
+
+def _extract_path_from_prompt(prompt: str) -> str:
+    m = re.search(r"(/[^\s\"']+)", prompt or "")
+    return m.group(1).rstrip('.,;:') if m else ""
 
 
 def _live_status_kind(prompt: str) -> str:
@@ -3915,6 +3920,10 @@ def _live_status_kind(prompt: str) -> str:
         return "service"
     if re.search(r"\b(ollama|models? loaded|available models?)\b", text):
         return "ollama"
+    if re.search(r"\b(jobs?|tasks?|queue|queued|software task|chat job)\b", text) and re.search(r"\b(status|recent|running|active|show|list|what)\b", text):
+        return "jobs"
+    if re.search(r"\b(disk|storage|space|free space)\b", text) and _extract_path_from_prompt(prompt):
+        return "disk_path"
     return "system"
 
 
@@ -4492,6 +4501,41 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         lines.append(f"- {name}{size_gb}")
             else:
                 lines.append(f"- {json.dumps(tags, ensure_ascii=False, default=str)[:800]}")
+        elif status_kind == "disk_path":
+            req_path = _extract_path_from_prompt(action_context) or "/"
+            full_path = expand_path(req_path)
+            usage = await asyncio.to_thread(shutil.disk_usage, full_path)
+            disk_data = {"path": full_path, "total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
+            tool_results.append({"tool": "disk_usage", "arguments": {"path": full_path}, "output": json.dumps(disk_data, ensure_ascii=False), "data": disk_data})
+            actions_taken.append(f"disk_usage(path={full_path!r})")
+            used_pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
+            lines = [f"Disk usage (from live host tools): {full_path}",
+                     f"- Used: {usage.used/(1024**3):.2f} GiB / {usage.total/(1024**3):.2f} GiB ({used_pct:.1f}%)",
+                     f"- Free: {usage.free/(1024**3):.2f} GiB"]
+        elif status_kind == "jobs":
+            def _jobs_snapshot():
+                with _db() as conn:
+                    conn.row_factory = sqlite3.Row
+                    jobs = conn.execute("SELECT job_id,status,kind,command,created_at FROM jobs ORDER BY created_at DESC LIMIT 8").fetchall()
+                    tasks = conn.execute("SELECT task_id,status,description,created_at FROM software_tasks ORDER BY created_at DESC LIMIT 8").fetchall()
+                return {"jobs": [dict(r) for r in jobs], "software_tasks": [dict(r) for r in tasks]}
+            try:
+                snap = await asyncio.to_thread(_jobs_snapshot)
+            except Exception as e:
+                snap = {"error": str(e)[:300], "jobs": [], "software_tasks": []}
+            tool_results.append({"tool": "jobs_snapshot", "arguments": {"limit": 8}, "output": json.dumps(snap, ensure_ascii=False, default=str)[:12000], "data": snap})
+            actions_taken.append("jobs_snapshot(limit=8)")
+            lines = ["Recent jobs/tasks (from live host tools):"]
+            jobs = snap.get("jobs") or []
+            tasks = snap.get("software_tasks") or []
+            lines.append(f"- Jobs: {len(jobs)} shown")
+            for j in jobs[:5]:
+                lines.append(f"- job {j.get('job_id','')[:8]} {j.get('status','')} {str(j.get('command',''))[:80]}")
+            lines.append(f"- Software tasks: {len(tasks)} shown")
+            for t in tasks[:5]:
+                lines.append(f"- task {t.get('task_id','')[:8]} {t.get('status','')} {str(t.get('description',''))[:80]}")
+            if snap.get("error"):
+                lines.append(f"- Error: {snap['error']}")
         elif status_kind == "service":
             svc = "agent-bridge"
             lower = action_context.lower()
