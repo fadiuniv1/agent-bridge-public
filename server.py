@@ -3905,7 +3905,7 @@ def _is_live_system_status_request(prompt: str) -> bool:
 
 def _extract_path_from_prompt(prompt: str) -> str:
     m = re.search(r"(/[^\s\"']+)", prompt or "")
-    return m.group(1).rstrip('.,;:') if m else ""
+    return m.group(1).rstrip('.,;:?!') if m else ""
 
 
 def _live_status_kind(prompt: str) -> str:
@@ -4504,14 +4504,19 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         elif status_kind == "disk_path":
             req_path = _extract_path_from_prompt(action_context) or "/"
             full_path = expand_path(req_path)
-            usage = await asyncio.to_thread(shutil.disk_usage, full_path)
-            disk_data = {"path": full_path, "total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
-            tool_results.append({"tool": "disk_usage", "arguments": {"path": full_path}, "output": json.dumps(disk_data, ensure_ascii=False), "data": disk_data})
-            actions_taken.append(f"disk_usage(path={full_path!r})")
-            used_pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
-            lines = [f"Disk usage (from live host tools): {full_path}",
-                     f"- Used: {usage.used/(1024**3):.2f} GiB / {usage.total/(1024**3):.2f} GiB ({used_pct:.1f}%)",
-                     f"- Free: {usage.free/(1024**3):.2f} GiB"]
+            try:
+                usage = await asyncio.to_thread(shutil.disk_usage, full_path)
+                disk_data = {"path": full_path, "total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
+                tool_results.append({"tool": "disk_usage", "arguments": {"path": full_path}, "output": json.dumps(disk_data, ensure_ascii=False), "data": disk_data})
+                actions_taken.append(f"disk_usage(path={full_path!r})")
+                used_pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
+                lines = [f"Disk usage (from live host tools): {full_path}",
+                         f"- Used: {usage.used/(1024**3):.2f} GiB / {usage.total/(1024**3):.2f} GiB ({used_pct:.1f}%)",
+                         f"- Free: {usage.free/(1024**3):.2f} GiB"]
+            except Exception as e:
+                tool_results.append({"tool": "disk_usage", "arguments": {"path": full_path}, "output": json.dumps({"error": str(e)[:300], "path": full_path}, ensure_ascii=False)})
+                actions_taken.append(f"disk_usage(path={full_path!r})")
+                lines = [f"Disk usage (from live host tools): {full_path}", f"- Error: {str(e)[:300]}"]
         elif status_kind == "jobs":
             def _jobs_snapshot():
                 with _db() as conn:
