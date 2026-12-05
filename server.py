@@ -4448,7 +4448,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # Deterministic grounding for live system-status questions (avoid hallucinated metrics).
     live_status_request = _is_live_system_status_request(action_context) and not images
     if live_status_request and not action_required and not _is_website_build_request(action_context):
-        status_data = get_system_stats()
+        status_data = await asyncio.to_thread(get_system_stats)
         tool_results.append({"tool": "get_system_status", "arguments": {}, "output": json.dumps(status_data, ensure_ascii=False, default=str), "data": status_data})
         actions_taken.append("get_system_status()")
         resources = (status_data or {}).get("resources") or {}
