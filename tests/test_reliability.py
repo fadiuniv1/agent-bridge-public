@@ -1690,6 +1690,62 @@ class GroundedChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data.get("grounded_by_tool"))
         self.assertIn("get_server_logs(lines=40)", data.get("actions") or [])
 
+    async def test_grounded_processes_request_returns_processes_tool(self):
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}), \
+             patch.object(server, "list_processes", new_callable=AsyncMock, return_value={"processes": []}):
+            r = await self._post_chat("What processes are currently running?")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertIn("list_processes()", data.get("actions") or [])
+
+    async def test_grounded_network_request_returns_network_tool(self):
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}), \
+             patch.object(server, "network_diagnostics_endpoint", return_value={"tailscale": {"backend_state": "ok"}, "addresses": {}}):
+            r = await self._post_chat("Is tailscale connected?")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertIn("network_diagnostics()", data.get("actions") or [])
+
+    async def test_grounded_service_request_returns_service_tool(self):
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}), \
+             patch.object(server, "manage_service", return_value={"status": "active"}):
+            r = await self._post_chat("Is the agent-bridge service running?")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertTrue(any("manage_service" in str(a) for a in data.get("actions") or []))
+
+    async def test_grounded_ollama_request_returns_ollama_tool(self):
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}):
+            r = await self._post_chat("Which ollama models are available?")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertIn("ollama_tags(refresh=False)", data.get("actions") or [])
+
+    async def test_grounded_disk_path_request_returns_disk_tool(self):
+        class _DU:
+            total = 100
+            used = 40
+            free = 60
+
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}), \
+             patch("shutil.disk_usage", return_value=_DU()):
+            r = await self._post_chat("How much disk space is left on /home/snow?")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertTrue(any("disk_usage" in str(a) for a in data.get("actions") or []))
+
+    async def test_explicit_tool_request_without_tool_run_adds_no_guess_note(self):
+        r = await self._post_chat("look up now the latest release notes for the bridge")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertFalse(data.get("grounded_by_tool"))
+        self.assertIn("No tools were run", data.get("assistant_text") or data.get("message", {}).get("content") or "")
+
 
 class CloudChatResultTests(unittest.IsolatedAsyncioTestCase):
     """Cloud routing metadata: cloud success and cloud rate-limit fallback."""
