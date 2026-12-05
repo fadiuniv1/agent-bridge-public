@@ -342,7 +342,7 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertEqual(conflict.status_code, 409)
 
     async def test_privileged_command_audit_path_does_not_reference_uninitialized_hash(self):
-        with patch.object(server, "_run_job", new=AsyncMock()):
+        with patch.object(server.pa, "is_root", return_value=True), patch.object(server, "_run_job", new=AsyncMock()):
             response = await self.post("/api/jobs", json={"command": "apt-get update", "as_root": True})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["job"]["status"], "queued")
