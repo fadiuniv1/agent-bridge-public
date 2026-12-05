@@ -1668,3 +1668,13 @@ class LiveStatusIntentTests(unittest.TestCase):
     def test_does_not_match_howto(self):
         from server import _is_live_system_status_request
         self.assertFalse(_is_live_system_status_request('How do I check CPU usage on Linux?'))
+
+    def test_detects_ollama_jobs_and_disk_path(self):
+        from server import _is_live_system_status_request, _live_status_kind, _extract_path_from_prompt
+        self.assertTrue(_is_live_system_status_request('What ollama models are available right now?'))
+        self.assertEqual(_live_status_kind('What ollama models are available right now?'), 'ollama')
+        self.assertTrue(_is_live_system_status_request('show recent jobs status'))
+        self.assertEqual(_live_status_kind('show recent jobs status'), 'jobs')
+        self.assertTrue(_is_live_system_status_request('How much disk space is left on /home/snow?'))
+        self.assertEqual(_live_status_kind('How much disk space is left on /home/snow?'), 'disk_path')
+        self.assertEqual(_extract_path_from_prompt('How much disk space is left on /home/snow?'), '/home/snow')
