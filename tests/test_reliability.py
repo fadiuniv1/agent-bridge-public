@@ -1641,3 +1641,30 @@ class StatsClassificationTests(IsolatedDatabaseTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class LiveStatusIntentTests(unittest.TestCase):
+    def test_detects_system_status_question(self):
+        from server import _is_live_system_status_request, _live_status_kind
+        self.assertTrue(_is_live_system_status_request('What is the current system CPU and memory status?'))
+        self.assertEqual(_live_status_kind('What is the current system CPU and memory status?'), 'system')
+
+    def test_detects_process_question(self):
+        from server import _is_live_system_status_request, _live_status_kind
+        self.assertTrue(_is_live_system_status_request('What processes are using the most CPU right now?'))
+        self.assertEqual(_live_status_kind('What processes are using the most CPU right now?'), 'processes')
+
+    def test_detects_network_question(self):
+        from server import _is_live_system_status_request, _live_status_kind
+        self.assertTrue(_is_live_system_status_request('Is tailscale connected right now?'))
+        self.assertEqual(_live_status_kind('Is tailscale connected right now?'), 'network')
+
+    def test_detects_logs_and_service(self):
+        from server import _is_live_system_status_request, _live_status_kind
+        self.assertTrue(_is_live_system_status_request('show recent agent-bridge server logs'))
+        self.assertEqual(_live_status_kind('show recent agent-bridge server logs'), 'logs')
+        self.assertTrue(_is_live_system_status_request('is ollama running?'))
+        self.assertEqual(_live_status_kind('is ollama running?'), 'service')
+
+    def test_does_not_match_howto(self):
+        from server import _is_live_system_status_request
+        self.assertFalse(_is_live_system_status_request('How do I check CPU usage on Linux?'))
