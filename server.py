@@ -4452,7 +4452,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         tool_results.append({"tool": "get_system_status", "arguments": {}, "output": json.dumps(status_data, ensure_ascii=False, default=str), "data": status_data})
         actions_taken.append("get_system_status()")
         resources = (status_data or {}).get("resources") or {}
-        memory = (status_data or {}).get("memory") or {}
+        memory = (status_data or {}).get("memory")
+        if not isinstance(memory, dict):
+            memory = {}
+        if not isinstance(resources, dict):
+            resources = {}
         total_b = memory.get("total_bytes") or resources.get("total_bytes")
         avail_b = memory.get("available_bytes") or resources.get("available_bytes")
         used_pct = None
