@@ -3892,6 +3892,17 @@ def _is_website_build_request(prompt: str) -> bool:
     return bool(asks_to_build and asks_for_site)
 
 
+def _is_live_system_status_request(prompt: str) -> bool:
+    text = prompt.strip().lower()
+    asks_status = re.search(
+        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap)\b",
+        text,
+    )
+    asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b)\b", text)
+    asks_howto = re.match(r"^(how do|how to|why|explain|teach|what does|what is a|what are)\b", text)
+    return bool(asks_status and asks_live and not asks_howto)
+
+
 def _chat_turn_budget(action_context: str) -> int:
     """Number of model turns allowed: website builds > actions > chat."""
     if _is_website_build_request(action_context):
@@ -4433,6 +4444,83 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     request_dispatch = dict(DISPATCH)
     request_dispatch["start_software_task"] = start_chat_software_task
+
+    # Deterministic grounding for live system-status questions (avoid hallucinated metrics).
+    live_status_request = _is_live_system_status_request(action_context) and not images
+    if live_status_request and not action_required and not _is_website_build_request(action_context):
+        status_data = get_system_stats()
+        tool_results.append({"tool": "get_system_status", "arguments": {}, "output": json.dumps(status_data, ensure_ascii=False, default=str), "data": status_data})
+        actions_taken.append("get_system_status()")
+        resources = (status_data or {}).get("resources") or {}
+        memory = (status_data or {}).get("memory") or {}
+        total_b = memory.get("total_bytes") or resources.get("total_bytes")
+        avail_b = memory.get("available_bytes") or resources.get("available_bytes")
+        used_pct = None
+        if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)) and total_b > 0:
+            used_pct = max(0.0, min(100.0, ((float(total_b) - float(avail_b)) / float(total_b)) * 100.0))
+        load = resources.get("load_average")
+        cpu_count = resources.get("cpu_count")
+        lines = ["Current system status (from live host tools):"]
+        if isinstance(load, list) and load:
+            load_str = ", ".join(f"{float(x):.2f}" for x in load[:3] if isinstance(x, (int, float)))
+            if load_str:
+                lines.append(f"- Load average (1/5/15m): {load_str}" + (f" (CPU cores: {cpu_count})" if cpu_count else ""))
+        if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)):
+            to_gib = lambda n: float(n) / (1024**3)
+            used_gib = to_gib(float(total_b) - float(avail_b))
+            total_gib = to_gib(float(total_b))
+            pct = f" ({used_pct:.1f}% used)" if used_pct is not None else ""
+            lines.append(f"- Memory: {used_gib:.2f} GiB used / {total_gib:.2f} GiB total{pct}")
+        temps = resources.get("temperatures_celsius") or []
+        if isinstance(temps, list) and temps:
+            valid = [t for t in temps if isinstance(t, dict) and isinstance(t.get("celsius"), (int, float))]
+            if valid:
+                top = max(valid, key=lambda t: float(t["celsius"]))
+                lines.append(f"- Temperature: max {float(top['celsius']):.1f}°C ({top.get('zone','sensor')})")
+        disk_raw = status_data.get("disk")
+        if isinstance(disk_raw, str) and disk_raw.strip():
+            first = disk_raw.strip().splitlines()[-1].strip()
+            if first:
+                lines.append(f"- Disk: {first}")
+        else:
+            disk = status_data.get("disk_root") or {}
+            if isinstance(disk, dict):
+                dtotal = disk.get("total_bytes")
+                dfree = disk.get("free_bytes")
+                if isinstance(dtotal, (int, float)) and isinstance(dfree, (int, float)) and dtotal > 0:
+                    dused = float(dtotal) - float(dfree)
+                    lines.append(f"- Disk (root): {dused/(1024**3):.1f} GiB used / {float(dtotal)/(1024**3):.1f} GiB total")
+        uptime = status_data.get("uptime")
+        if isinstance(uptime, str) and uptime.strip():
+            lines.append(f"- Uptime: {uptime.strip().splitlines()[0][:200]}")
+        if len(lines) == 1:
+            lines.append("- Raw status collected; see tool_results for details.")
+        clean_answer = "\n".join(lines)
+        fallback = clean_answer
+        execution_status = "succeeded"
+        save_message_to_db(req.session_id, "assistant", clean_answer)
+        _chat_result = {
+            "request_id": request_id,
+            "session_id": req.session_id,
+            "message": {"role": "assistant", "content": fallback},
+            "assistant_text": clean_answer,
+            "actions": actions_taken,
+            "tool_results": tool_results,
+            "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1),
+            "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)},
+            "error": None,
+            "execution_status": execution_status,
+            "tool_retry_used": False,
+            "model_route": "deterministic-status",
+            "model_used": "system_status_tool",
+            "grounded_by_tool": True,
+            "software_tasks": [],
+        }
+        if idempotency_key and chat_idempotency_fingerprint:
+            with _db() as conn:
+                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, error=NULL, updated_at=? WHERE idempotency_key=?",
+                             (json.dumps(_chat_result, ensure_ascii=False, default=str), datetime.now(timezone.utc).isoformat(), idempotency_key))
+        return _chat_result
 
     # Text-only recovery after tools, and early tool feedback for the UI.
     available_models = _available_ollama_model_names()
