@@ -3895,7 +3895,7 @@ def _is_website_build_request(prompt: str) -> bool:
 def _is_live_system_status_request(prompt: str) -> bool:
     text = prompt.strip().lower()
     asks_status = re.search(
-        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address|logs?|service|running)\b",
+        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address|logs?|service|running|ollama|models?)\b",
         text,
     )
     asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b|which\b|is\b|tail\b|recent\b)\b", text)
@@ -3913,6 +3913,8 @@ def _live_status_kind(prompt: str) -> str:
         return "network"
     if re.search(r"\b(service|systemctl|running\?|is .*running|status of)\b", text) and re.search(r"\b(agent-bridge|agent bridge|ollama|tailscale|docker)\b", text):
         return "service"
+    if re.search(r"\b(ollama|models? loaded|available models?)\b", text):
+        return "ollama"
     return "system"
 
 
@@ -4473,6 +4475,23 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             log_lines = [l for l in str(log_text or "").splitlines() if l.strip()][-20:]
             lines = ["Recent agent-bridge logs (from live host tools):"]
             lines.extend([f"- {l[:300]}" for l in log_lines] or ["- No logs returned."])
+        elif status_kind == "ollama":
+            tags = await asyncio.to_thread(get_tags, False)
+            tool_results.append({"tool": "ollama_tags", "arguments": {"refresh": False}, "output": json.dumps(tags, ensure_ascii=False, default=str)[:12000], "data": tags})
+            actions_taken.append("ollama_tags(refresh=False)")
+            models = (tags or {}).get("models") if isinstance(tags, dict) else None
+            lines = ["Ollama status/models (from live host tools):"]
+            if isinstance(models, list):
+                lines.append(f"- Models available: {len(models)}")
+                for m in models[:15]:
+                    if isinstance(m, dict):
+                        name = m.get('name') or m.get('model') or 'unknown'
+                        details = m.get('details') or {}
+                        size = m.get('size')
+                        size_gb = f" ({float(size)/(1024**3):.1f} GB)" if isinstance(size, (int, float)) else ""
+                        lines.append(f"- {name}{size_gb}")
+            else:
+                lines.append(f"- {json.dumps(tags, ensure_ascii=False, default=str)[:800]}")
         elif status_kind == "service":
             svc = "agent-bridge"
             lower = action_context.lower()
