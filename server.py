@@ -4696,6 +4696,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     # Multi-file website work needs more turns; chat stays cheap.
     max_turns = _chat_turn_budget(action_context)
+    r_json = None
     if _is_website_build_request(action_context):
         system_prompt += (
             " This is a website build: in this response call write_file separately for index.html, "
@@ -5018,7 +5019,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
-    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": ("cloud" if _is_cloud_model(active_model) else ("fast" if is_fast_path else "strong")), "model_used": active_model, "requested_model": req.model, "route_reason": ("cloud_fallback_local" if cloud_fallback_used else ("cloud" if _is_cloud_model(active_model) else ("fast_path" if is_fast_path else "strong_path"))), "cloud_fallback_used": cloud_fallback_used, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
+    ollama_metrics = {k: r_json[k] for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count") if k in (r_json or {})} if r_json else {}
+    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "ollama": ollama_metrics, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": ("cloud" if _is_cloud_model(active_model) else ("fast" if is_fast_path else "strong")), "model_used": active_model, "requested_model": req.model, "route_reason": ("cloud_fallback_local" if cloud_fallback_used else ("cloud" if _is_cloud_model(active_model) else ("fast_path" if is_fast_path else "strong_path"))), "cloud_fallback_used": cloud_fallback_used, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
     if idempotency_key and chat_idempotency_fingerprint:
         try:
             with _db() as conn:
