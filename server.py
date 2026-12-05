@@ -3895,12 +3895,21 @@ def _is_website_build_request(prompt: str) -> bool:
 def _is_live_system_status_request(prompt: str) -> bool:
     text = prompt.strip().lower()
     asks_status = re.search(
-        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap)\b",
+        r"\b(cpu|memory|ram|disk|uptime|load average|load|temperature|temps?|system status|resource usage|swap|process(es)?|top|network|tailscale|internet|connection|ip address)\b",
         text,
     )
-    asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b)\b", text)
+    asks_live = re.search(r"\b(current|right now|now|live|status|usage|check|show|get|report|what\b|how much\b|which\b|is\b)\b", text)
     asks_howto = re.match(r"^(how do|how to|why|explain|teach|what does|what is a|what are)\b", text)
     return bool(asks_status and asks_live and not asks_howto)
+
+
+def _live_status_kind(prompt: str) -> str:
+    text = prompt.strip().lower()
+    if re.search(r"\b(process(es)?|top\s+cpu|top\s+memory|running apps?|what('?s| is) running)\b", text):
+        return "processes"
+    if re.search(r"\b(network|tailscale|internet|connection|ip address|wifi|dns|ping)\b", text):
+        return "network"
+    return "system"
 
 
 def _chat_turn_budget(action_context: str) -> int:
@@ -4448,57 +4457,80 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # Deterministic grounding for live system-status questions (avoid hallucinated metrics).
     live_status_request = _is_live_system_status_request(action_context) and not images
     if live_status_request and not action_required and not _is_website_build_request(action_context):
+        status_kind = _live_status_kind(action_context)
         status_data = await asyncio.to_thread(get_system_stats)
         tool_results.append({"tool": "get_system_status", "arguments": {}, "output": json.dumps(status_data, ensure_ascii=False, default=str), "data": status_data})
         actions_taken.append("get_system_status()")
-        resources = (status_data or {}).get("resources") or {}
-        memory = (status_data or {}).get("memory")
-        if not isinstance(memory, dict):
-            memory = {}
-        if not isinstance(resources, dict):
-            resources = {}
-        total_b = memory.get("total_bytes") or resources.get("total_bytes")
-        avail_b = memory.get("available_bytes") or resources.get("available_bytes")
-        used_pct = None
-        if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)) and total_b > 0:
-            used_pct = max(0.0, min(100.0, ((float(total_b) - float(avail_b)) / float(total_b)) * 100.0))
-        load = resources.get("load_average")
-        cpu_count = resources.get("cpu_count")
-        lines = ["Current system status (from live host tools):"]
-        if isinstance(load, list) and load:
-            load_str = ", ".join(f"{float(x):.2f}" for x in load[:3] if isinstance(x, (int, float)))
-            if load_str:
-                lines.append(f"- Load average (1/5/15m): {load_str}" + (f" (CPU cores: {cpu_count})" if cpu_count else ""))
-        if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)):
-            to_gib = lambda n: float(n) / (1024**3)
-            used_gib = to_gib(float(total_b) - float(avail_b))
-            total_gib = to_gib(float(total_b))
-            pct = f" ({used_pct:.1f}% used)" if used_pct is not None else ""
-            lines.append(f"- Memory: {used_gib:.2f} GiB used / {total_gib:.2f} GiB total{pct}")
-        temps = resources.get("temperatures_celsius") or []
-        if isinstance(temps, list) and temps:
-            valid = [t for t in temps if isinstance(t, dict) and isinstance(t.get("celsius"), (int, float))]
-            if valid:
-                top = max(valid, key=lambda t: float(t["celsius"]))
-                lines.append(f"- Temperature: max {float(top['celsius']):.1f}°C ({top.get('zone','sensor')})")
-        disk_raw = status_data.get("disk")
-        if isinstance(disk_raw, str) and disk_raw.strip():
-            first = disk_raw.strip().splitlines()[-1].strip()
-            if first:
-                lines.append(f"- Disk: {first}")
+        if status_kind == "processes":
+            processes = await asyncio.to_thread(list_processes)
+            tool_results.append({"tool": "list_processes", "arguments": {}, "output": processes if isinstance(processes, str) else json.dumps(processes, ensure_ascii=False, default=str)})
+            actions_taken.append("list_processes()")
+            proc_text = processes if isinstance(processes, str) else json.dumps(processes, ensure_ascii=False, default=str)
+            proc_lines = [l for l in proc_text.splitlines() if l.strip()][:12]
+            lines = ["Top processes (from live host tools):"]
+            lines.extend([f"- {l[:220]}" for l in proc_lines] or ["- No process data returned."])
+        elif status_kind == "network":
+            net = await asyncio.to_thread(network_diagnostics_endpoint)
+            tool_results.append({"tool": "network_diagnostics", "arguments": {}, "output": json.dumps(net, ensure_ascii=False, default=str), "data": net})
+            actions_taken.append("network_diagnostics()")
+            tailscale = (net or {}).get("tailscale") or {}
+            ts_state = tailscale.get("backend_state") or tailscale.get("status") or "unknown"
+            lines = ["Network diagnostics (from live host tools):", f"- Tailscale: {ts_state}"]
+            addrs = (net or {}).get("addresses") or {}
+            addr_out = addrs.get("stdout") if isinstance(addrs, dict) else None
+            if isinstance(addr_out, str) and addr_out.strip():
+                for l in addr_out.splitlines()[:8]:
+                    if l.strip():
+                        lines.append(f"- {l.strip()[:220]}")
         else:
-            disk = status_data.get("disk_root") or {}
-            if isinstance(disk, dict):
-                dtotal = disk.get("total_bytes")
-                dfree = disk.get("free_bytes")
-                if isinstance(dtotal, (int, float)) and isinstance(dfree, (int, float)) and dtotal > 0:
-                    dused = float(dtotal) - float(dfree)
-                    lines.append(f"- Disk (root): {dused/(1024**3):.1f} GiB used / {float(dtotal)/(1024**3):.1f} GiB total")
-        uptime = status_data.get("uptime")
-        if isinstance(uptime, str) and uptime.strip():
-            lines.append(f"- Uptime: {uptime.strip().splitlines()[0][:200]}")
-        if len(lines) == 1:
-            lines.append("- Raw status collected; see tool_results for details.")
+            resources = (status_data or {}).get("resources") or {}
+            memory = (status_data or {}).get("memory")
+            if not isinstance(memory, dict):
+                memory = {}
+            if not isinstance(resources, dict):
+                resources = {}
+            total_b = memory.get("total_bytes") or resources.get("total_bytes")
+            avail_b = memory.get("available_bytes") or resources.get("available_bytes")
+            used_pct = None
+            if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)) and total_b > 0:
+                used_pct = max(0.0, min(100.0, ((float(total_b) - float(avail_b)) / float(total_b)) * 100.0))
+            load = resources.get("load_average")
+            cpu_count = resources.get("cpu_count")
+            lines = ["Current system status (from live host tools):"]
+            if isinstance(load, list) and load:
+                load_str = ", ".join(f"{float(x):.2f}" for x in load[:3] if isinstance(x, (int, float)))
+                if load_str:
+                    lines.append(f"- Load average (1/5/15m): {load_str}" + (f" (CPU cores: {cpu_count})" if cpu_count else ""))
+            if isinstance(total_b, (int, float)) and isinstance(avail_b, (int, float)):
+                to_gib = lambda n: float(n) / (1024**3)
+                used_gib = to_gib(float(total_b) - float(avail_b))
+                total_gib = to_gib(float(total_b))
+                pct = f" ({used_pct:.1f}% used)" if used_pct is not None else ""
+                lines.append(f"- Memory: {used_gib:.2f} GiB used / {total_gib:.2f} GiB total{pct}")
+            temps = resources.get("temperatures_celsius") or []
+            if isinstance(temps, list) and temps:
+                valid = [t for t in temps if isinstance(t, dict) and isinstance(t.get("celsius"), (int, float))]
+                if valid:
+                    top = max(valid, key=lambda t: float(t["celsius"]))
+                    lines.append(f"- Temperature: max {float(top['celsius']):.1f}°C ({top.get('zone','sensor')})")
+            disk_raw = status_data.get("disk")
+            if isinstance(disk_raw, str) and disk_raw.strip():
+                first = disk_raw.strip().splitlines()[-1].strip()
+                if first:
+                    lines.append(f"- Disk: {first}")
+            else:
+                disk = status_data.get("disk_root") or {}
+                if isinstance(disk, dict):
+                    dtotal = disk.get("total_bytes")
+                    dfree = disk.get("free_bytes")
+                    if isinstance(dtotal, (int, float)) and isinstance(dfree, (int, float)) and dtotal > 0:
+                        dused = float(dtotal) - float(dfree)
+                        lines.append(f"- Disk (root): {dused/(1024**3):.1f} GiB used / {float(dtotal)/(1024**3):.1f} GiB total")
+            uptime = status_data.get("uptime")
+            if isinstance(uptime, str) and uptime.strip():
+                lines.append(f"- Uptime: {uptime.strip().splitlines()[0][:200]}")
+            if len(lines) == 1:
+                lines.append("- Raw status collected; see tool_results for details.")
         clean_answer = "\n".join(lines)
         fallback = clean_answer
         execution_status = "succeeded"
