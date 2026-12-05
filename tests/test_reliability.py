@@ -1691,6 +1691,53 @@ class GroundedChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("get_server_logs(lines=40)", data.get("actions") or [])
 
 
+class CloudChatResultTests(unittest.IsolatedAsyncioTestCase):
+    """Cloud routing metadata: cloud success and cloud rate-limit fallback."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        server.init_db()
+        if hasattr(server, '_RATE_LIMIT_STORE'):
+            server._RATE_LIMIT_STORE.clear()
+        transport = httpx.ASGITransport(app=server.app)
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", timeout=httpx.Timeout(10.0, connect=2.0))
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.tmp.cleanup()
+
+    async def test_cloud_success_returns_cloud_route_metadata(self):
+        with patch.object(server, "CLOUD_ENABLED", True), \
+             patch.object(server, "select_chat_model", return_value=("cloud:fast", False)), \
+             patch.object(server, "_post_cloud_chat", new_callable=AsyncMock, return_value=({"content": "CLOUD_OK"}, {"total_duration": 1.0, "load_duration": 2.0, "prompt_eval_count": 3, "eval_count": 4}, None)):
+            r = await self.client.post("/api/chat", json={"session_id": "s1", "model": "cloud:fast", "prompt": "Reply with exactly: CLOUD_OK"})
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data.get("model_route"), "cloud")
+        self.assertEqual(data.get("route_reason"), "cloud")
+        self.assertIs(data.get("cloud_fallback_used"), False)
+        self.assertEqual(data.get("model_used"), "cloud:fast")
+        self.assertEqual(data.get("requested_model"), "cloud:fast")
+
+    async def test_cloud_rate_limit_falls_back_to_local_and_marks_fallback(self):
+        ollama_result = type("R", (), {"status_code": 200, "text": "{}", "json": lambda self: {"message": {"content": "fallback-ok"}}})()
+        with patch.object(server, "CLOUD_ENABLED", True), \
+             patch.object(server, "select_chat_model", return_value=("cloud:fast", False)), \
+             patch.object(server, "_post_cloud_chat", new_callable=AsyncMock, side_effect=[
+                 (None, None, "Rate limit exceeded: 429 Too Many Requests"),
+                 ({"content": "fallback-ok"}, {"total_duration": 1.0, "load_duration": 2.0, "prompt_eval_count": 3, "eval_count": 4}, None),
+             ]), \
+             patch.object(server, "_post_ollama_with_retry", new_callable=AsyncMock, return_value=ollama_result):
+            r = await self.client.post("/api/chat", json={"session_id": "s1", "model": "cloud:fast", "prompt": "Reply with exactly: CLOUD_OK"})
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("cloud_fallback_used"))
+        self.assertEqual(data.get("route_reason"), "cloud_fallback_local")
+        self.assertEqual(data.get("model_used"), "qwen3.5:4b")
+        self.assertEqual(data.get("model_route"), "strong")
+
+
 class LiveStatusIntentTests(unittest.TestCase):
     def test_detects_system_status_question(self):
         from server import _is_live_system_status_request, _live_status_kind
