@@ -1642,6 +1642,55 @@ class StatsClassificationTests(IsolatedDatabaseTestCase):
 if __name__ == "__main__":
     unittest.main()
 
+class GroundedChatHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        server.init_db()
+        if hasattr(server, '_RATE_LIMIT_STORE'):
+            server._RATE_LIMIT_STORE.clear()
+        transport = httpx.ASGITransport(app=server.app)
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", timeout=httpx.Timeout(10.0, connect=2.0))
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.tmp.cleanup()
+
+    async def _post_chat(self, prompt):
+        with patch.object(server, "get_system_stats", return_value={"cpu_percent": 12.3, "memory": {"percent": 45.0}, "disks": []}), \
+             patch.object(server, "run_command", new_callable=AsyncMock, return_value={"ok": True, "stdout": "ok", "stderr": "", "exit_code": 0, "timed_out": False, "error": None}), \
+             patch.object(server, "list_processes", new_callable=AsyncMock, return_value={"ok": True, "processes": []}), \
+             patch.object(server, "read_file", new_callable=AsyncMock, return_value={"ok": True, "content": "hello", "error": None}), \
+             patch.object(server, "get_server_logs", return_value={"logs": "line1\\nline2"}), \
+             patch.object(server, "get_tags", return_value={"models": [{"name": "qwen3.5:4b"}]}), \
+             patch.object(server, "manage_service", return_value={"status": "active"}):
+            return await self.client.post("/api/chat", json={"session_id": "s1", "prompt": prompt})
+
+    async def test_grounded_status_request_returns_tool_backed_response(self):
+        r = await self._post_chat("What is the current system CPU and memory status? Use tools if needed and answer briefly.")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertEqual(data.get("model_route"), "deterministic-status")
+        self.assertEqual(data.get("route_reason"), "grounded_live_status")
+        self.assertIn("get_system_status()", data.get("actions") or [])
+        self.assertTrue(data.get("tool_results"))
+
+    async def test_grounded_jobs_request_returns_jobs_tool(self):
+        r = await self._post_chat("show recent jobs status")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertIn("jobs_snapshot(limit=8)", data.get("actions") or [])
+
+    async def test_grounded_logs_request_returns_logs_tool(self):
+        r = await self._post_chat("show recent server logs")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data.get("grounded_by_tool"))
+        self.assertIn("get_server_logs(lines=40)", data.get("actions") or [])
+
+
 class LiveStatusIntentTests(unittest.TestCase):
     def test_detects_system_status_question(self):
         from server import _is_live_system_status_request, _live_status_kind
