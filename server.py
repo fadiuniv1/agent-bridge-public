@@ -4225,7 +4225,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         with _db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT request_id,payload_hash,status,response_json FROM chat_requests WHERE idempotency_key=?", (idempotency_key,)).fetchone()
-            if existing:
+            is_own_job_row = bool(existing and stream_request_id and existing[0] == stream_request_id)
+            if existing and not is_own_job_row:
                 ex_id, ex_hash, ex_status, ex_resp = existing
                 if ex_hash != chat_idempotency_fingerprint:
                     conn.rollback()
@@ -4242,11 +4243,15 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     conn.rollback()
                     raise HTTPException(status_code=409, detail="Duplicate Idempotency-Key is already in progress for /api/chat.")
                 conn.rollback()
-            else:
+            elif not existing:
                 now = datetime.now(timezone.utc).isoformat()
                 conn.execute("INSERT OR IGNORE INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,created_at,updated_at) VALUES(?,?,?,?,?,'running',?,?)",
                              (request_id, idempotency_key, req.session_id, chat_idempotency_fingerprint, _idem_json, now, now))
                 conn.commit()
+            else:
+                # This row belongs to the background chat job currently executing
+                # this request (stream_request_id); resuming it is not a duplicate.
+                conn.rollback()
     # Backward compatibility fallback: extract prompt if client sent 'messages' instead
     user_prompt = req.prompt
     if not user_prompt and req.messages:

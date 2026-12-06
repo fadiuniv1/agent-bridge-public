@@ -5,6 +5,7 @@ test and initialized with ``server.init_db``) and isolated directories, so no
 test touches the production database or real system state.
 """
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -1792,6 +1793,42 @@ class CloudChatResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data.get("route_reason"), "cloud_fallback_local")
         self.assertEqual(data.get("model_used"), "qwen3.5:4b")
         self.assertEqual(data.get("model_route"), "strong")
+
+
+class ChatJobIdempotencyTests(unittest.IsolatedAsyncioTestCase):
+    """Background chat jobs own their chat_requests row; resuming must not 409."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        server.init_db()
+        if hasattr(server, "_RATE_LIMIT_STORE"):
+            server._RATE_LIMIT_STORE.clear()
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_background_job_can_resume_its_own_idempotency_row(self):
+        req = server.ChatReq(session_id="s1", model="cloud:fast", prompt="Reply with exactly: OK")
+        payload = server._chat_request_payload(req)
+        payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        fingerprint = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+        key = "job-key-self"
+        rid = "job-request-self"
+        now = datetime.now(timezone.utc).isoformat()
+        with server._db() as conn:
+            conn.execute(
+                "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,'running',?,?)",
+                (rid, key, "s1", fingerprint, payload_json, now, now),
+            )
+            conn.commit()
+        with patch.object(server, "CLOUD_ENABLED", True), \
+             patch.object(server, "select_chat_model", return_value=("cloud:fast", False)), \
+             patch.object(server, "_post_cloud_chat", new_callable=AsyncMock, return_value=({"content": "OK"}, {"total_duration": 1.0}, None)):
+            result = await server.agent_chat(req, idempotency_key=key, stream_request_id=rid)
+        self.assertEqual(result.get("model_route"), "cloud")
+        self.assertIsNone(result.get("error"))
 
 
 class LiveStatusIntentTests(unittest.TestCase):
