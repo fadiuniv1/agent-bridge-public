@@ -1906,3 +1906,54 @@ class LiveStatusIntentTests(unittest.TestCase):
         self.assertTrue(_is_explicit_tool_request('check now'))
         self.assertFalse(_is_explicit_tool_request('What is the current system CPU and memory status?'))
         self.assertIn('No tools were run', _no_guess_note())
+
+
+class DownloadSecurityTests(IsolatedDatabaseTestCase):
+    async def asyncSetUp(self):
+        transport = httpx.ASGITransport(app=server.app)
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", timeout=httpx.Timeout(TEST_HTTP_TIMEOUT))
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def get(self, url, **kwargs):
+        return await asyncio.wait_for(self.client.request("GET", url, **kwargs), timeout=TEST_HTTP_TIMEOUT)
+
+    async def test_download_permission_fallback_requires_confirmation(self):
+        target = str(Path(self._temp.name) / "secret.txt")
+        Path(target).write_text("top secret", encoding="utf-8")
+        real_open = open
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if str(path) == target and "r" in mode:
+                raise PermissionError("denied")
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=fake_open), patch.object(server, "_run_as_root_python") as run_root:
+            response = await self.get("/api/download", params={"path": target})
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("confirm=true", response.json()["detail"])
+        run_root.assert_not_called()
+
+    async def test_download_permission_fallback_runs_only_with_confirmation(self):
+        target = str(Path(self._temp.name) / "secret.txt")
+        Path(target).write_text("top secret", encoding="utf-8")
+        real_open = open
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if str(path) == target and "r" in mode:
+                raise PermissionError("denied")
+            return real_open(path, mode, *args, **kwargs)
+
+        def fake_root_copy(argv, **_kwargs):
+            # argv: [source, temp_dest] for _ROOT_COPY_FILE_SCRIPT
+            Path(argv[1]).write_text("top secret", encoding="utf-8")
+            return MagicMock(returncode=0, stdout=b"", stderr=b"")
+
+        with patch("builtins.open", side_effect=fake_open), patch.object(
+            server, "_run_as_root_python", side_effect=fake_root_copy
+        ) as run_root:
+            response = await self.get("/api/download", params={"path": target, "confirm": "true"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.text, "top secret")
+        run_root.assert_called_once()
