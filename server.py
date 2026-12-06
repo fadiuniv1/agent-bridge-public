@@ -5538,14 +5538,14 @@ def get_chat_request_events(request_id: str, after_id: int = Query(0, ge=0), lim
 
 
 @app.get("/api/chat/jobs/{request_id}/events/stream")
-async def stream_chat_request_events(request_id: str):
+async def stream_chat_request_events(request_id: str, after_id: int = Query(0, ge=0)):
     """SSE stream of chat job events: one event per new record, then a final status event."""
     if not _chat_request_public(request_id):
         raise HTTPException(status_code=404, detail="Chat job not found.")
     terminal = {"completed", "delegated", "failed", "cancelled", "interrupted"}
 
     async def event_stream():
-        last_event_id = 0
+        last_event_id = after_id
         while True:
             with _db() as conn:
                 conn.row_factory = sqlite3.Row

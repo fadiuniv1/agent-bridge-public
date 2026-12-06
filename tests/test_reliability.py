@@ -1831,6 +1831,38 @@ class ChatJobIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.get("error"))
 
 
+class ChatJobStreamCursorTests(IsolatedDatabaseTestCase):
+    async def test_sse_stream_resumes_after_the_client_cursor(self):
+        request_id = "stream-cursor-request"
+        now = self._now()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,updated_at,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (request_id, "stream-cursor-key", "s", "h", "{}", "completed", now, now),
+            )
+            for message in ("first-event", "second-event", "third-event"):
+                conn.execute(
+                    "INSERT INTO chat_request_events(request_id,event_type,message,created_at) VALUES(?,?,?,?)",
+                    (request_id, "token", message, now),
+                )
+            conn.commit()
+            event_ids = [row[0] for row in conn.execute(
+                "SELECT event_id FROM chat_request_events WHERE request_id=? ORDER BY event_id",
+                (request_id,)).fetchall()]
+        self.assertEqual(len(event_ids), 3)
+        cursor = event_ids[1]
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=5.0) as client:
+            response = await client.get(f"/api/chat/jobs/{request_id}/events/stream?after_id={cursor}")
+        self.assertEqual(response.status_code, 200)
+        body = response.text
+        self.assertIn("third-event", body)
+        self.assertIn("event: status", body)
+        self.assertNotIn("first-event", body)
+        self.assertNotIn("second-event", body)
+
+
 class LiveStatusIntentTests(unittest.TestCase):
     def test_detects_system_status_question(self):
         from server import _is_live_system_status_request, _live_status_kind
