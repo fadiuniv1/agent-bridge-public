@@ -6643,6 +6643,8 @@ def download_file(path: str, as_root: bool = Query(False), confirm: bool = Query
     except HTTPException:
         raise
     except PermissionError:
+        if not confirm:
+            raise HTTPException(status_code=409, detail="Download needs sudo; retry with confirm=true after confirming this privileged operation.")
         fd, temporary = tempfile.mkstemp(prefix="agentbridge-download-")
         os.close(fd)
         result = _run_as_root_python(_ROOT_COPY_FILE_SCRIPT, [full_path, temporary], timeout=120)
