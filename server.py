@@ -6669,6 +6669,7 @@ def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(F
         raise HTTPException(status_code=403, detail="Refusing to delete a protected system or virtualenv executable path.")
     if as_root and not confirm:
         raise HTTPException(status_code=409, detail="Privileged file deletion requires confirm=true after an explicit user request.")
+    elevated = False
     try:
         if as_root:
             raise PermissionError("Elevated delete requested")
@@ -6685,11 +6686,12 @@ def delete_file(path: str, as_root: bool = Query(False), confirm: bool = Query(F
             if "Is a directory" in detail:
                 raise HTTPException(status_code=400, detail="Directories are not supported by this route.")
             raise HTTPException(status_code=403, detail="Delete needs elevated access: " + detail)
+        elevated = True
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
     except IsADirectoryError:
         raise HTTPException(status_code=400, detail="Directories are not supported by this route.")
-    return {"status": "success", "path": full_path, "elevated": as_root or not os.access(os.path.dirname(full_path) or "/", os.W_OK)}
+    return {"status": "success", "path": full_path, "elevated": as_root or elevated}
 
 
 if __name__ == "__main__":
