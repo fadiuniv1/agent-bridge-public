@@ -1957,3 +1957,48 @@ class DownloadSecurityTests(IsolatedDatabaseTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.text, "top secret")
         run_root.assert_called_once()
+
+
+class DeleteSecurityTests(IsolatedDatabaseTestCase):
+    async def asyncSetUp(self):
+        transport = httpx.ASGITransport(app=server.app)
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", timeout=httpx.Timeout(TEST_HTTP_TIMEOUT))
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def delete(self, url, **kwargs):
+        return await asyncio.wait_for(self.client.request("DELETE", url, **kwargs), timeout=TEST_HTTP_TIMEOUT)
+
+    async def test_delete_permission_fallback_reports_elevated(self):
+        target = str(Path(self._temp.name) / "victim.txt")
+        Path(target).write_text("x", encoding="utf-8")
+        real_remove = os.remove
+
+        def fake_remove(path):
+            if str(path) == target:
+                raise PermissionError("denied")
+            return real_remove(path)
+
+        with patch("server.os.remove", side_effect=fake_remove), patch.object(
+            server, "_run_as_root_python", return_value=MagicMock(returncode=0, stdout=b"", stderr=b"")
+        ) as run_root:
+            response = await self.delete("/api/file", params={"path": target, "confirm": "true"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["elevated"])
+        run_root.assert_called_once()
+
+    async def test_delete_permission_fallback_requires_confirmation(self):
+        target = str(Path(self._temp.name) / "victim.txt")
+        Path(target).write_text("x", encoding="utf-8")
+
+        def fake_remove(path):
+            if str(path) == target:
+                raise PermissionError("denied")
+            return os.remove(path)
+
+        with patch("server.os.remove", side_effect=fake_remove), patch.object(server, "_run_as_root_python") as run_root:
+            response = await self.delete("/api/file", params={"path": target})
+
+        self.assertEqual(response.status_code, 409, response.text)
+        run_root.assert_not_called()
