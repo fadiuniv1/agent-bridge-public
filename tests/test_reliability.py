@@ -1944,7 +1944,7 @@ class DownloadSecurityTests(IsolatedDatabaseTestCase):
                 raise PermissionError("denied")
             return real_open(path, mode, *args, **kwargs)
 
-        def fake_root_copy(argv, **_kwargs):
+        def fake_root_copy(_code, argv, input_bytes=None, timeout=120):
             # argv: [source, temp_dest] for _ROOT_COPY_FILE_SCRIPT
             Path(argv[1]).write_text("top secret", encoding="utf-8")
             return MagicMock(returncode=0, stdout=b"", stderr=b"")
