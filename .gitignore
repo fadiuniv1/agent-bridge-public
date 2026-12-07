@@ -12,3 +12,4 @@ sessions-*.db
 !.env.example
 .coverage
 .pytest_cache/
+uploads/

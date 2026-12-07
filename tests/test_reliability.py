@@ -1646,7 +1646,9 @@ if __name__ == "__main__":
 class GroundedChatHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        db_patch = patch.object(server, "DB_FILE", str(Path(self.tmp.name) / "test.db"))
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
         server.init_db()
         if hasattr(server, '_RATE_LIMIT_STORE'):
             server._RATE_LIMIT_STORE.clear()
@@ -1753,7 +1755,9 @@ class CloudChatResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        db_patch = patch.object(server, "DB_FILE", str(Path(self.tmp.name) / "test.db"))
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
         server.init_db()
         if hasattr(server, '_RATE_LIMIT_STORE'):
             server._RATE_LIMIT_STORE.clear()
@@ -1800,7 +1804,9 @@ class ChatJobIdempotencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        server.DB_PATH = Path(self.tmp.name) / "test.db"
+        db_patch = patch.object(server, "DB_FILE", str(Path(self.tmp.name) / "test.db"))
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
         server.init_db()
         if hasattr(server, "_RATE_LIMIT_STORE"):
             server._RATE_LIMIT_STORE.clear()
