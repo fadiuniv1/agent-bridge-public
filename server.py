@@ -4177,6 +4177,15 @@ class ChatReq(BaseModel):
     language: str = ""
 
 
+class PureChatReq(BaseModel):
+    """App-owned conversation: the bridge runs inference only, with no tools or server history."""
+    session_id: str = "default_session"
+    model: str = "qwen3.5:4b"
+    system_prompt: str = ""
+    messages: Optional[List[Dict[str, Any]]] = None
+    prompt: Optional[str] = None
+
+
 class AgentNoteReq(BaseModel):
     source: str = "android-studio-agent"
     category: str = "update"
@@ -5720,6 +5729,80 @@ def _chat_request_payload(req: ChatReq) -> dict:
     return req.model_dump()
 
 
+async def _run_pure_chat_job(request_id: str, payload: dict):
+    """Run a plain conversation turn without tools, server history, or session mutation."""
+    _chat_request_event(request_id, "started", "Chat request started.")
+    session_id = str(payload.get("session_id") or "default_session")
+    model = str(payload.get("model") or "qwen3.5:4b")
+    system_prompt = str(payload.get("system_prompt") or "").strip()
+    messages = []
+    for item in payload.get("messages") or []:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = item.get("content")
+        if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+            messages.append({"role": role, "content": content})
+    if not messages:
+        messages = [{"role": "user", "content": str(payload.get("prompt") or "Hello")}]
+    num_ctx, prompt_budget_chars = _prompt_char_budget(model, system_prompt, messages[:-1], [])
+    last = messages[-1]
+    if len(last["content"]) > prompt_budget_chars:
+        _chat_request_event(request_id, "progress", "Condensing a large prompt for the model.")
+        condensed, meta = await _prepare_oversized_prompt(
+            last["content"],
+            request_id=request_id,
+            session_id=session_id,
+            max_chars=prompt_budget_chars,
+            allow_file=False,
+            on_progress=lambda message: _chat_request_event(request_id, "progress", message),
+        )
+        last = {**last, "content": condensed}
+        if meta.get("mode") not in (None, "none"):
+            _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
+    history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
+    history = _fit_history(messages[:-1], history_budget)
+    ollama_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]
+    ollama_payload = {
+        "model": model,
+        "messages": ollama_messages,
+        "stream": True,
+        "options": {
+            "num_ctx": num_ctx,
+            "num_predict": OLLAMA_NUM_PREDICT,
+            "temperature": OLLAMA_TEMPERATURE,
+        },
+    }
+    emit, flush = _make_token_emitter(request_id)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+        try:
+            message, stats, error = await _post_ollama_stream(client, ollama_payload, emit)
+        finally:
+            flush()
+    if error:
+        raise RuntimeError(error)
+    answer = str((message or {}).get("content") or "")
+    now = datetime.now(timezone.utc).isoformat()
+    result = {
+        "request_id": request_id,
+        "session_id": session_id,
+        "assistant_text": answer,
+        "message": {"role": "assistant", "content": answer},
+        "actions": [],
+        "tool_results": [],
+        "execution_status": "answered",
+        "model_used": model,
+        "ollama": stats or {},
+    }
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status='completed',response_json=?,updated_at=?,completed_at=? WHERE request_id=?",
+            (json.dumps(result, ensure_ascii=False, default=str), now, now, request_id),
+        )
+        conn.commit()
+    _chat_request_event(request_id, "completed", "Chat request completed.")
+
+
 async def _run_plan_job(request_id: str, payload: dict):
     """Generate a plan inside a durable chat request; the PC is never mutated."""
     _chat_request_event(request_id, "started", "Preparing a plan on the PC.")
@@ -5756,8 +5839,12 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status='running',started_at=?,updated_at=? WHERE request_id=? AND status='queued'", (now, now, request_id))
             conn.commit()
-        if str(payload.get("job_kind") or "chat") == "plan":
+        job_kind = str(payload.get("job_kind") or "chat")
+        if job_kind == "plan":
             await _run_plan_job(request_id, payload)
+            return
+        if job_kind == "pure_chat":
+            await _run_pure_chat_job(request_id, payload)
             return
         _chat_request_event(request_id, "started", "Background chat execution started.")
         # Show real text in the chat bubble immediately. On this host prompt evaluation
@@ -5933,6 +6020,31 @@ async def _enqueue_stored_request(payload: dict, idempotency_key: Optional[str])
 async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     """Persist a chat request and acknowledge it immediately; GET its status while it runs."""
     return await _enqueue_stored_request(_chat_request_payload(req), idempotency_key)
+
+
+@app.post("/api/chat/pure/jobs", status_code=202)
+async def enqueue_pure_chat_request(req: PureChatReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    """Persist an app-owned conversation turn so phone or network loss cannot drop the answer."""
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        for item in reversed(req.messages or []):
+            if isinstance(item, dict) and item.get("role") == "user":
+                prompt = str(item.get("content") or "").strip()
+                break
+    payload = {
+        "session_id": req.session_id,
+        "model": req.model,
+        "job_kind": "pure_chat",
+        "tool_mode": "direct",
+        "prompt": prompt or "Hello",
+        "system_prompt": req.system_prompt,
+        "messages": req.messages,
+        "images": None,
+        "allowed_tools": None,
+        "plan_approved": False,
+        "language": "",
+    }
+    return await _enqueue_stored_request(payload, idempotency_key)
 
 
 @app.post("/api/plan/jobs", status_code=202)
