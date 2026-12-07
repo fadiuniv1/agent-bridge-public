@@ -3093,6 +3093,17 @@ def _effective_num_ctx(model: str) -> int:
     return max(1024, min(int(OLLAMA_NUM_CTX), cap))
 
 
+_TEMPLATE_TOKEN_PATTERN = re.compile(
+    r"<\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|"
+    r"begin_of_text|end_of_turn|start_of_turn)\|>"
+)
+
+
+def _strip_template_tokens(text: str) -> str:
+    """Drop chat-template control tokens that some models emit as visible text."""
+    return _TEMPLATE_TOKEN_PATTERN.sub("", str(text or "")).strip()
+
+
 def _estimate_tokens(text: str) -> int:
     """Conservative token estimate without loading a tokenizer."""
     value = str(text or "")
@@ -5782,7 +5793,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             flush()
     if error:
         raise RuntimeError(error)
-    answer = str((message or {}).get("content") or "")
+    answer = _strip_template_tokens(str((message or {}).get("content") or ""))
     now = datetime.now(timezone.utc).isoformat()
     result = {
         "request_id": request_id,
