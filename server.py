@@ -3413,9 +3413,8 @@ async def _small_model_text(system: str, user: str, max_tokens: int = 700) -> st
     return str((data.get("message") or {}).get("content") or "").strip()
 
 
-@app.post("/api/plan")
-async def api_plan(req: PlanReq):
-    """Preview a short plan before the agent writes files. Never mutates the PC."""
+async def _build_plan(req: PlanReq, on_progress=None) -> dict:
+    """Generate a short plan without mutating the PC or calling tools."""
     state = get_session_state(req.session_id)
     context = ""
     if state["workspace"]:
@@ -3444,6 +3443,7 @@ async def api_plan(req: PlanReq):
             session_id=req.session_id,
             max_chars=prompt_budget,
             allow_file=False,
+            on_progress=on_progress,
         )
     text = await _small_model_text(system, plan_prompt + context, max_tokens=500)
     return {
@@ -3453,6 +3453,12 @@ async def api_plan(req: PlanReq):
         "requires_approval": len(state["files"]) > 0 or _requires_pc_action(req.prompt),
         "chunking": chunking,
     }
+
+
+@app.post("/api/plan")
+async def api_plan(req: PlanReq):
+    """Preview a short plan before the agent writes files. Never mutates the PC."""
+    return await _build_plan(req)
 
 
 @app.post("/api/review")
@@ -4158,6 +4164,8 @@ def get_server_logs(lines: int = Query(50, ge=1, le=500)):
 class ChatReq(BaseModel):
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
+    # "plan" runs the planning pipeline inside a durable job; "chat" is normal.
+    job_kind: str = "chat"
     # Direct mode keeps work inline in the conversation; full is opt-in delegation.
     tool_mode: str = "direct"
     prompt: Optional[str] = None
@@ -5688,8 +5696,13 @@ def _chat_request_public(request_id: str) -> Optional[dict]:
     if not row:
         return None
     result = dict(row)
+    try:
+        stored_payload = json.loads(result.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        stored_payload = {}
     result.pop("payload_json", None)
     result.pop("idempotency_key", None)
+    result["job_kind"] = str(stored_payload.get("job_kind") or "chat")
     result["response"] = json.loads(result.pop("response_json")) if result.get("response_json") else None
     created = _parse_timestamp(result.get("created_at"))
     updated = _parse_timestamp(result.get("updated_at"))
@@ -5707,6 +5720,30 @@ def _chat_request_payload(req: ChatReq) -> dict:
     return req.model_dump()
 
 
+async def _run_plan_job(request_id: str, payload: dict):
+    """Generate a plan inside a durable chat request; the PC is never mutated."""
+    _chat_request_event(request_id, "started", "Preparing a plan on the PC.")
+    req = PlanReq(
+        prompt=str(payload.get("prompt") or ""),
+        session_id=str(payload.get("session_id") or ""),
+        tool_mode=str(payload.get("tool_mode") or "direct"),
+    )
+    result = await _build_plan(
+        req,
+        on_progress=lambda message: _chat_request_event(request_id, "progress", message),
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status='completed',response_json=?,updated_at=?,completed_at=? WHERE request_id=?",
+            (json.dumps(result, ensure_ascii=False, default=str), now, now, request_id),
+        )
+        conn.commit()
+    _chat_request_event(request_id, "completed", "Plan ready.", {
+        "requires_approval": result.get("requires_approval"),
+    })
+
+
 async def _run_chat_request(request_id: str, stable_task_key: str):
     try:
         with _db() as conn:
@@ -5719,6 +5756,9 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status='running',started_at=?,updated_at=? WHERE request_id=? AND status='queued'", (now, now, request_id))
             conn.commit()
+        if str(payload.get("job_kind") or "chat") == "plan":
+            await _run_plan_job(request_id, payload)
+            return
         _chat_request_event(request_id, "started", "Background chat execution started.")
         # Show real text in the chat bubble immediately. On this host prompt evaluation
         # alone takes ~70 s and Ollama buffers tool calls until the stream ends, so without
@@ -5845,17 +5885,18 @@ def _schedule_chat_request(request_id: str, stable_task_key: str):
         CHAT_REQUEST_RUNNERS[request_id] = asyncio.create_task(_run_chat_request(request_id, stable_task_key))
 
 
-@app.post("/api/chat/jobs", status_code=202)
-async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
-    """Persist a chat request and acknowledge it immediately; GET its status while it runs."""
+async def _enqueue_stored_request(payload: dict, idempotency_key: Optional[str]) -> dict:
+    """Persist a chat or plan payload and schedule its durable runner."""
     if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
-    payload = _chat_request_payload(req)
+    session_id = str(payload.get("session_id") or "default_session")
     payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
     now = datetime.now(timezone.utc).isoformat()
     request_id = str(uuid.uuid4())
     stable_key = idempotency_key or f"chat-job-{request_id}"
+    job_kind = str(payload.get("job_kind") or "chat")
+    prompt_class = "plan" if job_kind == "plan" else _classify_prompt(str(payload.get("prompt") or ""))
     try:
         with _db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -5863,12 +5904,12 @@ async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = He
             if idempotency_key:
                 existing = conn.execute("SELECT request_id,payload_hash FROM chat_requests WHERE idempotency_key=?", (idempotency_key,)).fetchone()
                 if existing and existing[1] != fingerprint:
-                    raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different chat request.")
+                    raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different request.")
             else:
                 # Mobile clients predating this endpoint may omit idempotency keys.
                 # Coalesce an identical still-running send from the same conversation.
                 existing = conn.execute("SELECT request_id,payload_hash FROM chat_requests WHERE session_id=? AND payload_hash=? AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",
-                                        (req.session_id, fingerprint)).fetchone()
+                                        (session_id, fingerprint)).fetchone()
             if existing:
                 request_id = existing[0]
                 conn.commit()
@@ -5876,16 +5917,40 @@ async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = He
                 return {"request_id": request_id, "status": row["status"], "reused": True, "status_url": f"/api/chat/jobs/{request_id}", "events_url": f"/api/chat/jobs/{request_id}/events"}
             pending = conn.execute("SELECT COUNT(*) FROM chat_requests WHERE status IN ('queued','running')").fetchone()[0]
             if pending >= MAX_PENDING_CHAT_REQUESTS:
-                raise HTTPException(status_code=429, detail=f"Chat request capacity reached ({MAX_PENDING_CHAT_REQUESTS} queued or running). Retry after an existing request completes.")
+                raise HTTPException(status_code=429, detail=f"Request capacity reached ({MAX_PENDING_CHAT_REQUESTS} queued or running). Retry after an existing request completes.")
             conn.execute("INSERT INTO chat_requests(request_id,idempotency_key,session_id,payload_hash,payload_json,status,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?)",
-                         (request_id, stable_key, req.session_id, fingerprint, payload_json, now, now))
-            _assign_display_id_locked(conn.cursor(), request_id, "chat", _classify_prompt(str(req.prompt or "")))
+                         (request_id, stable_key, session_id, fingerprint, payload_json, now, now))
+            _assign_display_id_locked(conn.cursor(), request_id, "chat", prompt_class)
             conn.commit()
     except sqlite3.OperationalError as exc:
-        raise HTTPException(status_code=503, detail=f"Chat request storage is busy: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"Request storage is busy: {exc}") from exc
     _chat_request_event(request_id, "accepted", "Request persisted before model execution.")
     _schedule_chat_request(request_id, stable_key)
-    return {"request_id": request_id, "status": "queued", "reused": False, "status_url": f"/api/chat/jobs/{request_id}", "events_url": f"/api/chat/jobs/{request_id}/events"}
+    return {"request_id": request_id, "status": "queued", "reused": False, "kind": job_kind, "status_url": f"/api/chat/jobs/{request_id}", "events_url": f"/api/chat/jobs/{request_id}/events"}
+
+
+@app.post("/api/chat/jobs", status_code=202)
+async def enqueue_chat_request(req: ChatReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    """Persist a chat request and acknowledge it immediately; GET its status while it runs."""
+    return await _enqueue_stored_request(_chat_request_payload(req), idempotency_key)
+
+
+@app.post("/api/plan/jobs", status_code=202)
+async def enqueue_plan_request(req: PlanReq, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    """Persist a plan request so it survives phone, network, or app interruption."""
+    payload = {
+        "session_id": req.session_id,
+        "model": "qwen2.5-coder:1.5b",
+        "job_kind": "plan",
+        "tool_mode": req.tool_mode,
+        "prompt": req.prompt,
+        "messages": None,
+        "images": None,
+        "allowed_tools": None,
+        "plan_approved": False,
+        "language": "",
+    }
+    return await _enqueue_stored_request(payload, idempotency_key)
 
 
 @app.get("/api/chat/jobs/{request_id}")
