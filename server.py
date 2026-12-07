@@ -5767,6 +5767,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         "model": model,
         "messages": ollama_messages,
         "stream": True,
+        "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
         "options": {
             "num_ctx": num_ctx,
             "num_predict": OLLAMA_NUM_PREDICT,

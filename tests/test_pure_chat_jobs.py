@@ -91,6 +91,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["messages"][-1], {"role": "user", "content": "Latest question"})
         self.assertEqual([m["role"] for m in captured["messages"]], ["system", "user", "assistant", "user"])
         self.assertEqual(captured["options"]["num_ctx"], server._effective_num_ctx("qwen2.5-coder:1.5b"))
+        self.assertFalse(captured.get("think", True), "pure chat must disable qwen3.5 reasoning")
 
         with sqlite3.connect(server.DB_FILE) as conn:
             tokens = conn.execute(
