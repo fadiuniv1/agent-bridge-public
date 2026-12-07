@@ -3023,9 +3023,326 @@ def _looks_like_json_tool_call(text: str) -> bool:
                 or re.match(r"^\s*\{[^{}]*\"name\"\s*:.*\"arguments\"", value, re.S))
 
 
+_TOOL_INCAPABLE_MODEL_PATTERNS = (
+    r"gemma3",
+    r"wizard.*vicuna",
+    r"vicuna",
+)
+
+
 def _model_supports_tools(model: str) -> bool:
-    """gemma3:4b is used for fluent RTL chat but Ollama rejects tool schemas for it."""
-    return str(model or "") != _RTL_LOCAL_MODEL
+    """Return whether a local model can accept Ollama tool schemas.
+
+    gemma3:4b is used for fluent RTL chat, while Wizard-Vicuna is a
+    completion-only LLaMA-family model. Neither can reliably call native tools.
+    """
+    name = str(model or "").strip().lower()
+    if not name:
+        return False
+    return not any(re.search(pattern, name) for pattern in _TOOL_INCAPABLE_MODEL_PATTERNS)
+
+
+def _tool_capable_fallback(available: list[str]) -> str:
+    """Pick an installed model that can execute tool calls."""
+    for preferred in ("qwen3.5:4b", "qwen2.5-coder:1.5b", "llama3.2:3b"):
+        if preferred in available and _model_supports_tools(preferred):
+            return preferred
+    for candidate in available:
+        if _model_supports_tools(candidate):
+            return candidate
+    return ""
+
+
+# --- Context budgeting and oversized-input handling ---
+
+MODEL_CONTEXT_CAP_SMALL = 8192
+MODEL_CONTEXT_CAP_7B = 3072
+MODEL_CONTEXT_CAP_WIZARD = 2048
+DIGEST_CHUNK_CHARS = 8000
+DIGEST_OVERLAP_CHARS = 240
+MAX_DIGEST_CHUNKS = 32
+UPLOAD_DIR_NAME = "uploads"
+
+
+def _model_size_billions(model: str) -> float:
+    match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", str(model or "").lower())
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return 0.0
+
+
+def _effective_num_ctx(model: str) -> int:
+    """Choose a KV-cache-safe context size for the 8 GB host.
+
+    The configured OLLAMA_NUM_CTX remains an upper bound. A 7B non-GQA model at
+    FP16 needs roughly 0.5 MB of KV cache per token, so 16k context would alone
+    exceed the machine's RAM. Never edit the service environment from here.
+    """
+    if _is_cloud_model(model):
+        return max(8192, OLLAMA_NUM_CTX)
+    name = str(model or "").lower()
+    if "wizard" in name and "vicuna" in name:
+        cap = MODEL_CONTEXT_CAP_WIZARD
+    elif _model_size_billions(name) >= 6.0:
+        cap = MODEL_CONTEXT_CAP_7B
+    else:
+        cap = MODEL_CONTEXT_CAP_SMALL
+    return max(1024, min(int(OLLAMA_NUM_CTX), cap))
+
+
+def _estimate_tokens(text: str) -> int:
+    """Conservative token estimate without loading a tokenizer."""
+    value = str(text or "")
+    if not value:
+        return 0
+    code_markers = sum(value.count(char) for char in "{}[]();=<>")
+    ratio = 3.1 if code_markers > max(8, len(value) // 40) else 3.8
+    return int(len(value) / ratio) + 1
+
+
+def _fit_history(history: list, max_chars: int) -> list:
+    """Keep the session-state system note and the newest turns within budget."""
+    if not history:
+        return []
+    max_chars = max(400, int(max_chars))
+    head = history[0] if str(history[0].get("role") or "") == "system" else None
+    head_text = str(head.get("content") or "") if head else ""
+    if head and len(head_text) > max_chars:
+        head = {**head, "content": head_text[: max(200, max_chars // 2)].rstrip() + "\n[history truncated]"}
+        head_text = str(head["content"])
+    budget = max(200, max_chars - len(head_text))
+    body = history[1:] if head else history
+    kept = []
+    used = 0
+    for message in reversed(body):
+        content = str(message.get("content") or "")
+        if used + len(content) > budget:
+            if not kept and budget > 200:
+                kept.append({**message, "content": content[-budget:].lstrip() + "\n[history truncated]"})
+            break
+        kept.append(message)
+        used += len(content)
+    kept.reverse()
+    return ([head] if head else []) + kept
+
+
+def _split_text(text: str, max_chars: int, overlap: int = 0) -> list[str]:
+    """Split on paragraph/line/sentence boundaries, then hard-cut if needed."""
+    value = str(text or "")
+    if not value:
+        return []
+    max_chars = max(256, int(max_chars))
+    overlap = max(0, min(int(overlap), max_chars // 4))
+    chunks = []
+    start = 0
+    length = len(value)
+    while start < length:
+        end = min(length, start + max_chars)
+        if end < length:
+            search_from = start + int(max_chars * 0.55)
+            cut = -1
+            for separator in ("\n\n", "\n", ". ", "! ", "? ", "; "):
+                candidate = value.rfind(separator, search_from, end)
+                if candidate > cut:
+                    cut = candidate + len(separator)
+            if cut > start:
+                end = cut
+        chunk = value[start:end]
+        if chunk.strip():
+            chunks.append(chunk)
+        if end >= length:
+            break
+        next_start = end - overlap
+        if next_start <= start:
+            next_start = end
+        start = next_start
+    return chunks
+
+
+def _text_outline(text: str, limit: int = 1200) -> str:
+    """Return headings and code signatures so a model can navigate a long input."""
+    lines = str(text or "").splitlines()
+    markers = re.compile(
+        r"^\s*(#{1,6}\s|def |class |async def |function |export |interface |type |"
+        r"public |private |protected |<h[1-6]|```)"
+    )
+    picks = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if markers.match(stripped) or (stripped.endswith(":") and len(stripped) <= 120):
+            picks.append(stripped[:180])
+        if sum(len(item) + 1 for item in picks) >= limit:
+            break
+    if len(picks) < 3:
+        for line in lines:
+            stripped = line.strip()
+            if stripped and stripped not in picks:
+                picks.append(stripped[:180])
+            if sum(len(item) + 1 for item in picks) >= min(limit, 600):
+                break
+    return "\n".join(picks)[:limit]
+
+
+def _prompt_char_budget(model: str, system_prompt: str, history: list, tools: list) -> tuple[int, int]:
+    """Return (num_ctx, prompt_chars) after reserving room for output and tools."""
+    num_ctx = _effective_num_ctx(model)
+    system_tokens = _estimate_tokens(system_prompt)
+    tool_tokens = _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    history_tokens = sum(_estimate_tokens(str(message.get("content") or "")) for message in history or [])
+    reserve = min(1400, max(320, int(num_ctx * 0.28)))
+    available = max(256, num_ctx - system_tokens - tool_tokens - history_tokens - reserve)
+    return num_ctx, max(800, int(available * 3.2))
+
+
+def _safe_upload_component(value: str, fallback: str = "session") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip())[:80].strip("._-")
+    return cleaned or fallback
+
+
+def _save_prompt_parts(session_id: str, request_id: str, text: str) -> dict:
+    """Persist an oversized prompt on the PC and split it into readable parts."""
+    root = Path(HOME_DIR) / "agent-bridge" / UPLOAD_DIR_NAME
+    target = root / _safe_upload_component(session_id) / _safe_upload_component(request_id, "request")
+    target.mkdir(parents=True, exist_ok=True)
+    full_path = target / "full.txt"
+    full_path.write_text(text, encoding="utf-8", errors="replace")
+    parts = _split_text(text, 12000, overlap=0)
+    part_paths = []
+    for index, part in enumerate(parts, start=1):
+        part_path = target / f"part-{index:02d}.txt"
+        part_path.write_text(part, encoding="utf-8", errors="replace")
+        part_paths.append(str(part_path))
+    return {
+        "dir": str(target),
+        "full_path": str(full_path),
+        "part_paths": part_paths,
+        "part_count": len(part_paths),
+    }
+
+
+def _build_file_context(original: str, saved: dict, max_chars: int) -> str:
+    """Build a compact map for the agent; it reads the relevant part with tools."""
+    part_paths = list(saved.get("part_paths") or [])
+    header = [
+        "[Large input saved on the PC]",
+        f"The full message is at {saved.get('full_path', '')} and split into {len(part_paths)} part file(s).",
+        "Part files:",
+    ]
+    header.extend(f"{index}. {path}" for index, path in enumerate(part_paths, start=1))
+    header.append(
+        "Read only the part(s) you need with read_file; do not paste the whole input back "
+        "or rewrite files blindly."
+    )
+    text = "\n".join(header)
+    remaining = max_chars - len(text) - 1
+    extras = []
+    for label, value in (
+        ("Outline:", _text_outline(original, 400)),
+        ("Opening:", str(original)[:300]),
+        ("Ending:", str(original)[-300:]),
+    ):
+        if remaining <= 0:
+            break
+        piece = f"{label}\n{value}"
+        if len(piece) > remaining:
+            piece = piece[:remaining].rstrip()
+        extras.append(piece)
+        remaining -= len(piece) + 1
+    if extras:
+        text = text + "\n" + "\n".join(extras)
+    if len(text) > max_chars:
+        return text[:max_chars].rstrip() + "\n[input map truncated; read the full file path above]"
+    return text
+
+
+async def _digest_large_text(text: str, target_chars: int, on_progress=None) -> tuple[str, dict]:
+    """Map-reduce a long chat/plan prompt into a bounded factual brief."""
+    chunks = _split_text(text, DIGEST_CHUNK_CHARS, DIGEST_OVERLAP_CHARS)
+    total_parts = len(chunks)
+    omitted_parts = 0
+    if total_parts > MAX_DIGEST_CHUNKS:
+        omitted_parts = total_parts - MAX_DIGEST_CHUNKS
+        chunks = chunks[:MAX_DIGEST_CHUNKS]
+    notes = []
+    for index, chunk in enumerate(chunks, start=1):
+        if on_progress:
+            try:
+                on_progress(f"Reading section {index}/{len(chunks)}")
+            except Exception:
+                pass
+        note = await _small_model_text(
+            "Extract only concrete facts, requirements, names, paths, commands, numbers, and "
+            "open questions from this section. Do not answer the user. Keep it under 120 words.",
+            f"[Section {index}]\n{chunk}",
+            max_tokens=180,
+        )
+        notes.append(f"- Section {index}: {note.strip()}")
+    digest = "\n".join(notes)
+    if len(digest) > target_chars:
+        digest = await _small_model_text(
+            "Compress these section notes into one factual brief. Keep requirements, paths, "
+            "commands, and numbers. Do not answer the user. Keep it under 250 words.",
+            digest,
+            max_tokens=400,
+        )
+    if len(digest) > target_chars:
+        digest = digest[:target_chars].rstrip() + "\n[digest truncated]"
+    return digest, {
+        "mode": "digest",
+        "parts": len(chunks),
+        "total_parts": total_parts,
+        "omitted_parts": omitted_parts,
+    }
+
+
+async def _prepare_oversized_prompt(
+    prompt: str,
+    *,
+    request_id: str,
+    session_id: str,
+    max_chars: int,
+    allow_file: bool,
+    on_progress=None,
+) -> tuple[str, dict]:
+    """Fit a prompt to the model budget without silently losing the original."""
+    text = str(prompt or "")
+    meta = {"mode": "none", "original_chars": len(text), "parts": 1, "omitted_parts": 0}
+    if len(text) <= max_chars:
+        return text, meta
+    saved = None
+    if allow_file:
+        try:
+            saved = await asyncio.to_thread(_save_prompt_parts, session_id, request_id, text)
+            meta.update({"full_path": saved["full_path"], "parts": saved["part_count"]})
+        except Exception as exc:
+            logger.warning("Could not save oversized prompt for %s: %s", request_id, str(exc)[:300])
+    if allow_file and saved:
+        wrapper = _build_file_context(text, saved, max_chars)
+        meta["mode"] = "file"
+        return wrapper, meta
+    try:
+        digest, digest_meta = await _digest_large_text(text, max_chars, on_progress)
+        meta.update(digest_meta)
+    except Exception as exc:
+        logger.warning("Could not digest oversized prompt for %s: %s", request_id, str(exc)[:300])
+        digest = ""
+    if not str(digest or "").strip():
+        half = max(200, max_chars // 2)
+        saved_path = str((saved or {}).get("full_path") or "(not saved)")
+        digest = (
+            text[:half].rstrip()
+            + f"\n\n[... middle omitted; full text at {saved_path} ...]\n\n"
+            + text[-half:].lstrip()
+        )
+        meta["mode"] = "head_tail"
+    if saved:
+        meta["full_path"] = saved["full_path"]
+    return digest, meta
 
 
 def _select_task_model(requested: str, available: list[str], agent_role: str = "auto") -> str:
@@ -3051,7 +3368,8 @@ def _select_task_model(requested: str, available: list[str], agent_role: str = "
 
 
 class PlanReq(BaseModel):
-    prompt: str = Field(min_length=2, max_length=8000)
+    # The bridge budgets and digests oversized input inside the request.
+    prompt: str = Field(min_length=2, max_length=200000)
     session_id: str = ""
     tool_mode: str = "direct"
 
@@ -3069,16 +3387,17 @@ async def _small_model_text(system: str, user: str, max_tokens: int = 700) -> st
             model = available[0] if available else model
     except Exception:
         pass
+    user_limit = max(6000, int(_effective_num_ctx(model) * 3.0))
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": user[:12000]},
+            {"role": "user", "content": user[:user_limit]},
         ],
         "stream": False,
         "think": False,
         "options": {
-            "num_ctx": OLLAMA_NUM_CTX,
+            "num_ctx": _effective_num_ctx(model),
             "num_predict": max_tokens,
             "temperature": OLLAMA_TEMPERATURE,
         },
@@ -3110,12 +3429,29 @@ async def api_plan(req: PlanReq):
         "the exact files to write or edit, the changes in each, and one verification step. "
         "Do not claim work is done and do not call tools."
     )
-    text = await _small_model_text(system, req.prompt + context, max_tokens=500)
+    plan_prompt = req.prompt
+    chunking = {"mode": "none", "original_chars": len(req.prompt), "parts": 1, "omitted_parts": 0}
+    _, prompt_budget = _prompt_char_budget(
+        "qwen2.5-coder:1.5b",
+        system,
+        [{"role": "user", "content": context}],
+        [],
+    )
+    if len(plan_prompt) > prompt_budget:
+        plan_prompt, chunking = await _prepare_oversized_prompt(
+            plan_prompt,
+            request_id="plan-" + uuid.uuid4().hex,
+            session_id=req.session_id,
+            max_chars=prompt_budget,
+            allow_file=False,
+        )
+    text = await _small_model_text(system, plan_prompt + context, max_tokens=500)
     return {
         "plan": text[:4000],
         "workspace": state["workspace"],
         "files": state["files"][-12:],
         "requires_approval": len(state["files"]) > 0 or _requires_pc_action(req.prompt),
+        "chunking": chunking,
     }
 
 
@@ -3489,7 +3825,16 @@ def api_health():
         "software_tasks": {"running": task_counts.get("running", 0), "queued": task_counts.get("queued", 0), "paused": task_counts.get("paused", 0), "active_limit": MAX_SOFTWARE_TASKS, "queue_limit": MAX_SOFTWARE_TASK_QUEUE},
         "chat_jobs": chat_counts,
         "workers": {"chat_running": len(CHAT_REQUEST_RUNNERS), "software_running": len(SOFTWARE_TASK_RUNNERS), "stale_task_heartbeats": stale_tasks},
-        "ollama": {"max_parallel_generations": MAX_OLLAMA_PARALLEL, "keep_alive": OLLAMA_KEEP_ALIVE, "num_ctx": OLLAMA_NUM_CTX},
+        "ollama": {
+            "max_parallel_generations": MAX_OLLAMA_PARALLEL,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_ctx_effective": {
+                "qwen3.5:4b": _effective_num_ctx("qwen3.5:4b"),
+                "qwen2.5-coder:1.5b": _effective_num_ctx("qwen2.5-coder:1.5b"),
+                "7b": _effective_num_ctx("7b"),
+            },
+        },
         "memory": _host_memory_status(),
         "system": _host_resource_status(),
         "resources": {**_host_memory_status(), **_host_resource_status()},
@@ -4361,6 +4706,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     tool_results = []
     chat_error = None
     ollama_queue_wait_ms = 0.0
+    chunking = {"mode": "none", "original_chars": len(user_prompt), "parts": 1, "omitted_parts": 0}
     action_required = _requires_pc_action(action_context)
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
@@ -4694,8 +5040,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "Keep file paths, tool names and code identifiers verbatim."
         )
     active_model = effective_model
+    if action_required and not _model_supports_tools(active_model):
+        fallback_model = _tool_capable_fallback(available_models)
+        if fallback_model and _model_supports_tools(fallback_model):
+            logger.warning(
+                "Model %s cannot use tools; routing action request %s to %s",
+                active_model, request_id, fallback_model,
+            )
+            active_model = fallback_model
+            is_fast_path = False
     if not _model_supports_tools(active_model):
         request_tools = []
+    # Keep the recent conversation comfortably inside the model window; the
+    # prompt budget below subtracts the surviving history from the user turn.
+    history = _fit_history(history, max(1200, int(_effective_num_ctx(active_model) * 2.5)))
     logger.info("Request %s | Model routing: %s (fast_path=%s, action_required=%s)",
                 request_id, active_model, is_fast_path, action_required)
 
@@ -4715,6 +5073,23 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     # All system-prompt additions are complete only here; build the final payload
     # now so language, concise-chat and website directives actually reach the model.
+    _, prompt_budget_chars = _prompt_char_budget(active_model, system_prompt, history, request_tools)
+    user_message["content"], chunking = await _prepare_oversized_prompt(
+        str(user_message.get("content") or ""),
+        request_id=request_id,
+        session_id=req.session_id,
+        max_chars=prompt_budget_chars,
+        allow_file=bool(request_tools) and action_required,
+        on_progress=(
+            lambda message: _chat_request_event(stream_request_id, "progress", message)
+        ) if stream_request_id else None,
+    )
+    if chunking.get("mode") != "none":
+        logger.info(
+            "Request %s | oversized prompt handled as %s (%d chars, %d part(s), %d omitted)",
+            request_id, chunking.get("mode"), chunking.get("original_chars", 0),
+            chunking.get("parts", 1), chunking.get("omitted_parts", 0),
+        )
     messages = [{"role": "system", "content": system_prompt}] + history + [user_message]
     token_totals = {"prompt": 0, "eval": 0}
 
@@ -4730,7 +5105,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                     "keep_alive": OLLAMA_KEEP_ALIVE,
                     "options": {
-                        "num_ctx": OLLAMA_NUM_CTX,
+                        "num_ctx": _effective_num_ctx(active_model),
                         "num_predict": OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT,
                         "temperature": OLLAMA_TEMPERATURE
                     }
@@ -4901,6 +5276,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         "cloud_fallback_used": cloud_fallback_used,
                         "grounded_by_tool": bool(tool_results),
                         "software_tasks": software_tasks,
+                        "chunking": chunking,
                         "error": task_start_error or ("No change tool was invoked for this action request." if execution_status == "not_executed" else chat_error if not software_tasks else None),
                     }
                     if idempotency_key and chat_idempotency_fingerprint:
@@ -6167,7 +6543,7 @@ async def _run_software_task(task_id: str):
                             "stream": False,
                             "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                             "keep_alive": OLLAMA_KEEP_ALIVE,
-                            "options": {"num_ctx": OLLAMA_NUM_CTX, "num_predict": OLLAMA_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
+                            "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": OLLAMA_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
                         }, timeout=min(600.0, remaining_seconds))
                 if response.is_error:
                     error_body = response.text[:1000].strip()
