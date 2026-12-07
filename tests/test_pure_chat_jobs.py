@@ -100,6 +100,18 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()[0]
         self.assertGreaterEqual(tokens, 1)
 
+    async def test_pure_chat_strips_template_control_tokens(self):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+            return {"role": "assistant", "content": "Hello there.<|im_end|>"}, {}, None
+
+        with mock.patch.object(server, "_post_ollama_stream", side_effect=fake_stream):
+            r = await self.client.post("/api/chat/pure/jobs", json=self._payload())
+            job = await self._await_job(r.json()["request_id"])
+
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["response"]["assistant_text"], "Hello there.")
+        self.assertNotIn("<|im_end|>", job["response"]["message"]["content"])
+
     async def test_pure_chat_job_failure_is_persisted(self):
         async def failing_stream(client, payload, token_cb=None, tool_started_cb=None):
             return None, None, "Ollama stream failed: connection reset"
