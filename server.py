@@ -4273,9 +4273,11 @@ def _is_website_build_request(prompt: str) -> bool:
 def _auto_queue_workspace(prompt: str) -> str:
     """Return the Desktop folder the user named, falling back to ~/Desktop/website."""
     desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
+    desktop_plain = os.path.normpath(os.path.join(HOME_DIR, "Desktop"))
     candidates = []
     # Normalize separators and resolve symlinks (e.g. macOS /var -> /private/var,
-    # Windows backslash paths) so prompt paths match the real Desktop folder.
+    # Windows backslash/short-name paths) so prompt paths match the Desktop
+    # folder in either resolved or plain form.
     for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+|/[A-Za-z0-9_.\-/]+)", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
         if os.path.splitext(path)[1]:
@@ -4283,7 +4285,8 @@ def _auto_queue_workspace(prompt: str) -> str:
         if not path:
             continue
         resolved = os.path.realpath(path)
-        if not resolved.startswith(desktop + os.sep):
+        plain = os.path.normpath(path)
+        if not (resolved.startswith(desktop + os.sep) or plain.startswith(desktop_plain + os.sep)):
             continue
         if resolved not in candidates:
             candidates.append(resolved)
@@ -4293,13 +4296,20 @@ def _auto_queue_workspace(prompt: str) -> str:
 def _auto_queue_files(prompt: str, workspace: str) -> list:
     """Absolute files under the workspace that the user explicitly asked for."""
     files = []
-    prefix = workspace.replace("\\", "/").rstrip("/") + "/"
+    base = os.path.realpath(workspace) if workspace else ""
     for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
-        if not path.startswith(prefix):
+        if not base:
+            if path not in files:
+                files.append(path)
             continue
-        relative = path[len(prefix):]
-        native = os.path.join(workspace, *relative.split("/")) if workspace else path
+        try:
+            relative = os.path.relpath(os.path.realpath(path), base)
+        except ValueError:
+            continue
+        if relative == ".." or relative.startswith(".." + os.sep):
+            continue
+        native = os.path.join(workspace, *relative.split(os.sep))
         if native not in files:
             files.append(native)
     return files
