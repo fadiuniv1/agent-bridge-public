@@ -4274,24 +4274,34 @@ def _auto_queue_workspace(prompt: str) -> str:
     """Return the Desktop folder the user named, falling back to ~/Desktop/website."""
     desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
     candidates = []
-    for match in re.findall(r"(/[A-Za-z0-9_.\-/]+)", prompt or ""):
+    # Normalize separators and resolve symlinks (e.g. macOS /var -> /private/var,
+    # Windows backslash paths) so prompt paths match the real Desktop folder.
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+|/[A-Za-z0-9_.\-/]+)", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
-        if not path.startswith(desktop + os.sep):
-            continue
         if os.path.splitext(path)[1]:
             path = os.path.dirname(path)
-        if path and path not in candidates:
-            candidates.append(path)
+        if not path:
+            continue
+        resolved = os.path.realpath(path)
+        if not resolved.startswith(desktop + os.sep):
+            continue
+        if resolved not in candidates:
+            candidates.append(resolved)
     return candidates[0] if candidates else os.path.join(desktop, "website")
 
 
 def _auto_queue_files(prompt: str, workspace: str) -> list:
     """Absolute files under the workspace that the user explicitly asked for."""
     files = []
-    for match in re.findall(r"(/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})", prompt or ""):
+    prefix = workspace.replace("\\", "/").rstrip("/") + "/"
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
-        if path.startswith(workspace + os.sep) and path not in files:
-            files.append(path)
+        if not path.startswith(prefix):
+            continue
+        relative = path[len(prefix):]
+        native = os.path.join(workspace, *relative.split("/")) if workspace else path
+        if native not in files:
+            files.append(native)
     return files
 
 
