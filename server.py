@@ -167,6 +167,8 @@ PONYTAIL_GUIDE = (
 
 def _action_footer(execution_status: str, tool_results: list) -> str:
     """Deterministic one-line fallback when the model omits the Skipped/Risk line."""
+    if execution_status == "task_queued":
+        return "Skipped: none · Queued: the background task is running on the PC."
     failed = [item for item in tool_results
               if item.get("error") or item.get("exit_code") not in (None, 0)]
     skipped = ("the requested change (no change tool ran)"
@@ -207,6 +209,9 @@ def _add_token_stats(totals: dict, r_json: dict) -> None:
     totals["eval"] += int((r_json or {}).get("eval_count") or 0)
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", os.getenv("OLLAMA_CONTEXT_LENGTH", "32768")))
 OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+# Software tasks write whole files through tool calls, so they need a much larger
+# generation budget than chat replies. 512 tokens truncates even a small server.
+SOFTWARE_TASK_NUM_PREDICT = max(1024, min(int(os.getenv("SOFTWARE_TASK_NUM_PREDICT", "4096")), 8192))
 # Action jobs write files and therefore need a larger per-turn generation budget.
 OLLAMA_NUM_PREDICT_ACTION = int(os.getenv("OLLAMA_NUM_PREDICT_ACTION", "1536"))
 # Optional OpenAI-compatible cloud provider (e.g. Groq free tier). Never store keys in source.
@@ -259,8 +264,8 @@ MAX_COMMAND_CHARS = max(1000, int(os.getenv("MAX_COMMAND_CHARS", "20000")))
 MAX_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
 MAX_SOFTWARE_TASKS = max(1, min(int(os.getenv("MAX_SOFTWARE_TASKS", "1")), 4))
 MAX_SOFTWARE_TASK_QUEUE = max(0, min(int(os.getenv("MAX_SOFTWARE_TASK_QUEUE", "2")), 12))
-SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "36")), 120))
-SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "21600")), 86400))
+SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 120))
+SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "43200")), 86400))
 SOFTWARE_TASK_HISTORY_DAYS = max(1, int(os.getenv("SOFTWARE_TASK_HISTORY_DAYS", "30")))
 SOFTWARE_TASK_EVENT_CHARS = 6000
 SERVER_STARTED_MONOTONIC = time.monotonic()
@@ -4265,6 +4270,110 @@ def _is_website_build_request(prompt: str) -> bool:
     return bool(asks_to_build and asks_for_site)
 
 
+def _auto_queue_workspace(prompt: str) -> str:
+    """Return the Desktop folder the user named, falling back to ~/Desktop/website."""
+    desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
+    candidates = []
+    for match in re.findall(r"(/[A-Za-z0-9_.\-/]+)", prompt or ""):
+        path = match.rstrip(".,;:)")
+        if not path.startswith(desktop + os.sep):
+            continue
+        if os.path.splitext(path)[1]:
+            path = os.path.dirname(path)
+        if path and path not in candidates:
+            candidates.append(path)
+    return candidates[0] if candidates else os.path.join(desktop, "website")
+
+
+def _auto_queue_files(prompt: str, workspace: str) -> list:
+    """Absolute files under the workspace that the user explicitly asked for."""
+    files = []
+    for match in re.findall(r"(/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})", prompt or ""):
+        path = match.rstrip(".,;:)")
+        if path.startswith(workspace + os.sep) and path not in files:
+            files.append(path)
+    return files
+
+
+def _auto_queue_verify_commands(prompt: str, workspace: str) -> list:
+    """Verification derived from the user's own request, not a canned template."""
+    files = _auto_queue_files(prompt, workspace)
+    commands = [f"test -f {shlex.quote(path)}" for path in files[:10]]
+    js_files = [path for path in files if path.endswith(".js")]
+    if js_files:
+        commands.append("node --jitless --check " + " ".join(shlex.quote(path) for path in js_files[:6]))
+    commands.append(f"test -d {shlex.quote(workspace)}")
+    if _asks_to_run_on_port(prompt):
+        commands.append(f"bash {shlex.quote(os.path.join(workspace, 'run.sh'))}")
+    return commands[:12]
+
+
+def _asks_to_run_on_port(prompt: str) -> bool:
+    """True when the user wants the finished app started on a network port."""
+    return bool(re.search(
+        r"\b(run|serve|start|launch|host)\b[^\n]{0,80}\b(port|server|localhost|http)\b",
+        prompt or "", re.IGNORECASE,
+    ))
+
+
+_LARGE_BUILD_MARKERS = (
+    "full-stack", "full stack", "backend", "database", "sqlite", "api",
+    "multi-page", "ecommerce", "authentication", "express", "react", "flask",
+)
+
+
+def _should_predelegate_website(prompt: str) -> bool:
+    """Large multi-file builds are queued before a small model can fumble them."""
+    if not _is_website_build_request(prompt):
+        return False
+    text = (prompt or "").lower()
+    if re.match(r"^\s*(how|what|why|when|where|who|explain)\b", text):
+        return False
+    if len(text) >= 1200:
+        return True
+    return len(text) >= 500 and any(marker in text for marker in _LARGE_BUILD_MARKERS)
+
+
+def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
+    """Task request built from the user's own workspace, files, and verification."""
+    workspace = _auto_queue_workspace(prompt)
+    objective = (
+        f"{prompt.strip()}\n\n"
+        f"Work autonomously in the existing workspace {workspace}. "
+        "Use write_file for every requested file with its complete content, in the order listed. "
+        "Do not re-read or rewrite a file you just wrote; the server checks on disk which requested "
+        "files exist and blocks rewrites of finished files while others are still missing. "
+        "Do not ask the user questions; choose sensible defaults and keep going until the requested files are written."
+    )
+    if _asks_to_run_on_port(prompt):
+        objective += (
+            " Create run.sh that finds a free TCP port, starts the app detached with nohup, "
+            "writes the chosen URL to PORT.txt, waits for the health endpoint, and exits 0 only after "
+            "curl succeeds. Keep the app running after this task finishes."
+        )
+    criteria = [
+        "Every file named in the objective exists in the workspace with the requested content.",
+        "The delivered site or program works as described when opened or run locally.",
+        "No unrelated user files are overwritten or deleted.",
+    ]
+    if _asks_to_run_on_port(prompt):
+        criteria.append("run.sh starts the app on a free port and its health check succeeds.")
+    return {
+        "objective": objective,
+        "workspace": workspace,
+        "acceptance_criteria": criteria,
+        "verify_commands": _auto_queue_verify_commands(prompt, workspace),
+        "parent_task_id": f"chat-{request_id}",
+        "max_steps": 60,
+        "max_seconds": 21600,
+    }
+
+
+def _is_autonomous_chat_task(task: dict) -> bool:
+    """Chat-delegated tasks must finish without asking the user for input."""
+    return str(task.get("parent_task_id") or "").startswith("chat-")
+
+
 def _is_live_system_status_request(prompt: str) -> bool:
     text = prompt.strip().lower()
     asks_status = re.search(
@@ -4806,52 +4915,66 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             _is_website_build_request(action_context),
         ):
             return False
-        workspace = os.path.join(HOME_DIR, "Desktop", "website")
-        has_express_scaffold = (
-            os.path.isfile(os.path.join(workspace, "backend", "package.json"))
-            and os.path.isdir(os.path.join(workspace, "backend", "node_modules", "express"))
-        )
-        if has_express_scaffold:
-            implementation_stack = (
-                "Reuse the existing Node/Express dependencies and backend/frontend directories. Build a small original task-board demo with a vanilla HTML/CSS/JavaScript UI, "
-                "Express JSON API, and lightweight JSON-file persistence. Add no new packages, authentication, or database server. "
-                "Provide backend/src/server.js, frontend/index.html, frontend/src/app.js, a meaningful backend npm test, and README.md."
-            )
-            verify_commands = [
-                "test -f backend/src/server.js && test -f frontend/index.html && test -f frontend/src/app.js && test -f README.md",
-                "node --check backend/src/server.js && node --check frontend/src/app.js && npm --prefix backend test"
-            ]
-        else:
-            implementation_stack = (
-                "Build a small original task-board demo with a working browser UI, a Python standard-library backend, and SQLite persistence. "
-                "Provide index.html, server.py, and README.md; use no third-party dependencies."
-            )
-            verify_commands = [
-                "test -f index.html && test -f server.py && test -f README.md",
-                "python3 -m py_compile server.py"
-            ]
-        task_args = {
-            "objective": (
-                f"Fulfill this website request: {action_context}\n"
-                f"Complete the project in the existing workspace {workspace}. Inspect and reuse existing files and dependencies first. "
-                f"{implementation_stack} Implement the essential end-to-end path first, document setup and usage, and preserve existing user files."
-            ),
-            "workspace": workspace,
-            "acceptance_criteria": [
-                "The workspace contains a working frontend and backend implementation.",
-                "The UI demonstrates at least one complete user workflow backed by the local backend.",
-                "README.md explains how to run the demo and describes its routes and data storage.",
-                "The implementation includes useful error handling and a meaningful automated smoke test.",
-                "The implementation adds no new packages or services unless the existing project cannot run without them."
-            ],
-            "verify_commands": verify_commands
-        }
+        task_args = _auto_queue_task_args(action_context, request_id)
+        workspace = task_args["workspace"]
+        requested_files = _auto_queue_files(action_context, workspace)
+        if requested_files:
+            logger.info("Request %s | Auto-queue workspace %s with %d requested file(s)", request_id, workspace, len(requested_files))
         result = await start_chat_software_task(task_args, _internal=True)
         output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
         tool_results.append({"tool": "start_software_task", "arguments": task_args, "output": output, "data": result})
         actions_taken.append("start_software_task(automatic website-build fallback)")
         logger.info("Request %s | Automatically queued website task after recovery turns produced no change", request_id)
         return True
+
+    # A large multi-file build should not be attempted inline by a small model.
+    # Queue one durable task immediately; the bridge then plans and executes it
+    # in phases without asking the phone for anything else.
+    if (WEBSITE_AUTOQUEUE_ENABLED and not images
+            and _should_predelegate_website(action_context)
+            and not _chat_software_tasks(tool_results)):
+        task_args = _auto_queue_task_args(action_context, request_id)
+        early_result = await start_chat_software_task(task_args, _internal=True)
+        early_output = (json.dumps(early_result, ensure_ascii=False)
+                        if isinstance(early_result, (dict, list)) else str(early_result))
+        tool_results.append({
+            "tool": "start_software_task",
+            "arguments": task_args,
+            "output": early_output,
+            "data": early_result,
+        })
+        if not (isinstance(early_result, dict) and early_result.get("error")):
+            actions_taken.append("start_software_task(automatic large-build delegation)")
+            logger.info("Request %s | Large website build delegated immediately to a durable task", request_id)
+            queued_message = (
+                "I queued this as one background PC build. The agent will plan it in phases, "
+                "write every file itself, run the checks, and start the app on a free port. "
+                "No action is needed from you."
+            )
+            save_message_to_db(req.session_id, "assistant", queued_message)
+            return {
+                "request_id": request_id,
+                "session_id": req.session_id,
+                "message": {"role": "assistant", "content": queued_message},
+                "assistant_text": queued_message,
+                "actions": actions_taken,
+                "tool_results": tool_results,
+                "ollama_queue_wait_ms": 0.0,
+                "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": 0.0},
+                "ollama": {},
+                "error": None,
+                "execution_status": "task_queued",
+                "tool_retry_used": False,
+                "model_route": "strong",
+                "model_used": req.model,
+                "requested_model": req.model,
+                "route_reason": "auto_delegated_large_build",
+                "cloud_fallback_used": False,
+                "software_tasks": _chat_software_tasks(tool_results),
+                "grounded_by_tool": True,
+            }
+        logger.warning("Request %s | Early build delegation failed; continuing inline: %s",
+                       request_id, str(early_result)[:500])
 
     request_dispatch = dict(DISPATCH)
     request_dispatch["start_software_task"] = start_chat_software_task
@@ -5252,8 +5375,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         logger.info("Request %s | No change tool after %d recovery turn(s); returning not_executed", request_id, mutation_recovery_turns)
                     # The clean model answer is the user-facing text; tool cards and the
                     # verified-change block carry the execution details instead of a raw dump.
-                    await maybe_auto_queue_website()
+                    auto_queued = await maybe_auto_queue_website()
                     final_content = _localize_final_answer(assistant_content, reply_language)
+                    if auto_queued:
+                        final_content = (
+                            "I queued this as a background PC build. The agent will plan it in phases "
+                            "and write the files itself; no action is needed from you."
+                        )
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
                     execution_status = (
@@ -5398,7 +5526,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             f"### {item['tool']}\n```text\n{_safe_tool_excerpt(item['output'])}\n```" for item in tool_results
         )
         clean_answer = chat_error or ""
-    await maybe_auto_queue_website()
+    auto_queued = await maybe_auto_queue_website()
+    if auto_queued:
+        clean_answer = (
+            "I queued this as a background PC build. The agent will plan it in phases "
+            "and write the files itself; no action is needed from you."
+        )
+        chat_error = None
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
@@ -6351,6 +6485,7 @@ class SoftwareTaskReq(BaseModel):
     use_worktree: bool = True
     max_steps: int = Field(default=24, ge=4, le=120)
     max_seconds: int = Field(default=21600, ge=300, le=86400)
+    parent_task_id: str = Field(default="", max_length=160)
 
 
 class SoftwareTaskResumeReq(BaseModel):
@@ -6459,17 +6594,135 @@ def _agent_role_for_task(task: dict) -> str:
     return "software_developer"
 
 
+def _task_requested_files(task: dict, cwd: str = "") -> list:
+    """Requested absolute files remapped into the task's effective workspace."""
+    workspace = str(task.get("workspace") or "")
+    if not workspace:
+        return []
+    base = cwd or str(task.get("worktree_path") or workspace)
+    files = []
+    for path in _auto_queue_files(str(task.get("objective", "")), workspace):
+        try:
+            relative = os.path.relpath(path, workspace)
+        except ValueError:
+            relative = os.path.basename(path)
+        candidate = os.path.join(base, relative) if base else path
+        if candidate not in files:
+            files.append(candidate)
+    return files
+
+
+def _task_files_status(task: dict, cwd: str = "") -> tuple:
+    """(existing, missing) requested files, checked on disk right now."""
+    existing, missing = [], []
+    for path in _task_requested_files(task, cwd):
+        try:
+            done = os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            done = False
+        (existing if done else missing).append(path)
+    return existing, missing
+
+
+def _suppressed_rewrite_reason(task: dict, target_path: str, cwd: str = "") -> str:
+    """Block rewriting a finished requested file while others are still missing.
+
+    A small model loops by regenerating the first file forever; the disk, not
+    the model's memory of the plan, decides what is done. Rewriting a done
+    file is allowed again once nothing is missing (repair after verification).
+    """
+    target_text = str(target_path or "")
+    if not target_text:
+        return ""
+    expanded = os.path.expanduser(target_text)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    target = os.path.abspath(expanded)
+    existing, missing = _task_files_status(task, cwd)
+    if not missing:
+        return ""
+    if target not in {os.path.abspath(path) for path in existing}:
+        return ""
+    return (
+        f"WRITE SUPPRESSED: {target} already exists and is complete on disk. "
+        f"Do not rewrite it now. Your next write_file MUST create {missing[0]} "
+        f"with its complete content. Still missing: {', '.join(missing)}."
+    )
+
+
+async def _unload_ollama_model(model: str) -> None:
+    """Best-effort: free model-runner RAM before native verification commands.
+
+    On this small host a loaded 4B runner leaves too little memory for
+    sidecar tools such as ``node --check``, which then crash instead of
+    reporting a result. Unloading is safe: the next model step reloads it.
+    """
+    if not model or _is_cloud_model(model):
+        return
+    base = OLLAMA_URL.rstrip("/")
+    for suffix in ("/api/chat", "/api/generate"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    try:
+        async with ollama_http_client() as client:
+            await client.post(
+                base + "/api/generate",
+                json={"model": model, "prompt": "", "keep_alive": 0},
+                timeout=30.0,
+            )
+    except Exception:
+        pass
+
+
+def _rescue_verification_due(task: dict, cwd: str = "") -> bool:
+    """True when files are done but the model is looping on checks.
+
+    The model must still get the first chance to finish itself; only after
+    repeated check-only tool calls with every requested file present does
+    the server run its own verification directly (and only complete the
+    task if those independent checks actually pass).
+    """
+    checkpoint = task.get("checkpoint") or {}
+    if int(checkpoint.get("rescue_attempts", 0) or 0) >= 6:
+        return False
+    if int(checkpoint.get("check_streak", 0) or 0) < 5:
+        return False
+    existing, missing = _task_files_status(task, cwd)
+    return bool(existing) and not missing
+
+
 def _task_prompt(task: dict) -> str:
-    events = _task_recent_events(task["task_id"], 8)
+    events = _task_recent_events(task["task_id"], 10)
     trail = []
     for event in events:
         data = json.loads(event["data_json"] or "{}")
-        detail = data.get("detail", "")
+        detail = str(data.get("detail", "") or "")
         if detail:
-            trail.append(f"{event['event_type']}: {event['message']}\n{detail}")
+            # Never feed whole file bodies back: a read of the file just written
+            # primes the model to regenerate that same file instead of moving on.
+            trail.append(f"{event['event_type']}: {event['message']}\n{detail[:350]}")
         else:
             trail.append(f"{event['event_type']}: {event['message']}")
-    history = "\n\n".join(trail)[-14000:] or "No work has been recorded yet. Inspect the project first."
+    history = "\n\n".join(trail)[-4000:] or "No work has been recorded yet. Inspect the project first."
+    checkpoint = task.get("checkpoint") or {}
+    read_only_streak = int(checkpoint.get("read_only_streak", 0) or 0)
+    existing_files, missing_files = _task_files_status(task)
+    if missing_files:
+        checklist = (
+            "\nRequested files checklist (checked on disk just now):\n"
+            + (f"DONE (already on disk, do NOT rewrite): {', '.join(existing_files)}\n" if existing_files else "")
+            + f"MISSING (create in this order): {', '.join(missing_files)}\n"
+            + f"Your next write_file MUST create {missing_files[0]} with its complete content in one call.\n"
+        )
+    elif existing_files:
+        checklist = (
+            "\nRequested files checklist (checked on disk just now):\n"
+            f"DONE (all requested files exist): {', '.join(existing_files)}\n"
+            "Do not rewrite any of them. Run the verification commands, repair only if a check fails, then finish.\n"
+        )
+    else:
+        checklist = ""
     return (
         f"SOFTWARE TASK {task['task_id']}\n"
         f"Objective: {task['objective']}\n"
@@ -6478,23 +6731,56 @@ def _task_prompt(task: dict) -> str:
         f"Required verification commands (the server runs these independently before completion): {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
         f"Persisted implementation plan: {task.get('plan') or '(not created yet)'}\n"
         f"Assigned agent role: {task.get('agent_role', 'auto')}\n"
-        f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n\n"
+        f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n"
+        f"{checklist}\n"
         f"Recent durable task events:\n{history}\n\n"
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
+        "Write each requested file completely. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
         "Keep edits focused, preserve unrelated changes, and check every command result. Do not claim completion until acceptance criteria are met. "
         "When finished, make one final response beginning exactly `TASK_STATUS: COMPLETE` and summarize changes and evidence. "
         "If blocked, begin `TASK_STATUS: BLOCKED` and state the precise missing input. If more work remains, use tools; do not answer with a progress-only message."
+    ) + (
+        "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
+        "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
+        "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
+        if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0 else ""
+    ) + (
+        f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
+        "without writing a new file. Do not list, read, or run ls/mkdir again. "
+        + (
+            f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
+            "with its COMPLETE content in one call. After that, call write_file for each "
+            "remaining missing file in checklist order, one per call. Only then run the "
+            "verification commands."
+            if missing_files else (
+                "All requested files already exist. Your VERY NEXT tool call MUST be "
+                "run_command running the verification commands (for example "
+                f"python3 -m py_compile {existing_files[0]}, then bash "
+                f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
+                if existing_files else
+                "Your VERY NEXT tool call MUST be write_file creating the first requested "
+                "file with its COMPLETE content in one call. After that, call write_file "
+                "for each remaining requested file, one per call. Only then run the "
+                "verification commands."
+            )
+        )
+        if read_only_streak >= 2 else ""
     )
 
 
 def _fallback_software_task_plan(task: dict) -> list[str]:
     """Keep implementation moving when a local model cannot satisfy the plan format."""
     criteria = task.get("acceptance_criteria", [])
+    objective = str(task.get("objective", ""))
+    workspace = str(task.get("worktree_path") or task.get("workspace") or "")
+    requested_files = _auto_queue_files(objective, workspace)
     steps = [
-        "Inspect the workspace files and project instructions relevant to the requested change.",
-        f"Implement the requested deliverable: {str(task.get('objective', ''))[:500]}",
+        f"Implement the requested deliverable now: {objective[:500]}",
     ]
+    if requested_files:
+        steps.append("Create every requested file with write_file, complete content: "
+                     + ", ".join(requested_files[:12]))
     steps.extend(f"Implement and check this acceptance criterion: {item[:400]}" for item in criteria[:6])
     steps.extend([
         "Run every required verification command and review its complete exit status and output.",
@@ -6616,6 +6902,20 @@ def _resource_pressure() -> Optional[str]:
     return None
 
 
+def _effective_verification_command(command: str) -> str:
+    """Adapt a stored verification command to this service's sandbox.
+
+    agent-bridge runs under systemd ``MemoryDenyWriteExecute=yes``: V8's
+    baseline JIT cannot allocate executable memory inside bridge jobs, so
+    plain ``node --check`` crashes (exit -5) even though it passes in a
+    login shell. ``--jitless`` keeps the full parse/syntax check without
+    executable-memory allocation.
+    """
+    if command.startswith("node --check "):
+        return "node --jitless --check" + command[len("node --check"):]
+    return command
+
+
 async def _verify_software_task(task: dict, cwd: str) -> dict:
     checks = []
     is_git = await asyncio.to_thread(lambda: subprocess.run(
@@ -6625,6 +6925,7 @@ async def _verify_software_task(task: dict, cwd: str) -> dict:
         result = await asyncio.to_thread(run_command, "git diff --check", 60, cwd, False)
         checks.append({"name": "git diff --check", **result})
     for command in task["verify_commands"]:
+        command = _effective_verification_command(command)
         _task_event(task["task_id"], "verification_command_started", f"Starting verification command: {command[:300]}")
         result = await _task_run_job(task["task_id"], command, cwd, 3600)
         checks.append({"name": command, **result})
@@ -6696,6 +6997,25 @@ async def _run_software_task(task_id: str):
                     _task_update(task_id, status="paused", phase="resource_pressure", error=pressure)
                     _task_event(task_id, "resource_pause", pressure)
                     return
+                if _rescue_verification_due(task, cwd):
+                    checkpoint = task.get("checkpoint") or {}
+                    checkpoint["rescue_attempts"] = int(checkpoint.get("rescue_attempts", 0) or 0) + 1
+                    checkpoint["check_streak"] = 0
+                    _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str))
+                    _task_update(task_id, phase="verification")
+                    _task_event(task_id, "verification_started", "All requested files exist but the agent is looping on checks; running server-side verification directly.")
+                    await _unload_ollama_model(str(task.get("model") or ""))
+                    verification = await _verify_software_task(task, cwd)
+                    _task_event(task_id, "verification_result", "Verification passed." if verification["passed"] else "Verification failed; returning failures to the model for repair.", {"detail": json.dumps(_verification_brief(verification), ensure_ascii=False)})
+                    if verification["passed"]:
+                        review = await asyncio.to_thread(_git_review_summary, cwd)
+                        report = ("All requested files exist on disk and server-side verification passed.\n\n"
+                                  "Verification checks passed.\n" + json.dumps(verification["checks"], ensure_ascii=False)
+                                  + "\n\nFinal workspace review:\n" + review)
+                        _task_update(task_id, status="completed", phase="complete", final_report=report, error="")
+                        _task_event(task_id, "completed", "All required verification checks passed.", {"detail": report[-SOFTWARE_TASK_EVENT_CHARS:]})
+                        return
+                    task = _task_row(task_id) or task
                 planning = not task.get("plan")
                 if planning:
                     prior_events = _task_recent_events(task_id, 40)
@@ -6732,8 +7052,8 @@ async def _run_software_task(task_id: str):
                             "stream": False,
                             "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                             "keep_alive": OLLAMA_KEEP_ALIVE,
-                            "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": OLLAMA_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
-                        }, timeout=min(600.0, remaining_seconds))
+                            "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": SOFTWARE_TASK_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
+                        }, timeout=min(1200.0, remaining_seconds))
                 if response.is_error:
                     error_body = response.text[:1000].strip()
                     raise RuntimeError(
@@ -6751,6 +7071,12 @@ async def _run_software_task(task_id: str):
                     if planning:
                         blocked_match = re.search(r"TASK_STATUS:\s*BLOCKED", content, re.IGNORECASE)
                         if blocked_match:
+                            if _is_autonomous_chat_task(task):
+                                plan = _fallback_software_task_plan(task)
+                                _task_update(task_id, plan=json.dumps(plan, ensure_ascii=False), phase="implementation", status="running")
+                                _task_event(task_id, "auto_unblock", "Planner asked for input; continuing autonomously with a server-generated plan.", {"detail": json.dumps(plan, ensure_ascii=False)})
+                                logger.info("Software task %s auto-unblocked during planning", task_id)
+                                continue
                             _task_update(task_id, status="needs_input", phase="blocked", final_report=content)
                             _task_event(task_id, "needs_input", content[:SOFTWARE_TASK_EVENT_CHARS])
                             return
@@ -6773,13 +7099,36 @@ async def _run_software_task(task_id: str):
                         continue
                     status_match = re.search(r"TASK_STATUS:\s*(COMPLETE|BLOCKED)", content, re.IGNORECASE)
                     if status_match and status_match.group(1).upper() == "BLOCKED":
+                        if _is_autonomous_chat_task(task):
+                            checkpoint = task.get("checkpoint") or {}
+                            auto_unblocks = int(checkpoint.get("auto_unblocks", 0) or 0)
+                            if auto_unblocks < 2:
+                                checkpoint["auto_unblocks"] = auto_unblocks + 1
+                                _task_update(task_id, status="running", phase="implementation", checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
+                                _task_event(task_id, "auto_unblock", "The agent asked for input; continuing autonomously with sensible defaults.", {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
+                                logger.info("Software task %s auto-unblocked during implementation (%d/2)", task_id, auto_unblocks + 1)
+                                continue
                         _task_update(task_id, status="needs_input", phase="blocked", final_report=content)
                         _task_event(task_id, "needs_input", content[:SOFTWARE_TASK_EVENT_CHARS])
                         return
                     if not status_match:
+                        if _is_autonomous_chat_task(task):
+                            checkpoint = task.get("checkpoint") or {}
+                            auto_continues = int(checkpoint.get("auto_continues", 0) or 0)
+                            if auto_continues < 4:
+                                checkpoint["auto_continues"] = auto_continues + 1
+                                _task_update(task_id, status="running", phase="implementation",
+                                             checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
+                                _task_event(task_id, "auto_continue",
+                                            "The agent replied with text instead of a tool call; continuing automatically.",
+                                            {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
+                                logger.info("Software task %s auto-continued after a prose-only reply (%d/4)",
+                                            task_id, auto_continues + 1)
+                                continue
                         raise RuntimeError("Model stopped without tools or a recognized task completion status.")
                     _task_update(task_id, phase="verification")
                     _task_event(task_id, "verification_started", "Running server-side verification commands.")
+                    await _unload_ollama_model(str(task.get("model") or ""))
                     verification = await _verify_software_task(task, cwd)
                     _task_event(task_id, "verification_result", "Verification passed." if verification["passed"] else "Verification failed; returning failures to the model for repair.", {"detail": json.dumps(_verification_brief(verification), ensure_ascii=False)})
                     if verification["passed"]:
@@ -6806,6 +7155,7 @@ async def _run_software_task(task_id: str):
                     signature = hashlib.sha256(json.dumps({"tool": name, "arguments": args}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
                     cached = cache.get(signature) if name in {"read_file", "list_files"} else None
                     was_cached = bool(cached)
+                    write_suppressed = False
                     if cached:
                         if int(cached.get("uses", 0)) >= 2:
                             _task_event(task_id, "tool_result", f"Suppressed repeated {name} call; prior result is already available.", {"tool": name, "detail": str(cached.get("result", ""))[:SOFTWARE_TASK_EVENT_CHARS]})
@@ -6816,7 +7166,16 @@ async def _run_software_task(task_id: str):
                         result = cached.get("raw_result", cached.get("result", ""))
                         _task_event(task_id, "tool_reused", f"Reused saved {name} result instead of repeating filesystem inspection.", {"tool": name, "signature": signature})
                     else:
-                        result = await _execute_task_tool(task_id, name, args, cwd)
+                        rewrite_reason = (
+                            _suppressed_rewrite_reason(task, str(args.get("path", "")), cwd)
+                            if name == "write_file" else ""
+                        )
+                        if rewrite_reason:
+                            write_suppressed = True
+                            result = rewrite_reason
+                            _task_event(task_id, "write_suppressed", rewrite_reason, {"tool": name, "path": str(args.get("path", ""))})
+                        else:
+                            result = await _execute_task_tool(task_id, name, args, cwd)
                     if isinstance(result, dict) and ("stdout" in result or "stderr" in result):
                         rendered = (f"status={result.get('status', '')} exit_code={result.get('exit_code')} timed_out={result.get('timed_out', False)}\n"
                                     f"STDERR (tail):\n{str(result.get('stderr', ''))[-2600:]}\n"
@@ -6829,7 +7188,37 @@ async def _run_software_task(task_id: str):
                         if len(cache) > 20:
                             cache.pop(next(iter(cache)))
                         checkpoint["read_cache"] = cache
+                    elif name in {"write_file", "transfer_file", "run_command"} and not write_suppressed:
+                        # A mutation/command can change the tree; never serve an old
+                        # "directory is empty" or stale file body from the read cache.
+                        checkpoint["read_cache"] = {}
                     checkpoint["last_tool"] = {"name": name, "finished_at": datetime.now(timezone.utc).isoformat()}
+                    # Track consecutive steps that produced no file. A run_command only
+                    # counts as progress when it plausibly mutates the tree (write/redirect/
+                    # copy); read-only commands like `ls`/`find` keep the streak climbing so
+                    # the prompt guard can force a write_file instead of looping forever.
+                    # A suppressed rewrite produced nothing new, so it must not reset the streak.
+                    if write_suppressed:
+                        checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                        checkpoint["write_suppressions"] = int(checkpoint.get("write_suppressions", 0) or 0) + 1
+                    elif name in {"write_file", "transfer_file"}:
+                        checkpoint["read_only_streak"] = 0
+                    elif name == "run_command":
+                        command_text = str(args.get("command", "")).lower()
+                        mutating_tokens = (">", "tee", "<<", "cat <", "sed -i", "mkdir", "touch", "cp ", "mv ", "python", "echo ")
+                        if any(token in command_text for token in mutating_tokens):
+                            checkpoint["read_only_streak"] = 0
+                        else:
+                            checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                    else:
+                        checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                    # Check-only streak for the verification rescue: writing a new
+                    # file resets it; reads/lists/commands (and suppressed rewrites)
+                    # let it climb while every requested file already exists.
+                    if write_suppressed or name in {"list_files", "read_file", "run_command"}:
+                        checkpoint["check_streak"] = int(checkpoint.get("check_streak", 0) or 0) + 1
+                    elif name in {"write_file", "transfer_file"}:
+                        checkpoint["check_streak"] = 0
                     _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str), heartbeat_at=datetime.now(timezone.utc).isoformat())
                     _task_event(task_id, "tool_result", f"{name} completed; output {len(rendered)} characters.", {"tool": name, "detail": rendered[:SOFTWARE_TASK_EVENT_CHARS]})
             _task_update(task_id, status="paused", phase="budget_exhausted", error=f"Reached the {task['max_steps']}-step checkpoint before verified completion. Workspace and history are preserved; resume with additional_steps after review.")
@@ -6921,8 +7310,8 @@ async def create_software_task(req: SoftwareTaskReq, idempotency_key: Optional[s
             if count >= MAX_SOFTWARE_TASKS + MAX_SOFTWARE_TASK_QUEUE:
                 raise HTTPException(status_code=429, detail="Software task capacity reached; check existing tasks and try later.")
             conn.execute(
-                "INSERT INTO software_tasks(task_id,idempotency_key,objective,workspace,use_worktree,model,acceptance_json,verify_json,max_steps,max_seconds,status,phase,created_at,updated_at,agent_role,checkpoint_json,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,'queued','queued',?,?,?,'{}',?)",
-                (task_id, idempotency_key, req.objective, workspace, int(req.use_worktree), req.model, json.dumps(req.acceptance_criteria, ensure_ascii=False), json.dumps(req.verify_commands, ensure_ascii=False), max_steps, max_seconds, now, now, req.agent_role, now),
+                "INSERT INTO software_tasks(task_id,idempotency_key,parent_task_id,objective,workspace,use_worktree,model,acceptance_json,verify_json,max_steps,max_seconds,status,phase,created_at,updated_at,agent_role,checkpoint_json,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued','queued',?,?,?,'{}',?)",
+                (task_id, idempotency_key, req.parent_task_id, req.objective, workspace, int(req.use_worktree), req.model, json.dumps(req.acceptance_criteria, ensure_ascii=False), json.dumps(req.verify_commands, ensure_ascii=False), max_steps, max_seconds, now, now, req.agent_role, now),
             )
             _assign_display_id_locked(conn.cursor(), task_id, "task", "file_change")
             conn.commit()

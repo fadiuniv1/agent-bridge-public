@@ -1287,6 +1287,230 @@ class FastWebsiteRoutingTests(unittest.TestCase):
             '```json\n{"name": "write_file", "arguments": {"path": "/tmp/a"}}\n```'))
         self.assertFalse(server._looks_like_json_tool_call("Tailscale is a VPN."))
 
+    def test_auto_queue_uses_requested_desktop_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            desktop = os.path.join(home, "Desktop")
+            folder = os.path.join(desktop, "qa-js-website")
+            prompt = (
+                f"Build a complete static JavaScript website in the existing folder {folder}. "
+                f"Use write_file to create {folder}/index.html and {folder}/app.js, then verify."
+            )
+            with patch.object(server, "HOME_DIR", home):
+                workspace = server._auto_queue_workspace(prompt)
+                self.assertEqual(os.path.realpath(workspace), os.path.realpath(folder))
+                files = server._auto_queue_files(prompt, workspace)
+                self.assertIn(os.path.join(folder, "index.html"), files)
+                self.assertIn(os.path.join(folder, "app.js"), files)
+                commands = server._auto_queue_verify_commands(prompt, workspace)
+                self.assertTrue(any("index.html" in command for command in commands))
+                self.assertTrue(any(command.startswith("test -d ") for command in commands))
+
+    def test_chat_delegated_tasks_are_autonomous(self):
+        self.assertTrue(server._is_autonomous_chat_task({"parent_task_id": "chat-abc"}))
+        self.assertFalse(server._is_autonomous_chat_task({"parent_task_id": ""}))
+        self.assertFalse(server._is_autonomous_chat_task({}))
+
+    def test_large_fullstack_prompt_is_predelegated(self):
+        small = "Build a simple website with an index.html and styles.css."
+        self.assertFalse(server._should_predelegate_website(small))
+        big = ("Build a complete full-stack website with a backend, database, and API. "
+               + "Add a polished responsive interface and useful sample data. " * 20)
+        self.assertTrue(server._should_predelegate_website(big))
+
+    def test_auto_queue_task_args_verify_running_app(self):
+        with tempfile.TemporaryDirectory() as home:
+            desktop = os.path.join(home, "Desktop")
+            folder = os.path.join(desktop, "qa-fullstack")
+            prompt = (
+                f"Build a full-stack website in {folder} with server.py and static/index.html. "
+                f"Then run it on a free port and verify the health endpoint."
+            )
+            with patch.object(server, "HOME_DIR", home):
+                args = server._auto_queue_task_args(prompt, "req-123")
+            self.assertEqual(os.path.realpath(args["workspace"]), os.path.realpath(folder))
+            self.assertEqual(args["parent_task_id"], "chat-req-123")
+            self.assertTrue(any(command.startswith("bash ") and "run.sh" in command
+                                for command in args["verify_commands"]))
+            self.assertIn("free TCP port", args["objective"])
+
+    def test_fallback_plan_lists_requested_files(self):
+        folder = "/home/snow/Desktop/qa-fallback"
+        task = {
+            "objective": f"Build a website in {folder}. Create {folder}/server.py and {folder}/static/index.html.",
+            "workspace": folder,
+            "acceptance_criteria": ["The app works."],
+            "checkpoint": {},
+        }
+        plan = server._fallback_software_task_plan(task)
+        self.assertIn("server.py", plan[1])
+        self.assertIn("index.html", plan[1])
+        self.assertFalse(plan[0].lower().startswith("inspect"))
+
+    def test_task_prompt_forces_write_after_read_only_streak(self):
+        folder = "/home/snow/Desktop/qa-guard"
+        task = {
+            "task_id": "t-guard",
+            "objective": f"Build a website in {folder}. Create {folder}/server.py.",
+            "workspace": folder,
+            "worktree_path": None,
+            "acceptance_criteria": [],
+            "verify_commands": [],
+            "agent_role": "auto",
+            "plan": ["Create files."],
+            "steps_used": 3,
+            "max_steps": 36,
+            "phase": "implementation",
+            "checkpoint": {"read_only_streak": 3},
+        }
+        with patch.object(server, "_task_recent_events", return_value=[]):
+            prompt = server._task_prompt(task)
+        self.assertIn("STOP INSPECTING", prompt)
+        self.assertIn("write_file", prompt)
+        self.assertIn(f"{folder}/server.py", prompt)
+
+    def test_task_prompt_omits_guard_without_streak(self):
+        folder = "/home/snow/Desktop/qa-noguard"
+        task = {
+            "task_id": "t-noguard",
+            "objective": f"Build a website in {folder}. Create {folder}/server.py.",
+            "workspace": folder,
+            "worktree_path": None,
+            "acceptance_criteria": [],
+            "verify_commands": [],
+            "agent_role": "auto",
+            "plan": ["Create files."],
+            "steps_used": 3,
+            "max_steps": 36,
+            "phase": "implementation",
+            "checkpoint": {"read_only_streak": 0},
+        }
+        with patch.object(server, "_task_recent_events", return_value=[]):
+            prompt = server._task_prompt(task)
+        self.assertNotIn("STOP INSPECTING", prompt)
+
+    def test_task_files_status_uses_disk_not_model_memory(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            server_file = os.path.join(workspace, "server.py")
+            index_file = os.path.join(workspace, "static", "index.html")
+            Path(server_file).write_text("# done\n", encoding="utf-8")
+            task = {"objective": "", "workspace": workspace, "worktree_path": None}
+            with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
+                existing, missing = server._task_files_status(task)
+                self.assertEqual(existing, [server_file])
+                self.assertEqual(missing, [index_file])
+
+    def test_suppressed_rewrite_only_for_done_file_while_missing(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            server_file = os.path.join(workspace, "server.py")
+            index_file = os.path.join(workspace, "static", "index.html")
+            Path(server_file).write_text("# done\n", encoding="utf-8")
+            task = {"objective": "", "workspace": workspace, "worktree_path": None}
+            with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
+                reason = server._suppressed_rewrite_reason(task, server_file, workspace)
+                self.assertIn("WRITE SUPPRESSED", reason)
+                self.assertIn(index_file, reason)
+                # Relative spelling of the same done file is suppressed too.
+                self.assertIn("WRITE SUPPRESSED", server._suppressed_rewrite_reason(task, "server.py", workspace))
+                # The missing file itself is never suppressed.
+                self.assertEqual(server._suppressed_rewrite_reason(task, index_file, workspace), "")
+            # Once nothing is missing, repairs may rewrite a done file again.
+            Path(index_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(index_file).write_text("<html></html>\n", encoding="utf-8")
+            with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
+                self.assertEqual(server._suppressed_rewrite_reason(task, server_file, workspace), "")
+
+    def test_rescue_verification_due_only_after_check_loop_with_all_files(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            server_file = os.path.join(workspace, "server.py")
+            index_file = os.path.join(workspace, "static", "index.html")
+            Path(server_file).write_text("# done\n", encoding="utf-8")
+            base = {"objective": "", "workspace": workspace, "worktree_path": None}
+            with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
+                # A requested file is still missing: never rescue early.
+                task = {**base, "checkpoint": {"check_streak": 9, "rescue_attempts": 0}}
+                self.assertFalse(server._rescue_verification_due(task))
+                Path(index_file).parent.mkdir(parents=True, exist_ok=True)
+                Path(index_file).write_text("<html></html>\n", encoding="utf-8")
+                # All files exist but the model has not looped on checks yet.
+                task = {**base, "checkpoint": {"check_streak": 4, "rescue_attempts": 0}}
+                self.assertFalse(server._rescue_verification_due(task))
+                # Looping on checks with everything on disk: rescue is due.
+                task = {**base, "checkpoint": {"check_streak": 5, "rescue_attempts": 0}}
+                self.assertTrue(server._rescue_verification_due(task))
+                # Rescue attempts are bounded.
+                task = {**base, "checkpoint": {"check_streak": 9, "rescue_attempts": 6}}
+                self.assertFalse(server._rescue_verification_due(task))
+
+    def test_effective_verification_command_uses_jitless_node_check(self):
+        self.assertEqual(
+            server._effective_verification_command("node --check /tmp/app.js"),
+            "node --jitless --check /tmp/app.js",
+        )
+        self.assertEqual(
+            server._effective_verification_command("node --version"),
+            "node --version",
+        )
+        self.assertEqual(
+            server._effective_verification_command("test -f /tmp/app.js"),
+            "test -f /tmp/app.js",
+        )
+        folder = "/home/snow/Desktop/qa-jitless"
+        prompt = f"Build a website in {folder}. Create {folder}/static/app.js and run it on a port."
+        commands = server._auto_queue_verify_commands(prompt, folder)
+        self.assertTrue(any(command.startswith("node --jitless --check ") for command in commands))
+
+    def test_task_prompt_orders_first_missing_file_not_done_file(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            server_file = os.path.join(workspace, "server.py")
+            index_file = os.path.join(workspace, "static", "index.html")
+            Path(server_file).write_text("# done\n", encoding="utf-8")
+            task = {
+                "task_id": "t-missing",
+                "objective": "Build things.",
+                "workspace": workspace,
+                "worktree_path": None,
+                "acceptance_criteria": [],
+                "verify_commands": [],
+                "agent_role": "auto",
+                "plan": ["Create files."],
+                "steps_used": 4,
+                "max_steps": 36,
+                "phase": "implementation",
+                "checkpoint": {"read_only_streak": 2},
+            }
+            with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]), \
+                    patch.object(server, "_task_recent_events", return_value=[]):
+                prompt = server._task_prompt(task)
+        self.assertIn("STOP INSPECTING", prompt)
+        self.assertIn(f"Your next write_file MUST create {index_file}", prompt)
+        self.assertIn(f"MUST be write_file creating {index_file}", prompt)
+        self.assertNotIn(f"MUST be write_file creating {server_file}", prompt)
+
+    def test_task_prompt_caps_read_file_history_body(self):
+        folder = "/home/snow/Desktop/qa-history"
+        task = {
+            "task_id": "t-history",
+            "objective": f"Build a website in {folder}. Create {folder}/server.py.",
+            "workspace": folder,
+            "worktree_path": None,
+            "acceptance_criteria": [],
+            "verify_commands": [],
+            "agent_role": "auto",
+            "plan": ["Create files."],
+            "steps_used": 3,
+            "max_steps": 36,
+            "phase": "implementation",
+            "checkpoint": {"read_only_streak": 0},
+        }
+        events = [{
+            "event_type": "tool_result",
+            "message": "read_file completed; output 12082 characters.",
+            "data_json": json.dumps({"detail": "X" * 5000}),
+        }]
+        with patch.object(server, "_task_recent_events", return_value=events):
+            prompt = server._task_prompt(task)
+        self.assertNotIn("X" * 400, prompt)
+
 
 class MissedActionTests(unittest.TestCase):
     """Website follow-ups with edit verbs are actions, not chat."""
