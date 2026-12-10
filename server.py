@@ -4278,7 +4278,7 @@ def _auto_queue_workspace(prompt: str) -> str:
     # Normalize separators and resolve symlinks (e.g. macOS /var -> /private/var,
     # Windows backslash/short-name paths) so prompt paths match the Desktop
     # folder in either resolved or plain form.
-    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+|/[A-Za-z0-9_.\-/]+)", (prompt or "").replace("\\", "/")):
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+|/[A-Za-z0-9_.\-/~]+)", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
         if os.path.splitext(path)[1]:
             path = os.path.dirname(path)
@@ -4297,7 +4297,7 @@ def _auto_queue_files(prompt: str, workspace: str) -> list:
     """Absolute files under the workspace that the user explicitly asked for."""
     files = []
     base = os.path.realpath(workspace) if workspace else ""
-    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8})", (prompt or "").replace("\\", "/")):
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8})", (prompt or "").replace("\\", "/")):
         path = match.rstrip(".,;:)")
         if not base:
             if path not in files:

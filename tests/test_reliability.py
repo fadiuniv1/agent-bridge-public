@@ -1303,7 +1303,10 @@ class FastWebsiteRoutingTests(unittest.TestCase):
                     os.path.realpath(candidate) == os.path.realpath(os.path.join(folder, "index.html"))
                     for candidate in files
                 ))
-                self.assertIn(os.path.join(folder, "app.js"), files)
+                self.assertTrue(any(
+                    os.path.realpath(candidate) == os.path.realpath(os.path.join(folder, "app.js"))
+                    for candidate in files
+                ))
                 commands = server._auto_queue_verify_commands(prompt, workspace)
                 self.assertTrue(any("index.html" in command for command in commands))
                 self.assertTrue(any(command.startswith("test -d ") for command in commands))
