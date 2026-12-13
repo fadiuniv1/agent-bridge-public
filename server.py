@@ -7132,19 +7132,18 @@ async def _run_software_task(task_id: str):
                         _task_event(task_id, "needs_input", content[:SOFTWARE_TASK_EVENT_CHARS])
                         return
                     if not status_match:
-                        if _is_autonomous_chat_task(task):
-                            checkpoint = task.get("checkpoint") or {}
-                            auto_continues = int(checkpoint.get("auto_continues", 0) or 0)
-                            if auto_continues < 4:
-                                checkpoint["auto_continues"] = auto_continues + 1
-                                _task_update(task_id, status="running", phase="implementation",
-                                             checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
-                                _task_event(task_id, "auto_continue",
-                                            "The agent replied with text instead of a tool call; continuing automatically.",
-                                            {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
-                                logger.info("Software task %s auto-continued after a prose-only reply (%d/4)",
-                                            task_id, auto_continues + 1)
-                                continue
+                        checkpoint = task.get("checkpoint") or {}
+                        auto_continues = int(checkpoint.get("auto_continues", 0) or 0)
+                        if auto_continues < 4:
+                            checkpoint["auto_continues"] = auto_continues + 1
+                            _task_update(task_id, status="running", phase="implementation",
+                                         checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
+                            _task_event(task_id, "auto_continue",
+                                        "The agent replied with text instead of a tool call; continuing automatically.",
+                                        {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
+                            logger.info("Software task %s auto-continued after a prose-only reply (%d/4)",
+                                        task_id, auto_continues + 1)
+                            continue
                         raise RuntimeError("Model stopped without tools or a recognized task completion status.")
                     _task_update(task_id, phase="verification")
                     _task_event(task_id, "verification_started", "Running server-side verification commands.")
@@ -7239,6 +7238,9 @@ async def _run_software_task(task_id: str):
                         checkpoint["check_streak"] = int(checkpoint.get("check_streak", 0) or 0) + 1
                     elif name in {"write_file", "transfer_file"}:
                         checkpoint["check_streak"] = 0
+                    # A processed tool call clears the prose-retry budget so the
+                    # corrective suffix in _task_prompt stops firing after recovery.
+                    checkpoint["auto_continues"] = 0
                     _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str), heartbeat_at=datetime.now(timezone.utc).isoformat())
                     _task_event(task_id, "tool_result", f"{name} completed; output {len(rendered)} characters.", {"tool": name, "detail": rendered[:SOFTWARE_TASK_EVENT_CHARS]})
             _task_update(task_id, status="paused", phase="budget_exhausted", error=f"Reached the {task['max_steps']}-step checkpoint before verified completion. Workspace and history are preserved; resume with additional_steps after review.")
