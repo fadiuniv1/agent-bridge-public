@@ -4,7 +4,7 @@
 #   chmod +x install.sh && ./install.sh
 #
 # Optional environment overrides:
-#   BIND_IP=...        bind address (default: Tailscale IP if found, else first LAN IP, else 127.0.0.1)
+#   BIND_IP=...        bind address (default: Tailscale IP if found, else 127.0.0.1 loopback)
 #   PORT=8081          service port
 #   BRIDGE_API_TOKEN=... optional shared secret required via X-Bridge-Token
 #   CLOUD_BASE_URL / CLOUD_API_KEY / CLOUD_FAST_MODEL / CLOUD_STRONG_MODEL
@@ -36,10 +36,12 @@ command -v sudo >/dev/null || fail "sudo is required."
 if [[ -z "$BIND_IP" ]] && command -v tailscale >/dev/null 2>&1; then
   BIND_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
 fi
+# No LAN fallback: without Tailscale the bridge binds loopback only, so it
+# is never accidentally exposed to the whole local network. Override with
+# BIND_IP=... explicitly if LAN access is intended.
 if [[ -z "$BIND_IP" ]]; then
-  BIND_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  BIND_IP="127.0.0.1"
 fi
-BIND_IP="${BIND_IP:-127.0.0.1}"
 say "Bridge will bind to ${BIND_IP}:${PORT}"
 
 # 2. System packages

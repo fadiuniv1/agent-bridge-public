@@ -118,10 +118,34 @@ async def tailscale_or_local_only(request: Request, call_next):
         address = None
     if not address or (not address.is_loopback and not any(address in network for network in TAILSCALE_NETWORKS)):
         return JSONResponse(status_code=403, content={"detail": "Agent Bridge accepts local or Tailscale connections only."})
-    if AGENT_BRIDGE_API_TOKEN and not address.is_loopback:
-        provided = request.headers.get("authorization", "")
-        if not hmac.compare_digest(provided, f"Bearer {AGENT_BRIDGE_API_TOKEN}"):
-            return JSONResponse(status_code=401, content={"detail": "Bearer authentication is required."})
+    if AGENT_BRIDGE_API_TOKEN:
+        # A same-host reverse proxy (e.g. Tailscale Serve) makes every
+        # remote request look loopback. Whenever forwarding headers are
+        # present, require the Bearer token even for loopback peers.
+        # (Never expose the bridge via Tailscale Funnel.)
+        forwarded = any(request.headers.get(name) for name in (
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded"))
+        if not address.is_loopback or forwarded:
+            provided = request.headers.get("authorization", "")
+            if not hmac.compare_digest(provided, f"Bearer {AGENT_BRIDGE_API_TOKEN}"):
+                return JSONResponse(status_code=401, content={"detail": "Bearer authentication is required."})
+    return await call_next(request)
+
+
+_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+
+
+@app.middleware("http")
+async def request_body_size_limit(request: Request, call_next):
+    """Reject oversized request bodies before they are parsed into memory."""
+    raw = (request.headers.get("content-length") or "").strip()
+    if raw:
+        try:
+            size = int(raw)
+        except ValueError:
+            size = -1
+        if size < 0 or size > _MAX_REQUEST_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request body too large or invalid Content-Length."})
     return await call_next(request)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
@@ -921,13 +945,84 @@ def _run_as_root_python(code: str, args: list[str], input_bytes: Optional[bytes]
     )
 
 
+_SUDO_WORD_RE = re.compile(r"\bsudo\b|\bpkexec\b|\bsu\s+-\s*c\b", re.IGNORECASE)
+_INTERPRETER_BASENAMES = {"python", "python3", "bash", "sh", "dash", "zsh", "perl", "ruby", "node", "php"}
+
+
 def _has_sudo(command: str) -> bool:
-    """Detect sudo even when called by absolute path, e.g. /usr/bin/sudo."""
+    """Detect sudo anywhere it would actually execute.
+
+    Token-basename checks miss nested payloads such as
+    ``bash -c 'sudo -n id'`` or ``python3 -c 'os.system("sudo ...")'``,
+    where the sudo word lives inside a quoted argument. Search the raw
+    command string for the word as well (false positives like grepping
+    for "sudo" are acceptable: use read_file for inspection instead).
+    """
+    text = command or ""
+    if _SUDO_WORD_RE.search(text):
+        return True
     try:
         return any(os.path.basename(token) == "sudo"
-                   for token in shlex.split(command or "", posix=True))
+                   for token in shlex.split(text, posix=True))
     except ValueError:
-        return "sudo" in (command or "")
+        return False
+
+
+def _confirm_grounded(user_text: str, args: dict) -> bool:
+    """Whether model-supplied confirm/as_root may be honored for this call.
+
+    `confirm` inside a model tool call is self-attestation: a prompt
+    injected through a file or tool output could set it. Honor it only
+    when the user's own prompt/task text mentions elevation, or names
+    the exact target (path basename, service, package, or pid) being
+    acted on. Direct HTTP clients are unaffected (they call handlers
+    through endpoints, not through model dispatch).
+    """
+    text = (user_text or "").lower()
+    if not text:
+        return False
+    if re.search(r"\b(sudo|root|admin|elevat\w*|administrator)\b", text):
+        return True
+    for key in ("path", "source", "destination", "package", "name", "pid"):
+        value = str((args or {}).get(key) or "").strip().lower()
+        if value and (value in text or os.path.basename(value) in text):
+            return True
+    return False
+
+
+def _command_runs_sudo_script(command: str, cwd: str = "") -> bool:
+    """True when the command executes a script file that itself calls sudo.
+
+    Covers ``python3 evil.py``, ``bash setup.sh`` and ``./deploy.sh``
+    where the script was just written by the agent. Only the executed
+    file is inspected (argv0, or an interpreter's script argument) so
+    merely reading a script with cat/grep stays allowed.
+    """
+    try:
+        argv = shlex.split(command or "", posix=True)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    base_dir = expand_path(cwd) if cwd else HOME_DIR
+    candidates = [argv[0]]
+    if os.path.basename(argv[0]) in _INTERPRETER_BASENAMES:
+        candidates.extend(
+            token for token in argv[1:]
+            if not token.startswith("-") and ("/" in token or "." in token))
+    for token in candidates[:8]:
+        expanded = os.path.expanduser(token)
+        path = expanded if os.path.isabs(expanded) else os.path.join(base_dir, expanded)
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+                content = handle.read(256 * 1024)
+        except OSError:
+            continue
+        if _SUDO_WORD_RE.search(content):
+            return True
+    return False
 
 
 def _has_shell_expansion(command: str) -> bool:
@@ -1361,7 +1456,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
             return {"exit_code": None, "stdout": "", "stderr": f"Command exceeds {MAX_COMMAND_CHARS} characters.", "timed_out": False}
         if _has_shell_expansion(command):
             return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
-        if not as_root and _has_sudo(command):
+        if not as_root and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
             return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
         if as_root:
             policy_error = _validate_privileged_shell(command)
@@ -1374,7 +1469,12 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         if not os.path.isdir(working_dir):
             return {"exit_code": None, "stdout": "", "stderr": f"Working directory does not exist: {working_dir}", "timed_out": False}
         if as_root and not pa.is_root():
-            command = pa.wrap_privileged_shell(command)
+            # Direct argv elevation (no bash -lc wrapper) so a pinned
+            # sudoers file can allow exactly these validated commands.
+            if pa.IS_WINDOWS:
+                command = pa.wrap_privileged_shell(command)
+            else:
+                command = "sudo -n -- " + shlex.join(shlex.split(command))
         proc = subprocess.Popen(
             command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, **pa.shell_popen_kwargs(),
@@ -1570,7 +1670,7 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
         policy_error = _validate_privileged_shell(command)
         if policy_error:
             raise HTTPException(status_code=403, detail=policy_error)
-    elif not trusted_admin and _has_sudo(command):
+    elif not trusted_admin and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
         raise HTTPException(status_code=403, detail="Direct sudo in command jobs is blocked. Use the dedicated package, service, or privileged-file tools.")
     original = {"command": command, "cwd": cwd, "timeout_seconds": int(timeout_seconds), "kind": kind, "as_root": bool(as_root)}
     request_hash = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1579,7 +1679,10 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
     job_id = str(uuid.uuid4())
     timeout_seconds = max(1, min(int(timeout_seconds), 3600))
     if as_root and not pa.is_root():
-        command = pa.wrap_privileged_shell(command)
+        if pa.IS_WINDOWS:
+            command = pa.wrap_privileged_shell(command)
+        else:
+            command = "sudo -n -- " + shlex.join(shlex.split(command))
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         with _db() as conn:
@@ -1840,20 +1943,23 @@ def research(args: dict) -> dict:
     package = str(args.get("package", "")).strip()
     if package:
         entry = {"package": package}
-        try:
-            response = httpx.get(f"https://pypi.org/pypi/{package}/json", timeout=10, follow_redirects=True)
-            if response.status_code == 200:
-                info = response.json().get("info", {})
-                entry.update({
-                    "latest_version": info.get("version"),
-                    "summary": info.get("summary"),
-                    "license": info.get("license") or info.get("license_expression") or "",
-                    "requires_python": info.get("requires_python"),
-                })
-            else:
-                entry["error"] = f"HTTP {response.status_code}"
-        except Exception as exc:
-            entry["error"] = str(exc)[:300]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", package):
+            entry["error"] = "Invalid package name."
+        else:
+            try:
+                response = httpx.get(f"https://pypi.org/pypi/{package}/json", timeout=10, follow_redirects=True)
+                if response.status_code == 200:
+                    info = response.json().get("info", {})
+                    entry.update({
+                        "latest_version": info.get("version"),
+                        "summary": info.get("summary"),
+                        "license": info.get("license") or info.get("license_expression") or "",
+                        "requires_python": info.get("requires_python"),
+                    })
+                else:
+                    entry["error"] = f"HTTP {response.status_code}"
+            except Exception as exc:
+                entry["error"] = str(exc)[:300]
         result["pypi"] = entry
     readme_url = str(args.get("readme_url", "") or args.get("url", "")).strip()
     if readme_url:
@@ -1877,8 +1983,13 @@ def _is_unsafe_fetch_host(host: str) -> bool:
             return True
         if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
             return True
-        if ip.is_private and not ipaddress.ip_network("100.64.0.0/10").supernet_of(ipaddress.ip_network(f"{ip}/32")):
-            return True
+        if ip.is_private:
+            # CGNAT (100.64.0.0/10) is deliberately reachable: it covers
+            # Tailscale nodes. Use a host network (max_prefixlen) so IPv6
+            # addresses are checked correctly instead of as a /32 supernet.
+            host_net = ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}")
+            if not (ip.version == 4 and host_net.subnet_of(ipaddress.ip_network("100.64.0.0/10"))):
+                return True
         if str(ip) == "169.254.169.254":
             return True
     return False
@@ -2648,6 +2759,8 @@ SOFTWARE_TASK_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {
     "web_search", "fetch_url", "get_system_status", "list_processes", "manage_packages", "research",
 }]
 SOFTWARE_TASK_PLAN_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {"read_file", "list_files"}]
+SOFTWARE_TASK_TOOL_NAMES = {tool["function"]["name"] for tool in SOFTWARE_TASK_TOOLS}
+SOFTWARE_TASK_PLAN_TOOL_NAMES = {tool["function"]["name"] for tool in SOFTWARE_TASK_PLAN_TOOLS}
 
 
 @app.get("/api/agent-bridge/help")
@@ -2738,7 +2851,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "web": "GET /api/search?q=... supports direct search; model tool web_search tries DuckDuckGo then Bing and returns source URLs.",
             "desktop": "GET /api/desktop/diagnostics reports GUI prerequisites and X11 display geometry. Wayland capture calls the GNOME Shell Screenshot D-Bus interface directly (and can try grim when installed); it does not attempt XWayland root capture because that cannot read the composited desktop. X11 sessions use available native X11 backends. Input uses xdotool and requires X11/XWayland.",
             "files": "Browse the whole filesystem one directory at a time with GET /api/files. Read text with GET /api/files/content; write with PUT /api/file JSON {path,content,as_root,confirm}; copy/move with POST /api/files/transfer JSON {source,destination,operation,as_root,confirm}; upload with POST /api/upload?destination=...&as_root=true&confirm=true; download with GET /api/download; delete a file with DELETE /api/file?path=...&as_root=true&confirm=true. Privileged mutations require confirmation and transfers refuse to overwrite.",
-            "admin": "The service runs as the bridge user. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
+            "admin": "The service runs as the bridge user. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers (and for loopback requests carrying forwarding headers, e.g. behind Tailscale Serve). Never expose the bridge via Tailscale Funnel. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
             "remote_connection": "Use the server's Tailscale IP or MagicDNS hostname and configured port as the base URL. This manifest reports the address used for the current request."
         },
         "file_browser_contract": {
@@ -4233,11 +4346,11 @@ class ChatReq(BaseModel):
     job_kind: str = "chat"
     # Direct mode keeps work inline in the conversation; full is opt-in delegation.
     tool_mode: str = "direct"
-    prompt: Optional[str] = None
-    messages: Optional[List[Dict[str, Any]]] = None
-    images: Optional[List[str]] = None
+    prompt: Optional[str] = Field(default=None, max_length=1_000_000)
+    messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+    images: Optional[List[str]] = Field(default=None, max_length=10)
     # Explicit allow-list of tool names; empty/None means server default selection.
-    allowed_tools: Optional[List[str]] = None
+    allowed_tools: Optional[List[str]] = Field(default=None, max_length=64)
     plan_approved: bool = False
     language: str = ""
 
@@ -4246,9 +4359,9 @@ class PureChatReq(BaseModel):
     """App-owned conversation: the bridge runs inference only, with no tools or server history."""
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
-    system_prompt: str = ""
-    messages: Optional[List[Dict[str, Any]]] = None
-    prompt: Optional[str] = None
+    system_prompt: str = Field(default="", max_length=100_000)
+    messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+    prompt: Optional[str] = Field(default=None, max_length=1_000_000)
 
 
 class AgentNoteReq(BaseModel):
@@ -5550,7 +5663,29 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         args = {}
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
-                    
+
+                    # Server-side allow-list: never execute a tool the
+                    # model was not offered for this request (schemas only
+                    # filtered what the model saw; enforce at dispatch).
+                    _allowed_names = {(t.get("function") or {}).get("name") for t in request_tools}
+                    if req.tool_mode == "full" and "start_software_task" in TOOL_BY_NAME:
+                        _allowed_names.add("start_software_task")
+                    if fn not in _allowed_names:
+                        logger.warning("Request %s | Rejected tool %s not in this request's allow-list", request_id, fn)
+                        _rejected = {"error": f"Tool '{fn}' is not available in this request. Use only the tools offered to you."}
+                        tool_results.append({"tool": fn, "arguments": args, "output": json.dumps(_rejected), "data": _rejected})
+                        _rejected_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(json.dumps(_rejected))}
+                        if tc.get("id"):
+                            _rejected_msg["tool_call_id"] = tc["id"]
+                        messages.append(_rejected_msg)
+                        continue
+                    # Model-supplied confirm/as_root is self-attestation;
+                    # honor it only when grounded in the user's own prompt.
+                    for _flag in ("confirm", "as_root"):
+                        if args.get(_flag) and not _confirm_grounded(user_prompt, args):
+                            logger.warning("Request %s | Ignored ungrounded %s=true from model tool %s", request_id, _flag, fn)
+                            args[_flag] = False
+
                     if fn not in early_tools:
                         _chat_request_event(stream_request_id or request_id, "tool_started", f"Running {fn}", {"tool": fn})
                     prior_content = None
@@ -7030,21 +7165,59 @@ async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: i
     return await _wait_for_task_job(task_id, job)
 
 
-async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str) -> Any:
+def _within_root(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath((os.path.realpath(path), os.path.realpath(root))) == os.path.realpath(root)
+    except (ValueError, OSError):
+        return False
+
+
+async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str,
+                             allowed_tools=None, user_text: str = "", confine_root: str = "") -> Any:
+    # Server-side allow-list (planning phase may only inspect).
+    if allowed_tools is not None and name not in allowed_tools:
+        logger.warning("Task %s | Rejected tool %s not in the task allow-list", task_id, name)
+        return {"error": f"Tool '{name}' is not available in this task phase. Use only the tools offered to you."}
+    # Ungrounded model-supplied elevation/confirmation is ignored.
+    for _flag in ("confirm", "as_root"):
+        if args.get(_flag) and not _confirm_grounded(user_text, args):
+            logger.warning("Task %s | Ignored ungrounded %s=true from model tool %s", task_id, _flag, name)
+            args[_flag] = False
+    root = confine_root or cwd
     if name in {"run_command", "start_background_command"}:
         command = args.get("command", "")
         timeout = max(1, min(int(args.get("timeout_seconds", 3600)), 3600))
         requested_cwd = args.get("cwd", "") or cwd
         tool_cwd = os.path.abspath(os.path.join(cwd, requested_cwd)) if requested_cwd and not os.path.isabs(requested_cwd) else expand_path(requested_cwd)
+        if root and not _within_root(tool_cwd, root):
+            return {"error": f"Working directory {tool_cwd} is outside the task workspace {root}; task commands are confined to the workspace."}
         return await _task_run_job(task_id, command, tool_cwd, timeout, bool(args.get("as_root", False)))
     if name in {"read_file", "write_file"}:
         key = "path"
         if isinstance(args.get(key), str) and args[key] and not os.path.isabs(os.path.expanduser(args[key])):
             args[key] = os.path.join(cwd, args[key])
+        if root and isinstance(args.get(key), str) and args[key]:
+            resolved = expand_path(args[key])
+            if name == "write_file" and not _within_root(resolved, root):
+                return {"error": f"Path {resolved} is outside the task workspace {root}; task writes are confined to the workspace."}
+            if name == "read_file" and not _within_root(resolved, root) and not _within_root(resolved, HOME_DIR):
+                return {"error": f"Path {resolved} is outside the task workspace and home directory; task reads are confined to those roots."}
     elif name == "list_files":
         key = "subdir"
         if isinstance(args.get(key), str) and args[key] and not os.path.isabs(os.path.expanduser(args[key])):
             args[key] = os.path.join(cwd, args[key])
+        if root and isinstance(args.get(key), str) and args[key]:
+            resolved = expand_path(args[key])
+            if not _within_root(resolved, root) and not _within_root(resolved, HOME_DIR):
+                return {"error": f"Path {resolved} is outside the task workspace and home directory; task listings are confined to those roots."}
+    elif name == "transfer_file":
+        if root:
+            for _key in ("source", "destination"):
+                _value = args.get(_key)
+                if isinstance(_value, str) and _value:
+                    _resolved = expand_path(_value if os.path.isabs(os.path.expanduser(_value)) else os.path.join(cwd, _value))
+                    if not _within_root(_resolved, root):
+                        return {"error": f"Transfer {_key} { _resolved} is outside the task workspace {root}; task transfers are confined to the workspace."}
     handler = DISPATCH.get(name)
     if handler is None:
         return {"error": f"Unknown tool {name}"}
@@ -7346,7 +7519,11 @@ async def _run_software_task(task_id: str):
                             result = rewrite_reason
                             _task_event(task_id, "write_suppressed", rewrite_reason, {"tool": name, "path": str(args.get("path", ""))})
                         else:
-                            result = await _execute_task_tool(task_id, name, args, cwd)
+                            _task_user_text = f"{task.get('objective', '')} {' '.join(task.get('acceptance_criteria') or [])}"
+                            result = await _execute_task_tool(
+                                task_id, name, args, cwd,
+                                allowed_tools=SOFTWARE_TASK_PLAN_TOOL_NAMES if planning else SOFTWARE_TASK_TOOL_NAMES,
+                                user_text=_task_user_text, confine_root=cwd)
                     if isinstance(result, dict) and ("stdout" in result or "stderr" in result):
                         rendered = (f"status={result.get('status', '')} exit_code={result.get('exit_code')} timed_out={result.get('timed_out', False)}\n"
                                     f"STDERR (tail):\n{str(result.get('stderr', ''))[-2600:]}\n"
