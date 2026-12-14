@@ -3061,8 +3061,13 @@ def _model_supports_tools(model: str) -> bool:
 
 
 def _tool_capable_fallback(available: list[str]) -> str:
-    """Pick an installed model that can execute tool calls."""
-    for preferred in ("qwen3.5:4b", "qwen2.5-coder:1.5b", "llama3.2:3b"):
+    """Pick an installed model that can execute tool calls.
+
+    huihui-qwen3.5-4b-abliterated (Huihui abliterated Qwen3.5-4B, imported
+    from HF GGUF) tested 5/5 on executor tool prompts on the reference PC,
+    matching the censored qwen3.5:4b base, so it is the second preference.
+    """
+    for preferred in ("qwen3.5:4b", "huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b", "llama3.2:3b"):
         if preferred in available and _model_supports_tools(preferred):
             return preferred
     for candidate in available:

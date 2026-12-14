@@ -1877,6 +1877,12 @@ class TokenEfficiencyTests(unittest.TestCase):
         self.assertFalse(server._model_supports_tools("dolphin-mistral:7b"))
         # The custom tool-enabled build accepts tool schemas and stays eligible.
         self.assertTrue(server._model_supports_tools("dolphin3-tools:8b"))
+        # The HF-imported uncensored Qwen3.5 abliterated build is tool-capable
+        # and second in fallback preference after the censored qwen3.5:4b.
+        self.assertTrue(server._model_supports_tools("huihui-qwen3.5-4b-abliterated"))
+        self.assertEqual(
+            server._tool_capable_fallback(["huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b"]),
+            "huihui-qwen3.5-4b-abliterated")
 
     def test_task_model_rejected_when_no_tool_capable_model_installed(self):
         with self.assertRaises(Exception) as ctx:
