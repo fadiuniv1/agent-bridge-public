@@ -640,6 +640,39 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
             row = conn.execute("SELECT status FROM software_tasks WHERE task_id='live-task-1'").fetchone()
         self.assertEqual(row["status"], "running")
 
+    def test_sweeper_keeps_recently_pressure_paused_task_resumable(self):
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,heartbeat_at,max_steps,max_seconds,created_at,updated_at) VALUES('pressure-paused-1','obj',?,?,?,?,'paused','budget_exhausted',?,120,43200,?,?)",
+                (str(self.workspace), "qwen3.5:4b", "[]", "[]", self._old(60), self._old(60), self._old(60)))
+            conn.commit()
+        server._sweep_stale_records()
+        with self._db() as conn:
+            row = conn.execute("SELECT status FROM software_tasks WHERE task_id='pressure-paused-1'").fetchone()
+        self.assertEqual(row["status"], "paused")
+
+    def test_sweeper_interrupts_long_pressure_paused_task(self):
+        old = self._old(60 * 7)
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,heartbeat_at,max_steps,max_seconds,created_at,updated_at) VALUES('pressure-paused-2','obj',?,?,?,?,'paused','budget_exhausted',?,120,43200,?,?)",
+                (str(self.workspace), "qwen3.5:4b", "[]", "[]", old, old, old))
+            conn.commit()
+        server._sweep_stale_records()
+        with self._db() as conn:
+            row = conn.execute("SELECT status,error FROM software_tasks WHERE task_id='pressure-paused-2'").fetchone()
+        self.assertEqual(row["status"], "interrupted")
+        self.assertIn("not resumed", row["error"])
+
+    def test_task_event_keeps_large_write_arguments(self):
+        server._task_event("event-cap-1", "tool_started", "Starting write_file.", {"tool": "write_file", "arguments": {"path": "server.py", "content": "x" * 20000}})
+        with self._db() as conn:
+            row = conn.execute("SELECT data_json FROM software_task_events WHERE task_id='event-cap-1'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertGreater(len(row["data_json"]), 6000)
+        self.assertIn("x" * 20000, row["data_json"])
+        self.assertNotIn('"truncated": true', row["data_json"])
+
     # --- Software task endpoints ---
 
     def _task_body(self, workspace):
@@ -678,6 +711,53 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
             self.assertTrue(paused.json()["task"]["status"] in {"queued", "running", "paused"})
             resumed = await self.post(f"/api/tasks/{task_id}/resume", json={"message": ""})
             self.assertEqual(resumed.status_code, 200)
+
+    async def test_resume_extends_beyond_creation_cap(self):
+        now = self._now()
+        task_id = "extend-task-1"
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,steps_used,max_steps,max_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,'paused','budget_exhausted',120,120,43200,?,?)",
+                (task_id, "Test task objective.", str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
+            conn.commit()
+        self.addCleanup(lambda: server.SOFTWARE_TASK_RUNNERS.pop(task_id, None))
+        with patch.object(server, "_run_software_task", new=AsyncMock()):
+            resumed = await self.post(f"/api/tasks/{task_id}/resume", json={"message": "continue", "additional_steps": 120})
+            self.assertEqual(resumed.status_code, 200)
+        self.assertEqual(server._task_row(task_id)["max_steps"], 240)
+
+    async def test_resume_rejects_extension_beyond_resume_ceiling(self):
+        now = self._now()
+        task_id = "extend-task-2"
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,steps_used,max_steps,max_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,'paused','budget_exhausted',950,950,43200,?,?)",
+                (task_id, "Test task objective.", str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
+            conn.commit()
+        with patch.object(server, "_run_software_task", new=AsyncMock()):
+            rejected = await self.post(f"/api/tasks/{task_id}/resume", json={"message": "continue", "additional_steps": 120})
+            self.assertEqual(rejected.status_code, 400)
+
+    async def test_auto_resume_budget_task_extends_missing_files_task(self):
+        now = self._now()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,max_steps,max_seconds,created_at,updated_at) VALUES('budget-plain-1','Test task objective with no file paths.',?,?,?,?,'paused','budget_exhausted',120,43200,?,?)",
+                (str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
+            conn.execute(
+                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,max_steps,max_seconds,created_at,updated_at) VALUES('budget-files-1','Build the app. Create opsec/store.py and opsec/reports.py.',?,?,?,?,'paused','budget_exhausted',120,43200,?,?)",
+                (str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
+            conn.commit()
+        self.addCleanup(lambda: server.SOFTWARE_TASK_RUNNERS.pop("budget-files-1", None))
+        with patch.object(server, "_resource_pressure", return_value=""), \
+             patch.object(server, "_run_software_task", new=AsyncMock()):
+            self.assertTrue(server._auto_resume_budget_task())
+            await asyncio.sleep(0)
+        row = server._task_row("budget-files-1")
+        self.assertEqual(row["max_steps"], 240)
+        self.assertEqual(row["status"], "queued")
+        plain = server._task_row("budget-plain-1")
+        self.assertEqual(plain["status"], "paused")
 
     async def test_software_task_checkpoint_and_heartbeat_persist(self):
         def read_file_response():
@@ -1311,6 +1391,21 @@ class FastWebsiteRoutingTests(unittest.TestCase):
                 self.assertTrue(any("index.html" in command for command in commands))
                 self.assertTrue(any(command.startswith("test -d ") for command in commands))
 
+    def test_auto_queue_files_includes_workspace_relative_paths(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            prompt = (
+                "Build OPSEC Sentinel in the existing folder. Create server.py, "
+                "opsec/secrets.py, opsec/store.py, static/index.html, static/app.js, "
+                "tests/test_api.py and tests/test_scanners.py. "
+                "Serve text/html and application/javascript; POST /api/scans/<id> is an endpoint."
+            )
+            files = server._auto_queue_files(prompt, workspace)
+            resolved = {os.path.realpath(candidate) for candidate in files}
+            for relative in ("opsec/secrets.py", "opsec/store.py", "static/index.html",
+                             "static/app.js", "tests/test_api.py", "tests/test_scanners.py"):
+                self.assertIn(os.path.realpath(os.path.join(workspace, relative)), resolved)
+            self.assertTrue(all("<" not in candidate and "text/html" not in candidate for candidate in files))
+
     def test_chat_delegated_tasks_are_autonomous(self):
         self.assertTrue(server._is_autonomous_chat_task({"parent_task_id": "chat-abc"}))
         self.assertFalse(server._is_autonomous_chat_task({"parent_task_id": ""}))
@@ -1424,6 +1519,21 @@ class FastWebsiteRoutingTests(unittest.TestCase):
             Path(index_file).write_text("<html></html>\n", encoding="utf-8")
             with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
                 self.assertEqual(server._suppressed_rewrite_reason(task, server_file, workspace), "")
+
+    def test_shrunk_write_reason_blocks_stub_rewrites(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            target = os.path.join(workspace, "server.py")
+            Path(target).write_text("x" * 6000, encoding="utf-8")
+            reason = server._shrunk_write_reason(target, "y" * 900, workspace)
+            self.assertIn("WRITE BLOCKED", reason)
+            self.assertIn("6000", reason)
+            # A comparably sized complete rewrite is allowed through.
+            self.assertEqual(server._shrunk_write_reason(target, "y" * 4000, workspace), "")
+            # New files and tiny files are never blocked.
+            self.assertEqual(server._shrunk_write_reason(os.path.join(workspace, "new.py"), "y" * 10, workspace), "")
+            small = os.path.join(workspace, "small.py")
+            Path(small).write_text("z" * 400, encoding="utf-8")
+            self.assertEqual(server._shrunk_write_reason(small, "y" * 10, workspace), "")
 
     def test_rescue_verification_due_only_after_check_loop_with_all_files(self):
         with tempfile.TemporaryDirectory() as workspace:

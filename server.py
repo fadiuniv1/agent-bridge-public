@@ -264,10 +264,19 @@ MAX_COMMAND_CHARS = max(1000, int(os.getenv("MAX_COMMAND_CHARS", "20000")))
 MAX_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
 MAX_SOFTWARE_TASKS = max(1, min(int(os.getenv("MAX_SOFTWARE_TASKS", "1")), 4))
 MAX_SOFTWARE_TASK_QUEUE = max(0, min(int(os.getenv("MAX_SOFTWARE_TASK_QUEUE", "2")), 12))
-SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 120))
+SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 1000))
 SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "43200")), 86400))
 SOFTWARE_TASK_HISTORY_DAYS = max(1, int(os.getenv("SOFTWARE_TASK_HISTORY_DAYS", "30")))
-SOFTWARE_TASK_EVENT_CHARS = 6000
+# Explicit resume extensions may grow a task beyond its creation cap up to this
+# total. A task created at the cap must still be extendable, in bounded steps.
+SOFTWARE_TASK_RESUME_MAX_STEPS = 1000
+# Stored event payloads keep whole write_file arguments: at 6000 chars the tail
+# of every larger file was silently lost, making exact recovery impossible.
+SOFTWARE_TASK_EVENT_CHARS = 32768
+# Tasks paused by resource pressure / budget checks stay resumable for this
+# long before the sweeper marks them interrupted (was 15 minutes, which ate
+# unattended long-running tasks overnight).
+SOFTWARE_TASK_PAUSE_GRACE_SECONDS = 21600
 SERVER_STARTED_MONOTONIC = time.monotonic()
 
 # --- Initialize SQLite Session DB ---
@@ -4293,11 +4302,29 @@ def _auto_queue_workspace(prompt: str) -> str:
     return candidates[0] if candidates else os.path.join(desktop, "website")
 
 
+_REQUESTED_FILE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".sh", ".md",
+    ".json", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
+}
+# Workspace-relative paths such as opsec/secrets.py or static/app.js. The
+# lookbehind keeps the tail of an absolute path or a URL out of this pass.
+_RELATIVE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/])([A-Za-z_][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.\-]+)+)")
+
+
 def _auto_queue_files(prompt: str, workspace: str) -> list:
-    """Absolute files under the workspace that the user explicitly asked for."""
+    """Files under the workspace that the user explicitly asked for.
+
+    Matches absolute paths and workspace-relative paths (opsec/secrets.py,
+    static/index.html, ...). Relative-only matching matters: build prompts
+    normally list files relative to the project folder, and when no files
+    were recognised the on-disk checklist and rewrite suppression silently
+    had nothing to work with.
+    """
     files = []
     base = os.path.realpath(workspace) if workspace else ""
-    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8})", (prompt or "").replace("\\", "/")):
+    text = (prompt or "").replace("\\", "/")
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8})", text):
         path = match.rstrip(".,;:)")
         if not base:
             if path not in files:
@@ -4310,6 +4337,16 @@ def _auto_queue_files(prompt: str, workspace: str) -> list:
         if relative == ".." or relative.startswith(".." + os.sep):
             continue
         native = os.path.join(workspace, *relative.split(os.sep))
+        if native not in files:
+            files.append(native)
+    for match in _RELATIVE_FILE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        extension = os.path.splitext(path)[1].lower()
+        if extension not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        if any(part in ("", ".", "..") for part in path.split("/")):
+            continue
+        native = os.path.join(workspace, *path.split("/")) if base else path
         if native not in files:
             files.append(native)
     return files
@@ -6424,16 +6461,16 @@ def _sweep_stale_records():
         _task_event(row["task_id"], "interrupted", "Task execution stopped without a final status; inspect its events and workspace before resuming.")
         logger.warning("Marked stale software task %s as interrupted.", row["task_id"])
     # Tasks paused by transient low memory are never re-enqueued by the worker;
-    # after 15 minutes mark them interrupted so the user can resume explicitly.
+    # after the grace window mark them interrupted so the user can resume explicitly.
     for row in pressure_paused:
         if row["task_id"] in SOFTWARE_TASK_RUNNERS:
             continue
         paused_at = _parse_timestamp(row["updated_at"])
-        if paused_at is not None and time.time() - paused_at < 900:
+        if paused_at is not None and time.time() - paused_at < SOFTWARE_TASK_PAUSE_GRACE_SECONDS:
             continue
         _task_update(row["task_id"], status="interrupted", phase="interrupted",
                      error="Paused for low memory or a transient Ollama error and not resumed; inspect events and workspace before resuming.")
-        _task_event(row["task_id"], "interrupted", "Non-client pause exceeded 15 minutes; explicit resume required.")
+        _task_event(row["task_id"], "interrupted", f"Non-client pause exceeded {SOFTWARE_TASK_PAUSE_GRACE_SECONDS // 3600} hours; explicit resume required.")
         logger.warning("Marked stale paused software task %s as interrupted.", row["task_id"])
     for row in stale_jobs:
         if row["job_id"] in JOB_TASKS:
@@ -6443,6 +6480,41 @@ def _sweep_stale_records():
             continue
         update_job(row["job_id"], status="interrupted")
         logger.warning("Marked stale command job %s as interrupted.", row["job_id"])
+
+
+def _auto_resume_budget_task() -> bool:
+    """Extend and resume one budget-exhausted task still missing files.
+
+    Small models need several 120-step budgets for a huge build; chaining
+    successor tasks by hand (or losing the task when the pause sweeper
+    expires it) was the norm. Automatic bounded extension (at most 120
+    steps per resume, never past SOFTWARE_TASK_RESUME_MAX_STEPS total)
+    keeps one durable task grinding until its requested files exist or
+    the hard ceiling is reached.
+    """
+    if SOFTWARE_TASK_RUNNERS or _resource_pressure():
+        return False
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT task_id FROM software_tasks WHERE status='paused' AND phase='budget_exhausted' ORDER BY updated_at"
+        ).fetchall()
+    for row in rows or []:
+        task_id = row[0]
+        task = _task_row(task_id)
+        if not task or task_id in SOFTWARE_TASK_RUNNERS:
+            continue
+        if int(task.get("max_steps") or 0) >= SOFTWARE_TASK_RESUME_MAX_STEPS:
+            continue
+        _, missing = _task_files_status(task)
+        if not missing:
+            continue
+        next_steps = min(int(task["max_steps"]) + 120, SOFTWARE_TASK_RESUME_MAX_STEPS)
+        _task_event(task_id, "budget_extended", f"Auto-extending step budget {task['max_steps']} -> {next_steps} with {len(missing)} requested file(s) still missing; resuming automatically.", {"max_steps": next_steps})
+        _task_update(task_id, max_steps=next_steps, status="queued", phase="queued", error="")
+        SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
+        logger.info("Auto-extended and resumed budget-exhausted software task %s to %s steps", task_id, next_steps)
+        return True
+    return False
 
 
 async def _stale_record_sweeper():
@@ -6463,6 +6535,7 @@ async def _stale_record_sweeper():
                     _task_update(task_id, status="queued", phase="queued", error="")
                     SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
                     logger.info("Auto-resumed resource-paused software task %s", task_id)
+            _auto_resume_budget_task()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -6670,6 +6743,42 @@ def _suppressed_rewrite_reason(task: dict, target_path: str, cwd: str = "") -> s
     )
 
 
+def _shrunk_write_reason(target_path: str, content, cwd: str = "") -> str:
+    """Block a write_file that would gut an existing file to a stub.
+
+    Small uncensored/other models sometimes "rewrite" a finished 5-10 KB
+    implementation as a 600-1400 byte skeleton, silently destroying working
+    code. Unlike _suppressed_rewrite_reason this guard needs no requested-
+    file parsing: any write_file replacing a file of at least 2048 bytes
+    with less than half its size is refused and explained to the model,
+    which can then use edit_file or a heredoc rewrite after re-reading.
+    """
+    target_text = str(target_path or "")
+    if not target_text:
+        return ""
+    expanded = os.path.expanduser(target_text)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    target = os.path.abspath(expanded)
+    try:
+        existing_size = os.path.getsize(target) if os.path.isfile(target) else 0
+    except OSError:
+        return ""
+    if existing_size < 2048:
+        return ""
+    new_text = content if isinstance(content, str) else ("" if content is None else str(content))
+    new_size = len(new_text.encode("utf-8", "replace"))
+    if new_size * 2 >= existing_size:
+        return ""
+    return (
+        f"WRITE BLOCKED: refusing to shrink {target} from {existing_size} bytes "
+        f"to {new_size} bytes. The existing file is much larger and this write "
+        "would lose working code. Re-read the current file first; if a shorter "
+        "complete rewrite is genuinely required, use edit_file for focused "
+        "changes or run_command with a quoted heredoc (cat > path <<'EOF')."
+    )
+
+
 async def _unload_ollama_model(model: str) -> None:
     """Best-effort: free model-runner RAM before native verification commands.
 
@@ -6756,7 +6865,7 @@ def _task_prompt(task: dict) -> str:
         f"Recent durable task events:\n{history}\n\n"
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
-        "Write each requested file completely. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
+        "Write each requested file completely. Keep each write_file content under about 8000 characters so the response is not truncated mid-file. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
         "Keep edits focused, preserve unrelated changes, and check every command result. Do not claim completion until acceptance criteria are met. "
         "When finished, make one final response beginning exactly `TASK_STATUS: COMPLETE` and summarize changes and evidence. "
         "If blocked, begin `TASK_STATUS: BLOCKED` and state the precise missing input. If more work remains, use tools; do not answer with a progress-only message."
@@ -7189,6 +7298,9 @@ async def _run_software_task(task_id: str):
                             _suppressed_rewrite_reason(task, str(args.get("path", "")), cwd)
                             if name == "write_file" else ""
                         )
+                        if name == "write_file" and not rewrite_reason:
+                            rewrite_reason = _shrunk_write_reason(
+                                str(args.get("path", "")), args.get("content", ""), cwd)
                         if rewrite_reason:
                             write_suppressed = True
                             result = rewrite_reason
@@ -7416,8 +7528,9 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
     updates = {}
     if req.additional_steps:
         next_steps = task["max_steps"] + req.additional_steps
-        if next_steps > SOFTWARE_TASK_MAX_STEPS:
-            raise HTTPException(status_code=400, detail=f"The configured server step cap is {SOFTWARE_TASK_MAX_STEPS}.")
+        resume_cap = max(SOFTWARE_TASK_MAX_STEPS, SOFTWARE_TASK_RESUME_MAX_STEPS)
+        if next_steps > resume_cap:
+            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most 120.")
         updates["max_steps"] = next_steps
     if req.additional_seconds:
         next_seconds = max(task["max_seconds"], int(age_seconds)) + req.additional_seconds
