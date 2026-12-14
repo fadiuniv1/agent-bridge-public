@@ -1870,6 +1870,19 @@ class TokenEfficiencyTests(unittest.TestCase):
         available = ["qwen3.5:4b", "gemma3:4b"]
         self.assertEqual(server._select_task_model("gemma3:4b", available), "qwen3.5:4b")
 
+    def test_task_model_falls_back_when_requested_lacks_tools(self):
+        available = ["dolphin3:8b", "qwen3.5:4b"]
+        self.assertEqual(server._select_task_model("dolphin3:8b", available), "qwen3.5:4b")
+        self.assertFalse(server._model_supports_tools("dolphin3:8b"))
+        self.assertFalse(server._model_supports_tools("dolphin-mistral:7b"))
+        # The custom tool-enabled build accepts tool schemas and stays eligible.
+        self.assertTrue(server._model_supports_tools("dolphin3-tools:8b"))
+
+    def test_task_model_rejected_when_no_tool_capable_model_installed(self):
+        with self.assertRaises(Exception) as ctx:
+            server._select_task_model("dolphin3:8b", ["dolphin3:8b", "gemma3:4b"])
+        self.assertEqual(ctx.exception.status_code, 503)
+
     def test_rtl_model_has_no_tool_support(self):
         self.assertFalse(server._model_supports_tools("gemma3:4b"))
         self.assertTrue(server._model_supports_tools("qwen3.5:4b"))

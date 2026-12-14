@@ -3041,6 +3041,10 @@ _TOOL_INCAPABLE_MODEL_PATTERNS = (
     r"gemma3",
     r"wizard.*vicuna",
     r"vicuna",
+    # Registry builds Ollama rejects with HTTP 400 "does not support tools".
+    # The colon keeps custom tool-enabled builds (dolphin3-tools:8b) eligible.
+    r"dolphin3:",
+    r"dolphin-mistral:",
 )
 
 
@@ -3371,24 +3375,31 @@ async def _prepare_oversized_prompt(
 
 
 def _select_task_model(requested: str, available: list[str], agent_role: str = "auto") -> str:
-    """Prefer the requested model when it is locally installed; otherwise choose a local fallback."""
+    """Prefer the requested model when locally installed and tool-capable.
+
+    Software tasks always need native tool calls. A model that Ollama
+    rejects for tool schemas (e.g. registry dolphin3:8b) used to be selected
+    whenever it was merely installed, failing the whole task with HTTP 400;
+    selection now falls back to an installed tool-capable model, and refuses
+    to queue when none exists.
+    """
     # The RTL chat model cannot accept tool schemas; software tasks always need tools.
     if requested == _RTL_LOCAL_MODEL:
         requested = "qwen3.5:4b"
-    if requested in available:
+    if requested in available and _model_supports_tools(requested):
         return requested
     try:
         configured = json.loads(os.getenv("OLLAMA_ROLE_MODELS", "{}"))
         role_model = configured.get(agent_role) if isinstance(configured, dict) else None
-        if role_model in available:
+        if role_model in available and _model_supports_tools(role_model):
             return role_model
     except (json.JSONDecodeError, AttributeError):
         logger.warning("OLLAMA_ROLE_MODELS is invalid JSON; ignoring role model preferences")
-    preferred = "qwen3.5:4b"
-    if preferred in available:
-        return preferred
+    fallback = _tool_capable_fallback(available)
+    if fallback:
+        return fallback
     if available:
-        return available[0]
+        raise HTTPException(status_code=503, detail="No installed local model supports tool calls; software task was not queued.")
     raise HTTPException(status_code=503, detail="Ollama advertises no available models; software task was not queued.")
 
 
