@@ -953,6 +953,21 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertIn("refusing", result)
         self.assertFalse(target.exists())
 
+    def test_write_file_normalizes_smart_quotes_in_code(self):
+        # Models emit U+2019/U+201C-style quotes as code delimiters, which is a
+        # SyntaxError in Python; write_file must store ASCII quotes instead.
+        with patch.object(server, "HOME_DIR", str(self.home_root)):
+            target = self.home_root / "mod.py"
+            result = server.write_file(str(target), "x = ’value’\ny = “other”\n")
+            prose = self.home_root / "notes.md"
+            server.write_file(str(prose), "it’s “fine”\n")
+        self.assertTrue(result.startswith("Successfully wrote"))
+        stored = target.read_text(encoding="utf-8")
+        self.assertEqual(stored, "x = 'value'\ny = \"other\"\n")
+        compile(stored, str(target), "exec")  # must be valid Python now
+        # Prose destinations keep their original typography untouched.
+        self.assertEqual(prose.read_text(encoding="utf-8"), "it’s “fine”\n")
+
     def test_privileged_shell_allowlist(self):
         self.assertIsNone(server._validate_privileged_shell("apt-get update"))
         self.assertIsNotNone(server._validate_privileged_shell("apt-get install -o APT::Get::AllowUnauthenticated=true example"))

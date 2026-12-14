@@ -1147,9 +1147,33 @@ def _is_protected_write_path(path: str) -> bool:
     ))
 
 
+# Local models frequently emit typographic ("smart") quotes where ASCII quote
+# delimiters belong. In code/config files that produces SyntaxErrors such as
+# "invalid character '’'" in otherwise correct programs, so normalize them at
+# the single write choke point. Prose files (.md/.txt) keep their typography.
+_SMART_QUOTE_TRANSLATION = str.maketrans({
+    "‘": "'", "’": "'", "‚": "'", "′": "'",
+    "“": '"', "”": '"', "„": '"', "″": '"',
+    "«": '"', "»": '"',
+})
+_QUOTE_NORMALIZABLE_SUFFIXES = {
+    ".py", ".sh", ".bash", ".yaml", ".yml", ".toml", ".json", ".js", ".jsx",
+    ".ts", ".tsx", ".css", ".html", ".htm", ".ini", ".cfg", ".conf", "",
+}
+
+
+def _normalize_write_quotes(path: str, content: str) -> str:
+    """Replace smart quotes with ASCII quotes for code/config destinations."""
+    suffix = Path(str(path)).suffix.lower()
+    if suffix in _QUOTE_NORMALIZABLE_SUFFIXES:
+        return (content or "").translate(_SMART_QUOTE_TRANSLATION)
+    return content or ""
+
+
 def write_file(path: str, content: str, as_root: bool = False, confirm: bool = False) -> str:
     try:
         if not path: return "Error: File path missing."
+        content = _normalize_write_quotes(path, content)
         if _is_protected_write_path(path):
             return "Error writing file: refusing to write to a protected system or virtualenv executable path."
         full = Path(expand_path(path))
