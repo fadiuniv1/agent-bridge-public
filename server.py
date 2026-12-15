@@ -3300,6 +3300,85 @@ def _fit_history(history: list, max_chars: int) -> list:
     return ([head] if head else []) + kept
 
 
+PURE_CHAT_HISTORY_MAX_CHARS = 12000
+PURE_CHAT_HISTORY_MAX_MESSAGES = 12
+HISTORY_USER_MESSAGE_CAP = 2000
+HISTORY_ASSISTANT_MESSAGE_CAP = 1200
+
+
+def _clip_history_message(text: str, cap: int) -> str:
+    """Clip one history message in the middle with an ellipsis so len <= cap."""
+    value = str(text)
+    if len(value) <= cap:
+        return value
+    if cap <= 0:
+        return ""
+    if cap == 1:
+        return "…"
+    keep = cap - 1
+    head = (keep + 1) // 2
+    tail = keep - head
+    return value[:head] + "…" + (value[-tail:] if tail else "")
+
+
+def _trim_history_for_api(
+    messages: list,
+    max_chars: int = 6000,
+    *,
+    max_messages: int | None = None,
+    user_cap: int = HISTORY_USER_MESSAGE_CAP,
+    assistant_cap: int = HISTORY_ASSISTANT_MESSAGE_CAP,
+    always_include_newest_user: bool = True,
+) -> list:
+    """Keep the newest conversation turns within a character budget.
+
+    Oldest turns are dropped first and the result never exceeds max_chars.
+    Every kept message is clipped to its role cap (user ~2000, assistant
+    ~1200 chars), and the newest user message is always kept up to its cap.
+    """
+    if not isinstance(messages, list) or max_chars <= 0:
+        return []
+    if max_messages is not None and max_messages <= 0:
+        return []
+    items = []
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = item.get("content")
+        if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+            items.append((role, content))
+    if not items:
+        return []
+    selected = {}
+    used = 0
+    newest_user = None
+    if always_include_newest_user:
+        for index in range(len(items) - 1, -1, -1):
+            if items[index][0] == "user":
+                newest_user = index
+                break
+    if newest_user is not None:
+        clipped = _clip_history_message(items[newest_user][1], min(user_cap, max_chars))
+        selected[newest_user] = {"role": "user", "content": clipped}
+        used = len(clipped)
+    count = len(selected)
+    for index in range(len(items) - 1, -1, -1):
+        if index in selected:
+            continue
+        if max_messages is not None and count >= max_messages:
+            break
+        role, content = items[index]
+        cap = user_cap if role == "user" else assistant_cap
+        clipped = _clip_history_message(content, cap)
+        if used + len(clipped) > max_chars:
+            break
+        selected[index] = {"role": role, "content": clipped}
+        used += len(clipped)
+        count += 1
+    return [selected[index] for index in sorted(selected)]
+
+
 def _split_text(text: str, max_chars: int, overlap: int = 0) -> list[str]:
     """Split on paragraph/line/sentence boundaries, then hard-cut if needed."""
     value = str(text or "")
@@ -6122,7 +6201,14 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             messages.append({"role": role, "content": content})
     if not messages:
         messages = [{"role": "user", "content": str(payload.get("prompt") or "Hello")}]
-    num_ctx, prompt_budget_chars = _prompt_char_budget(model, system_prompt, messages[:-1], [])
+    # Hard-cap conversational history regardless of num_ctx, then let
+    # _fit_history trim further for smaller model contexts.
+    history_input = _trim_history_for_api(
+        messages[:-1],
+        PURE_CHAT_HISTORY_MAX_CHARS,
+        max_messages=PURE_CHAT_HISTORY_MAX_MESSAGES,
+    )
+    num_ctx, prompt_budget_chars = _prompt_char_budget(model, system_prompt, history_input, [])
     last = messages[-1]
     if len(last["content"]) > prompt_budget_chars:
         _chat_request_event(request_id, "progress", "Condensing a large prompt for the model.")
@@ -6138,7 +6224,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         if meta.get("mode") not in (None, "none"):
             _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
-    history = _fit_history(messages[:-1], history_budget)
+    history = _fit_history(history_input, history_budget)
     ollama_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]
     ollama_payload = {
         "model": model,

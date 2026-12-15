@@ -47,6 +47,36 @@ class ContextBudgetTests(unittest.TestCase):
         self.assertLessEqual(sum(len(item["content"]) for item in fitted), 1400)
         self.assertTrue(any("question 19" in item["content"] for item in fitted))
 
+    def test_trim_history_for_api_caps_total_and_per_message(self):
+        history = []
+        for index in range(30):
+            history.append({"role": "user", "content": f"question {index} " + ("q" * 2400)})
+            history.append({"role": "assistant", "content": f"answer {index} " + ("a" * 2400)})
+        trimmed = server._trim_history_for_api(history, 6000)
+        self.assertEqual(trimmed[-1]["role"], "assistant")
+        self.assertLessEqual(sum(len(item["content"]) for item in trimmed), 6000)
+        self.assertTrue(all(len(item["content"]) <= 2000 for item in trimmed))
+        self.assertTrue(any(len(item["content"]) <= 1200 for item in trimmed if item["role"] == "assistant"))
+        self.assertFalse(any(item["content"].startswith("question 0 ") for item in trimmed))
+
+    def test_trim_history_for_api_always_keeps_newest_user_message(self):
+        history = [{"role": "assistant", "content": "old " + ("x" * 1300)} for _ in range(10)]
+        history.append({"role": "user", "content": "newest question " + ("y" * 300)})
+        trimmed = server._trim_history_for_api(history, 6000)
+        self.assertEqual(trimmed[-1]["role"], "user")
+        self.assertTrue(trimmed[-1]["content"].startswith("newest question "))
+        self.assertLessEqual(sum(len(item["content"]) for item in trimmed), 6000)
+
+    def test_trim_history_for_api_respects_message_count(self):
+        history = []
+        for index in range(40):
+            history.append({"role": "user", "content": f"q{index}"})
+            history.append({"role": "assistant", "content": f"a{index}"})
+        trimmed = server._trim_history_for_api(history, 12000, max_messages=12)
+        self.assertEqual(len(trimmed), 12)
+        self.assertEqual(trimmed[-1]["content"], "a39")
+        self.assertEqual(trimmed[0]["content"], "q34")
+
     def test_outline_includes_code_and_markdown_structure(self):
         outline = server._text_outline(
             "# Title\nintro\ndef run():\n    pass\nclass Worker:\n    pass\n"

@@ -169,6 +169,35 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         prepare_mock.assert_awaited_once()
         self.assertEqual(captured["messages"][-1]["content"], "CONDENSED PROMPT")
 
+    async def test_pure_chat_job_hard_caps_long_history_regardless_of_num_ctx(self):
+        captured = {}
+
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+            captured.update(payload)
+            return {"role": "assistant", "content": "Short answer."}, {}, None
+
+        messages = []
+        for index in range(30):
+            messages.append({"role": "user", "content": f"question {index} " + ("q" * 4000)})
+            messages.append({"role": "assistant", "content": f"answer {index} " + ("a" * 4000)})
+        messages.append({"role": "user", "content": "hey"})
+        with mock.patch.object(server, "_post_ollama_stream", side_effect=fake_stream), \
+                mock.patch.object(server, "_effective_num_ctx", return_value=131072):
+            r = await self.client.post(
+                "/api/chat/pure/jobs",
+                json=self._payload(messages=messages),
+            )
+            job = await self._await_job(r.json()["request_id"])
+
+        self.assertEqual(job["status"], "completed")
+        sent = captured["messages"]
+        history = [m for m in sent if m["role"] != "system"][:-1]
+        self.assertLessEqual(len(history), server.PURE_CHAT_HISTORY_MAX_MESSAGES)
+        self.assertLessEqual(sum(len(m["content"]) for m in history), server.PURE_CHAT_HISTORY_MAX_CHARS)
+        self.assertTrue(all(len(m["content"]) <= server.HISTORY_USER_MESSAGE_CAP for m in history))
+        self.assertTrue(all(len(m["content"]) <= server.HISTORY_ASSISTANT_MESSAGE_CAP for m in history if m["role"] == "assistant"))
+        self.assertEqual(sent[-1], {"role": "user", "content": "hey"})
+
     async def test_pure_chat_without_messages_uses_the_fallback_prompt(self):
         captured = {}
 
