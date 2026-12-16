@@ -152,6 +152,10 @@ async def request_body_size_limit(request: Request, call_next):
     return await call_next(request)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
+PAPER_SECTION_TIMEOUT_SECONDS = float(os.getenv("PAPER_SECTION_TIMEOUT_SECONDS", "1800"))
+PAPER_MAX_PASSES_PER_SECTION = max(1, min(int(os.getenv("PAPER_MAX_PASSES_PER_SECTION", "3")), 6))
+PAPER_SECTION_NUM_PREDICT = max(128, int(os.getenv("PAPER_SECTION_NUM_PREDICT", "900")))
+PAPER_SECTION_NUM_CTX = max(1024, int(os.getenv("PAPER_SECTION_NUM_CTX", "2048")))
 TAGS_URL = os.getenv("TAGS_URL", "http://127.0.0.1:11434/api/tags")
 # Hermes Agent backend (loopback-only gateway). The key is never logged or returned.
 HERMES_STOP_GRACE_SECONDS = float(os.getenv("HERMES_STOP_GRACE_SECONDS", "20"))
@@ -459,6 +463,38 @@ def _init_db_schema(conn):
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_request_events_request ON chat_request_events(request_id,event_id)")
     cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_jobs (
+            job_id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE,
+            payload_hash TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            original_prompt TEXT NOT NULL,
+            sections_json TEXT NOT NULL,
+            results_json TEXT NOT NULL DEFAULT '[]',
+            current_index INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL,
+            status TEXT NOT NULL,
+            response_json TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_jobs_status ON paper_jobs(status,created_at)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_job_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            data_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_job_events_job ON paper_job_events(job_id,event_id)")
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS session_state (
             session_id TEXT PRIMARY KEY,
             goal TEXT NOT NULL DEFAULT '',
@@ -614,6 +650,8 @@ SOFTWARE_TASK_CANCEL_REQUESTS = set()
 SOFTWARE_TASK_PAUSE_REQUESTS = set()
 CHAT_REQUEST_RUNNERS: Dict[str, asyncio.Task] = {}
 HERMES_STOP_REQUESTS: set = set()
+PAPER_JOB_RUNNERS: Dict[str, asyncio.Task] = {}
+PAPER_CANCEL_REQUESTS: set = set()
 OLLAMA_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
 def _update_session_summary(session_id: str, user_prompt: str, result: dict) -> None:
@@ -4478,6 +4516,333 @@ def get_server_logs(lines: int = Query(50, ge=1, le=500)):
     except Exception as e:
         return {"logs": f"Error reading logs: {str(e)}"}
 
+class PaperJobReq(BaseModel):
+    session_id: str = "default_session"
+    prompt: str = Field(min_length=20, max_length=400000)
+    model: str = "qwen3.5:4b"
+    title: str = Field(default="", max_length=200)
+
+
+def _split_paper_sections(prompt: str) -> list:
+    """Split a long document request into small, independently answerable sections."""
+    lines = str(prompt or "").splitlines()
+    heading_re = re.compile(
+        r"^\s*(?:(\d{1,2})\.\s+([A-Z][A-Za-z0-9 /&'\-]{2,80})|#{1,3}\s+([^\n]{2,80}))\s*$")
+    sections: list = []
+    current = None
+    for line in lines:
+        match = heading_re.match(line)
+        if match:
+            if current is not None:
+                sections.append(current)
+            title = str(match.group(2) or match.group(3) or "").strip()
+            current = {"title": title[:120], "instructions": []}
+        elif current is not None:
+            current["instructions"].append(line)
+    if current is not None:
+        sections.append(current)
+    if not sections:
+        buffer = ""
+        for paragraph in re.split(r"\n\s*\n", str(prompt or "")):
+            if len(buffer) + len(paragraph) > 900 and buffer.strip():
+                sections.append({"title": f"Part {len(sections) + 1}", "instructions": [buffer]})
+                buffer = ""
+            buffer += (paragraph or "") + "\n\n"
+        if buffer.strip():
+            sections.append({"title": f"Part {len(sections) + 1}", "instructions": [buffer]})
+    result = []
+    for section in sections:
+        text = "\n".join(str(line) for line in section["instructions"]).strip()
+        title = str(section.get("title") or "").strip()
+        if not text and len(title) < 3:
+            continue
+        result.append({"title": title[:120] or "Section", "instructions": text[:6000]})
+    return result[:60]
+
+
+def _paper_event(job_id: str, event_type: str, message: str, data: Optional[dict] = None):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO paper_job_events(job_id,event_type,message,data_json,created_at) VALUES(?,?,?,?,?)",
+            (job_id, event_type[:80], _redact_task_text(message)[:2000],
+             json.dumps(data or {}, ensure_ascii=False, default=str)[:12000],
+             datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    logger.info("Paper job %s | %s | %s", job_id, event_type, message[:240])
+
+
+def _paper_public(job_id: str) -> Optional[dict]:
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result.pop("idempotency_key", None)
+    try:
+        sections = json.loads(result.get("sections_json") or "[]")
+    except (TypeError, ValueError):
+        sections = []
+    try:
+        results = json.loads(result.get("results_json") or "[]")
+    except (TypeError, ValueError):
+        results = []
+    result["sections"] = [{"index": index, "title": str(item.get("title") or ""),
+                           "done": index < len(results)}
+                          for index, item in enumerate(sections)]
+    result["section_count"] = len(sections)
+    result["sections_done"] = min(len(results), len(sections))
+    result.pop("sections_json", None)
+    result.pop("results_json", None)
+    try:
+        result["response"] = json.loads(result.pop("response_json")) if result.get("response_json") else None
+    except (TypeError, ValueError):
+        result["response"] = None
+    created = _parse_timestamp(result.get("created_at"))
+    updated = _parse_timestamp(result.get("updated_at"))
+    if created:
+        result["elapsed_seconds"] = round(max(0.0, (updated or created) - created), 1)
+    return result
+
+
+async def _run_paper_job(job_id: str):
+    try:
+        with _db() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not row:
+            return
+        if row["status"] == "cancelled":
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='running',updated_at=? WHERE job_id=? AND status IN ('queued','running')",
+                         (now, job_id))
+            conn.commit()
+        sections = json.loads(row["sections_json"] or "[]")
+        results = json.loads(row["results_json"] or "[]")
+        model = str(row["model"] or "qwen3.5:4b")
+        titles = "\n".join(f"{index + 1}. {item.get('title', '')}" for index, item in enumerate(sections))
+        begun = time.monotonic()
+        _paper_event(job_id, "started", "Long answer started in chunks.",
+                     {"sections": len(sections), "model": model})
+        for index, section in enumerate(sections):
+            if index < len(results):
+                continue
+            if job_id in PAPER_CANCEL_REQUESTS:
+                break
+            title = str(section.get("title") or f"Part {index + 1}")
+            brief = str(section.get("instructions") or "")
+            _paper_event(job_id, "section_started", f"Writing {index + 1}/{len(sections)}: {title}",
+                         {"index": index, "title": title})
+            text = ""
+            for pass_number in range(PAPER_MAX_PASSES_PER_SECTION):
+                if job_id in PAPER_CANCEL_REQUESTS:
+                    break
+                if pass_number:
+                    user = (
+                        "Continue the same section exactly where you stopped. "
+                        "Write only the continuation in Markdown; do not repeat earlier text.\n\n"
+                        + brief[:1200])
+                else:
+                    user = (
+                        f"Write ONLY the section titled '{title}' of this document, complete and detailed, "
+                        "in Markdown. Do not write any other section, no preamble, no closing summary.\n\n"
+                        f"Section brief:\n{brief}")
+                context = f"Document outline:\n{titles}\n\n"
+                if text.strip():
+                    context += "What you wrote so far (continue from here):\n" + text[-700:] + "\n\n"
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content":
+                         "You are a meticulous long-form technical writer. Follow the brief exactly, "
+                         "use tables and numbered lists where useful, and never claim facts you do not have."},
+                        {"role": "user", "content": context + user},
+                    ],
+                    "stream": True,
+                    "think": False,
+                    "options": {
+                        "num_ctx": PAPER_SECTION_NUM_CTX,
+                        "num_predict": PAPER_SECTION_NUM_PREDICT,
+                        "temperature": OLLAMA_TEMPERATURE,
+                    },
+                }
+                emitted = {"chars": 0}
+                def on_token(piece: str):
+                    emitted["chars"] += len(piece)
+                    if emitted["chars"] >= 300 or "\n" in piece:
+                        _paper_event(job_id, "token", piece, {"index": index, "pass": pass_number + 1})
+                        emitted["chars"] = 0
+                async with httpx.AsyncClient(timeout=httpx.Timeout(PAPER_SECTION_TIMEOUT_SECONDS, connect=10.0)) as client:
+                    message, stats, error = await _post_ollama_stream(client, payload, on_token)
+                if error:
+                    raise RuntimeError(error)
+                piece = str((message or {}).get("content") or "")
+                if not piece.strip():
+                    break
+                text += ("\n" if text and not text.endswith("\n") else "") + piece.strip()
+                if len(text) >= PAPER_SECTION_NUM_PREDICT * 3:
+                    break
+                if text.rstrip().endswith((".", "!", "?", "]", "}", "`", "|")) and len(text) >= 300:
+                    break
+            result_row = {"index": index, "title": title, "text": text.strip(),
+                          "chars": len(text.strip())}
+            results.append(result_row)
+            now = datetime.now(timezone.utc).isoformat()
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE paper_jobs SET results_json=?,current_index=?,updated_at=? WHERE job_id=?",
+                    (json.dumps(results, ensure_ascii=False), index + 1, now, job_id),
+                )
+                conn.commit()
+            _paper_event(job_id, "section_completed",
+                         f"Finished {index + 1}/{len(sections)}: {title} ({result_row['chars']} chars)",
+                         {"index": index, "chars": result_row["chars"]})
+        if job_id in PAPER_CANCEL_REQUESTS:
+            now = datetime.now(timezone.utc).isoformat()
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='cancelled',error=?,updated_at=?,completed_at=? WHERE job_id=?",
+                             ("Cancelled by client.", now, now, job_id))
+                conn.commit()
+            _paper_event(job_id, "cancelled", "Long answer cancelled.")
+            return
+        answer = "\n\n".join(
+            f"## {item.get('title') or 'Section'}\n\n{str(item.get('text') or '').strip()}"
+            for item in results if str(item.get("text") or "").strip()
+        )
+        response = {
+            "job_id": job_id,
+            "answer": answer,
+            "sections": [{"index": item.get("index"), "title": item.get("title"),
+                          "chars": item.get("chars")} for item in results],
+            "elapsed_seconds": round(time.monotonic() - begun, 1),
+            "model": model,
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE paper_jobs SET status='completed',response_json=?,updated_at=?,completed_at=? WHERE job_id=?",
+                (json.dumps(response, ensure_ascii=False), now, now, job_id),
+            )
+            conn.commit()
+        _paper_event(job_id, "completed", "Long answer completed.",
+                     {"sections": len(results), "chars": len(answer)})
+    except asyncio.CancelledError:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='interrupted',error=?,updated_at=? WHERE job_id=? AND status='running'",
+                         ("Bridge stopped while writing; finished sections are saved and will resume.", now, job_id))
+            conn.commit()
+        _paper_event(job_id, "interrupted", "Bridge stopped; finished chunks are saved.")
+        raise
+    except Exception as exc:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='failed',error=?,updated_at=?,completed_at=? WHERE job_id=?",
+                         (str(exc)[:2000], now, now, job_id))
+            conn.commit()
+        _paper_event(job_id, "failed", str(exc))
+        logger.exception("Paper job %s failed", job_id)
+    finally:
+        PAPER_JOB_RUNNERS.pop(job_id, None)
+        PAPER_CANCEL_REQUESTS.discard(job_id)
+
+
+@app.post("/api/paper/jobs", status_code=202)
+async def create_paper_job(req: PaperJobReq,
+                           idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    """Split a large prompt into small chunks and answer them one at a time, durably."""
+    if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
+    sections = _split_paper_sections(req.prompt)
+    if not sections:
+        raise HTTPException(status_code=400, detail="Could not split this prompt into sections.")
+    fingerprint = hashlib.sha256(json.dumps(req.model_dump(), sort_keys=True).encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc).isoformat()
+    job_id = str(uuid.uuid4())
+    try:
+        with _db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if idempotency_key:
+                existing = conn.execute("SELECT job_id,payload_hash FROM paper_jobs WHERE idempotency_key=?",
+                                        (idempotency_key,)).fetchone()
+                if existing:
+                    if existing[1] != fingerprint:
+                        conn.rollback()
+                        raise HTTPException(status_code=409, detail="Idempotency-Key reused for a different prompt.")
+                    job_id = existing[0]
+                    conn.commit()
+                    row = _paper_public(job_id)
+                    return {"job_id": job_id, "status": row["status"], "reused": True,
+                            "status_url": f"/api/paper/jobs/{job_id}",
+                            "events_url": f"/api/paper/jobs/{job_id}/events"}
+            conn.execute(
+                "INSERT INTO paper_jobs(job_id,idempotency_key,payload_hash,session_id,title,original_prompt,sections_json,model,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,'queued',?,?)",
+                (job_id, idempotency_key or f"paper-{job_id}", fingerprint, req.session_id, req.title[:200],
+                 req.prompt, json.dumps(sections, ensure_ascii=False), req.model, now, now),
+            )
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(status_code=503, detail=f"Request storage is busy: {exc}") from exc
+    _paper_event(job_id, "accepted", "Long prompt accepted and split into chunks.",
+                 {"sections": len(sections)})
+    PAPER_JOB_RUNNERS[job_id] = asyncio.create_task(_run_paper_job(job_id))
+    return {"job_id": job_id, "status": "queued", "reused": False,
+            "sections": len(sections), "status_url": f"/api/paper/jobs/{job_id}",
+            "events_url": f"/api/paper/jobs/{job_id}/events"}
+
+
+@app.get("/api/paper/jobs/{job_id}")
+def get_paper_job(job_id: str):
+    row = _paper_public(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    return row
+
+
+@app.get("/api/paper/jobs/{job_id}/events")
+def get_paper_job_events(job_id: str, after_id: int = Query(0, ge=0),
+                         limit: int = Query(100, ge=1, le=500)):
+    if not _paper_public(job_id):
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM paper_job_events WHERE job_id=? AND event_id>? ORDER BY event_id LIMIT ?",
+            (job_id, after_id, limit),
+        ).fetchall()
+    events = [dict(row) for row in rows]
+    for item in events:
+        item["data"] = json.loads(item.pop("data_json") or "{}")
+    return {"job_id": job_id, "events": events,
+            "next_after_id": events[-1]["event_id"] if events else after_id}
+
+
+@app.delete("/api/paper/jobs/{job_id}")
+async def cancel_paper_job(job_id: str):
+    row = _paper_public(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    if row["status"] in {"completed", "cancelled", "failed", "interrupted"}:
+        return {"job_id": job_id, "status": row["status"], "cancelled": False}
+    PAPER_CANCEL_REQUESTS.add(job_id)
+    runner = PAPER_JOB_RUNNERS.get(job_id)
+    if runner and not runner.done():
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    else:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='cancelled',error='Cancelled by client.',updated_at=?,completed_at=? WHERE job_id=? AND status IN ('queued','running')",
+                         (now, now, job_id))
+            conn.commit()
+        _paper_event(job_id, "cancelled", "Long answer cancelled.")
+    return {"job_id": job_id, "status": "cancelled", "cancelled": True}
+
+
 class ChatReq(BaseModel):
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
@@ -6940,9 +7305,15 @@ async def recover_persisted_work():
         queued_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='queued' ORDER BY created_at").fetchall()
         running_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='running' AND backend!='hermes' ORDER BY created_at").fetchall()
         running_hermes = conn.execute("SELECT request_id,hermes_run_id FROM chat_requests WHERE status='running' AND backend='hermes' ORDER BY created_at").fetchall()
+        paper_jobs = conn.execute("SELECT job_id FROM paper_jobs WHERE status IN ('queued','running') ORDER BY created_at").fetchall()
         resumable = conn.execute("SELECT task_id,idempotency_key,phase,error,steps_used,max_steps FROM software_tasks WHERE status='paused' AND (phase='recovered_after_restart' OR error LIKE 'Server is stopping%') ORDER BY created_at").fetchall()
     for row in running_hermes:
         await _recover_hermes_chat(row["request_id"], str(row["hermes_run_id"] or ""))
+    for row in paper_jobs:
+        job_id = row["job_id"]
+        if job_id not in PAPER_JOB_RUNNERS:
+            _paper_event(job_id, "recovered", "Bridge restarted; resuming from the last finished chunk.")
+            PAPER_JOB_RUNNERS[job_id] = asyncio.create_task(_run_paper_job(job_id))
     for row in queued_chats[:MAX_PENDING_CHAT_REQUESTS]:
         _schedule_chat_request(row["request_id"], row["idempotency_key"] or f"chat-job-{row['request_id']}")
     # A `running` chat job from a previous process is only safe to replay when no
