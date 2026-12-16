@@ -8,6 +8,7 @@ FastAPI service that runs on an Ubuntu machine and gives the MY local AI Android
 - **Hermes Agent backend (optional)** - a chat job with `"backend": "hermes"` runs on a loopback-only Hermes Agent gateway (`/v1/runs`), with its events translated into the same chat-job events. Hermes is never exposed on the tailnet and never silently falls back to Ollama.
 - **Local model by default** - talks to Ollama on the host. Optional cloud models can be configured through environment variables.
 - **Session memory** - SQLite stores sessions, messages, job events, and task state.
+- **Chunked long answers** - one large prompt can be split into small sections and answered one by one; finished chunks are persisted so a slow run survives restarts.
 - **Tools** - file read/write/transfer, shell commands, system status, package/service/schedule helpers, desktop actions, screenshots, uploads/downloads, and software tasks.
 - **Safety boundaries** - Tailscale/localhost-oriented access, optional bearer/X-Bridge-Token auth, confirmation for destructive admin actions, and no arbitrary privileged shell.
 
@@ -40,6 +41,8 @@ uvicorn server:app --host <tailscale-ip> --port 8081
 | `GET /api/tags` | Available models (local + configured cloud) |
 | `GET /api/agents` | Agent backends and Hermes availability |
 | `POST /api/chat/jobs` | Create async chat job (`backend`: `ollama` or `hermes`) |
+| `POST /api/paper/jobs` | Split a long prompt into small chunks, answered one at a time, durably |
+| `GET /api/paper/jobs/{id}` / `DELETE /api/paper/jobs/{id}` | Chunked-job status / cancel |
 | `GET /api/chat/jobs/{id}` | Poll job status |
 | `GET /api/chat/jobs/{id}/events` | Job events/SSE stream |
 | `GET /api/session-state?session_id=...` | Session goal/workspace memory |
