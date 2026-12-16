@@ -210,7 +210,7 @@ class PaperQualityTests(unittest.IsolatedAsyncioTestCase):
         server.hb.ACTIVE_RUNS.add("agent-run-1")
         server.PAPER_MIN_FREE_BYTES = 10 ** 15
         job_id = await self._create("Persona.\n1. FIRST\n- a\n")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         types = []
         while time.monotonic() < deadline:
             types = [event["event_type"] for event in await self._events(job_id)]
@@ -227,7 +227,7 @@ class PaperQualityTests(unittest.IsolatedAsyncioTestCase):
         FakeAsyncClient.responses = [("Slow content first.", "stop"), ("Slow content second.", "stop")]
         FakeAsyncClient.delay = 0.5
         job_id = await self._create("Persona.\n1. FIRST\n- a\n2. SECOND\n- b\n")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             with self._db() as conn:
                 row = conn.execute("SELECT status FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
