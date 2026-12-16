@@ -118,10 +118,34 @@ async def tailscale_or_local_only(request: Request, call_next):
         address = None
     if not address or (not address.is_loopback and not any(address in network for network in TAILSCALE_NETWORKS)):
         return JSONResponse(status_code=403, content={"detail": "Agent Bridge accepts local or Tailscale connections only."})
-    if AGENT_BRIDGE_API_TOKEN and not address.is_loopback:
-        provided = request.headers.get("authorization", "")
-        if not hmac.compare_digest(provided, f"Bearer {AGENT_BRIDGE_API_TOKEN}"):
-            return JSONResponse(status_code=401, content={"detail": "Bearer authentication is required."})
+    if AGENT_BRIDGE_API_TOKEN:
+        # A same-host reverse proxy (e.g. Tailscale Serve) makes every
+        # remote request look loopback. Whenever forwarding headers are
+        # present, require the Bearer token even for loopback peers.
+        # (Never expose the bridge via Tailscale Funnel.)
+        forwarded = any(request.headers.get(name) for name in (
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded"))
+        if not address.is_loopback or forwarded:
+            provided = request.headers.get("authorization", "")
+            if not hmac.compare_digest(provided, f"Bearer {AGENT_BRIDGE_API_TOKEN}"):
+                return JSONResponse(status_code=401, content={"detail": "Bearer authentication is required."})
+    return await call_next(request)
+
+
+_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+
+
+@app.middleware("http")
+async def request_body_size_limit(request: Request, call_next):
+    """Reject oversized request bodies before they are parsed into memory."""
+    raw = (request.headers.get("content-length") or "").strip()
+    if raw:
+        try:
+            size = int(raw)
+        except ValueError:
+            size = -1
+        if size < 0 or size > _MAX_REQUEST_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request body too large or invalid Content-Length."})
     return await call_next(request)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
@@ -167,6 +191,8 @@ PONYTAIL_GUIDE = (
 
 def _action_footer(execution_status: str, tool_results: list) -> str:
     """Deterministic one-line fallback when the model omits the Skipped/Risk line."""
+    if execution_status == "task_queued":
+        return "Skipped: none · Queued: the background task is running on the PC."
     failed = [item for item in tool_results
               if item.get("error") or item.get("exit_code") not in (None, 0)]
     skipped = ("the requested change (no change tool ran)"
@@ -207,6 +233,9 @@ def _add_token_stats(totals: dict, r_json: dict) -> None:
     totals["eval"] += int((r_json or {}).get("eval_count") or 0)
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", os.getenv("OLLAMA_CONTEXT_LENGTH", "32768")))
 OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+# Software tasks write whole files through tool calls, so they need a much larger
+# generation budget than chat replies. 512 tokens truncates even a small server.
+SOFTWARE_TASK_NUM_PREDICT = max(1024, min(int(os.getenv("SOFTWARE_TASK_NUM_PREDICT", "4096")), 8192))
 # Action jobs write files and therefore need a larger per-turn generation budget.
 OLLAMA_NUM_PREDICT_ACTION = int(os.getenv("OLLAMA_NUM_PREDICT_ACTION", "1536"))
 # Optional OpenAI-compatible cloud provider (e.g. Groq free tier). Never store keys in source.
@@ -259,10 +288,19 @@ MAX_COMMAND_CHARS = max(1000, int(os.getenv("MAX_COMMAND_CHARS", "20000")))
 MAX_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
 MAX_SOFTWARE_TASKS = max(1, min(int(os.getenv("MAX_SOFTWARE_TASKS", "1")), 4))
 MAX_SOFTWARE_TASK_QUEUE = max(0, min(int(os.getenv("MAX_SOFTWARE_TASK_QUEUE", "2")), 12))
-SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "36")), 120))
-SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "21600")), 86400))
+SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 1000))
+SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "43200")), 86400))
 SOFTWARE_TASK_HISTORY_DAYS = max(1, int(os.getenv("SOFTWARE_TASK_HISTORY_DAYS", "30")))
-SOFTWARE_TASK_EVENT_CHARS = 6000
+# Explicit resume extensions may grow a task beyond its creation cap up to this
+# total. A task created at the cap must still be extendable, in bounded steps.
+SOFTWARE_TASK_RESUME_MAX_STEPS = 1000
+# Stored event payloads keep whole write_file arguments: at 6000 chars the tail
+# of every larger file was silently lost, making exact recovery impossible.
+SOFTWARE_TASK_EVENT_CHARS = 32768
+# Tasks paused by resource pressure / budget checks stay resumable for this
+# long before the sweeper marks them interrupted (was 15 minutes, which ate
+# unattended long-running tasks overnight).
+SOFTWARE_TASK_PAUSE_GRACE_SECONDS = 21600
 SERVER_STARTED_MONOTONIC = time.monotonic()
 
 # --- Initialize SQLite Session DB ---
@@ -907,13 +945,84 @@ def _run_as_root_python(code: str, args: list[str], input_bytes: Optional[bytes]
     )
 
 
+_SUDO_WORD_RE = re.compile(r"\bsudo\b|\bpkexec\b|\bsu\s+-\s*c\b", re.IGNORECASE)
+_INTERPRETER_BASENAMES = {"python", "python3", "bash", "sh", "dash", "zsh", "perl", "ruby", "node", "php"}
+
+
 def _has_sudo(command: str) -> bool:
-    """Detect sudo even when called by absolute path, e.g. /usr/bin/sudo."""
+    """Detect sudo anywhere it would actually execute.
+
+    Token-basename checks miss nested payloads such as
+    ``bash -c 'sudo -n id'`` or ``python3 -c 'os.system("sudo ...")'``,
+    where the sudo word lives inside a quoted argument. Search the raw
+    command string for the word as well (false positives like grepping
+    for "sudo" are acceptable: use read_file for inspection instead).
+    """
+    text = command or ""
+    if _SUDO_WORD_RE.search(text):
+        return True
     try:
         return any(os.path.basename(token) == "sudo"
-                   for token in shlex.split(command or "", posix=True))
+                   for token in shlex.split(text, posix=True))
     except ValueError:
-        return "sudo" in (command or "")
+        return False
+
+
+def _confirm_grounded(user_text: str, args: dict) -> bool:
+    """Whether model-supplied confirm/as_root may be honored for this call.
+
+    `confirm` inside a model tool call is self-attestation: a prompt
+    injected through a file or tool output could set it. Honor it only
+    when the user's own prompt/task text mentions elevation, or names
+    the exact target (path basename, service, package, or pid) being
+    acted on. Direct HTTP clients are unaffected (they call handlers
+    through endpoints, not through model dispatch).
+    """
+    text = (user_text or "").lower()
+    if not text:
+        return False
+    if re.search(r"\b(sudo|root|admin|elevat\w*|administrator)\b", text):
+        return True
+    for key in ("path", "source", "destination", "package", "name", "pid"):
+        value = str((args or {}).get(key) or "").strip().lower()
+        if value and (value in text or os.path.basename(value) in text):
+            return True
+    return False
+
+
+def _command_runs_sudo_script(command: str, cwd: str = "") -> bool:
+    """True when the command executes a script file that itself calls sudo.
+
+    Covers ``python3 evil.py``, ``bash setup.sh`` and ``./deploy.sh``
+    where the script was just written by the agent. Only the executed
+    file is inspected (argv0, or an interpreter's script argument) so
+    merely reading a script with cat/grep stays allowed.
+    """
+    try:
+        argv = shlex.split(command or "", posix=True)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    base_dir = expand_path(cwd) if cwd else HOME_DIR
+    candidates = [argv[0]]
+    if os.path.basename(argv[0]) in _INTERPRETER_BASENAMES:
+        candidates.extend(
+            token for token in argv[1:]
+            if not token.startswith("-") and ("/" in token or "." in token))
+    for token in candidates[:8]:
+        expanded = os.path.expanduser(token)
+        path = expanded if os.path.isabs(expanded) else os.path.join(base_dir, expanded)
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+                content = handle.read(256 * 1024)
+        except OSError:
+            continue
+        if _SUDO_WORD_RE.search(content):
+            return True
+    return False
 
 
 def _has_shell_expansion(command: str) -> bool:
@@ -1133,9 +1242,33 @@ def _is_protected_write_path(path: str) -> bool:
     ))
 
 
+# Local models frequently emit typographic ("smart") quotes where ASCII quote
+# delimiters belong. In code/config files that produces SyntaxErrors such as
+# "invalid character '’'" in otherwise correct programs, so normalize them at
+# the single write choke point. Prose files (.md/.txt) keep their typography.
+_SMART_QUOTE_TRANSLATION = str.maketrans({
+    "‘": "'", "’": "'", "‚": "'", "′": "'",
+    "“": '"', "”": '"', "„": '"', "″": '"',
+    "«": '"', "»": '"',
+})
+_QUOTE_NORMALIZABLE_SUFFIXES = {
+    ".py", ".sh", ".bash", ".yaml", ".yml", ".toml", ".json", ".js", ".jsx",
+    ".ts", ".tsx", ".css", ".html", ".htm", ".ini", ".cfg", ".conf", "",
+}
+
+
+def _normalize_write_quotes(path: str, content: str) -> str:
+    """Replace smart quotes with ASCII quotes for code/config destinations."""
+    suffix = Path(str(path)).suffix.lower()
+    if suffix in _QUOTE_NORMALIZABLE_SUFFIXES:
+        return (content or "").translate(_SMART_QUOTE_TRANSLATION)
+    return content or ""
+
+
 def write_file(path: str, content: str, as_root: bool = False, confirm: bool = False) -> str:
     try:
         if not path: return "Error: File path missing."
+        content = _normalize_write_quotes(path, content)
         if _is_protected_write_path(path):
             return "Error writing file: refusing to write to a protected system or virtualenv executable path."
         full = Path(expand_path(path))
@@ -1323,7 +1456,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
             return {"exit_code": None, "stdout": "", "stderr": f"Command exceeds {MAX_COMMAND_CHARS} characters.", "timed_out": False}
         if _has_shell_expansion(command):
             return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
-        if not as_root and _has_sudo(command):
+        if not as_root and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
             return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
         if as_root:
             policy_error = _validate_privileged_shell(command)
@@ -1336,7 +1469,12 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         if not os.path.isdir(working_dir):
             return {"exit_code": None, "stdout": "", "stderr": f"Working directory does not exist: {working_dir}", "timed_out": False}
         if as_root and not pa.is_root():
-            command = pa.wrap_privileged_shell(command)
+            # Direct argv elevation (no bash -lc wrapper) so a pinned
+            # sudoers file can allow exactly these validated commands.
+            if pa.IS_WINDOWS:
+                command = pa.wrap_privileged_shell(command)
+            else:
+                command = "sudo -n -- " + shlex.join(shlex.split(command))
         proc = subprocess.Popen(
             command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, **pa.shell_popen_kwargs(),
@@ -1532,7 +1670,7 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
         policy_error = _validate_privileged_shell(command)
         if policy_error:
             raise HTTPException(status_code=403, detail=policy_error)
-    elif not trusted_admin and _has_sudo(command):
+    elif not trusted_admin and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
         raise HTTPException(status_code=403, detail="Direct sudo in command jobs is blocked. Use the dedicated package, service, or privileged-file tools.")
     original = {"command": command, "cwd": cwd, "timeout_seconds": int(timeout_seconds), "kind": kind, "as_root": bool(as_root)}
     request_hash = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1541,7 +1679,10 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
     job_id = str(uuid.uuid4())
     timeout_seconds = max(1, min(int(timeout_seconds), 3600))
     if as_root and not pa.is_root():
-        command = pa.wrap_privileged_shell(command)
+        if pa.IS_WINDOWS:
+            command = pa.wrap_privileged_shell(command)
+        else:
+            command = "sudo -n -- " + shlex.join(shlex.split(command))
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         with _db() as conn:
@@ -1802,20 +1943,23 @@ def research(args: dict) -> dict:
     package = str(args.get("package", "")).strip()
     if package:
         entry = {"package": package}
-        try:
-            response = httpx.get(f"https://pypi.org/pypi/{package}/json", timeout=10, follow_redirects=True)
-            if response.status_code == 200:
-                info = response.json().get("info", {})
-                entry.update({
-                    "latest_version": info.get("version"),
-                    "summary": info.get("summary"),
-                    "license": info.get("license") or info.get("license_expression") or "",
-                    "requires_python": info.get("requires_python"),
-                })
-            else:
-                entry["error"] = f"HTTP {response.status_code}"
-        except Exception as exc:
-            entry["error"] = str(exc)[:300]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", package):
+            entry["error"] = "Invalid package name."
+        else:
+            try:
+                response = httpx.get(f"https://pypi.org/pypi/{package}/json", timeout=10, follow_redirects=True)
+                if response.status_code == 200:
+                    info = response.json().get("info", {})
+                    entry.update({
+                        "latest_version": info.get("version"),
+                        "summary": info.get("summary"),
+                        "license": info.get("license") or info.get("license_expression") or "",
+                        "requires_python": info.get("requires_python"),
+                    })
+                else:
+                    entry["error"] = f"HTTP {response.status_code}"
+            except Exception as exc:
+                entry["error"] = str(exc)[:300]
         result["pypi"] = entry
     readme_url = str(args.get("readme_url", "") or args.get("url", "")).strip()
     if readme_url:
@@ -1839,8 +1983,13 @@ def _is_unsafe_fetch_host(host: str) -> bool:
             return True
         if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
             return True
-        if ip.is_private and not ipaddress.ip_network("100.64.0.0/10").supernet_of(ipaddress.ip_network(f"{ip}/32")):
-            return True
+        if ip.is_private:
+            # CGNAT (100.64.0.0/10) is deliberately reachable: it covers
+            # Tailscale nodes. Use a host network (max_prefixlen) so IPv6
+            # addresses are checked correctly instead of as a /32 supernet.
+            host_net = ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}")
+            if not (ip.version == 4 and host_net.subnet_of(ipaddress.ip_network("100.64.0.0/10"))):
+                return True
         if str(ip) == "169.254.169.254":
             return True
     return False
@@ -2610,6 +2759,8 @@ SOFTWARE_TASK_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {
     "web_search", "fetch_url", "get_system_status", "list_processes", "manage_packages", "research",
 }]
 SOFTWARE_TASK_PLAN_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {"read_file", "list_files"}]
+SOFTWARE_TASK_TOOL_NAMES = {tool["function"]["name"] for tool in SOFTWARE_TASK_TOOLS}
+SOFTWARE_TASK_PLAN_TOOL_NAMES = {tool["function"]["name"] for tool in SOFTWARE_TASK_PLAN_TOOLS}
 
 
 @app.get("/api/agent-bridge/help")
@@ -2700,7 +2851,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "web": "GET /api/search?q=... supports direct search; model tool web_search tries DuckDuckGo then Bing and returns source URLs.",
             "desktop": "GET /api/desktop/diagnostics reports GUI prerequisites and X11 display geometry. Wayland capture calls the GNOME Shell Screenshot D-Bus interface directly (and can try grim when installed); it does not attempt XWayland root capture because that cannot read the composited desktop. X11 sessions use available native X11 backends. Input uses xdotool and requires X11/XWayland.",
             "files": "Browse the whole filesystem one directory at a time with GET /api/files. Read text with GET /api/files/content; write with PUT /api/file JSON {path,content,as_root,confirm}; copy/move with POST /api/files/transfer JSON {source,destination,operation,as_root,confirm}; upload with POST /api/upload?destination=...&as_root=true&confirm=true; download with GET /api/download; delete a file with DELETE /api/file?path=...&as_root=true&confirm=true. Privileged mutations require confirmation and transfers refuse to overwrite.",
-            "admin": "The service runs as the bridge user. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
+            "admin": "The service runs as the bridge user. API clients are restricted to localhost or Tailscale source addresses; AGENT_BRIDGE_API_TOKEN optionally requires Bearer authentication for remote peers (and for loopback requests carrying forwarding headers, e.g. behind Tailscale Serve). Never expose the bridge via Tailscale Funnel. Fixed-purpose file helpers use noninteractive sudo after confirmation for privileged writes/uploads/transfers/deletes. Arbitrary root shells and interpreters are blocked; use validated package/service APIs. Package removal and service stop/restart require confirm=true. Desktop screenshot/input stays in the logged-in user session and must not run as root.",
             "remote_connection": "Use the server's Tailscale IP or MagicDNS hostname and configured port as the base URL. This manifest reports the address used for the current request."
         },
         "file_browser_contract": {
@@ -3027,6 +3178,10 @@ _TOOL_INCAPABLE_MODEL_PATTERNS = (
     r"gemma3",
     r"wizard.*vicuna",
     r"vicuna",
+    # Registry builds Ollama rejects with HTTP 400 "does not support tools".
+    # The colon keeps custom tool-enabled builds (dolphin3-tools:8b) eligible.
+    r"dolphin3:",
+    r"dolphin-mistral:",
 )
 
 
@@ -3043,8 +3198,13 @@ def _model_supports_tools(model: str) -> bool:
 
 
 def _tool_capable_fallback(available: list[str]) -> str:
-    """Pick an installed model that can execute tool calls."""
-    for preferred in ("qwen3.5:4b", "qwen2.5-coder:1.5b", "llama3.2:3b"):
+    """Pick an installed model that can execute tool calls.
+
+    huihui-qwen3.5-4b-abliterated (Huihui abliterated Qwen3.5-4B, imported
+    from HF GGUF) tested 5/5 on executor tool prompts on the reference PC,
+    matching the censored qwen3.5:4b base, so it is the second preference.
+    """
+    for preferred in ("qwen3.5:4b", "huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b", "llama3.2:3b"):
         if preferred in available and _model_supports_tools(preferred):
             return preferred
     for candidate in available:
@@ -3138,6 +3298,85 @@ def _fit_history(history: list, max_chars: int) -> list:
         used += len(content)
     kept.reverse()
     return ([head] if head else []) + kept
+
+
+PURE_CHAT_HISTORY_MAX_CHARS = 12000
+PURE_CHAT_HISTORY_MAX_MESSAGES = 12
+HISTORY_USER_MESSAGE_CAP = 2000
+HISTORY_ASSISTANT_MESSAGE_CAP = 1200
+
+
+def _clip_history_message(text: str, cap: int) -> str:
+    """Clip one history message in the middle with an ellipsis so len <= cap."""
+    value = str(text)
+    if len(value) <= cap:
+        return value
+    if cap <= 0:
+        return ""
+    if cap == 1:
+        return "…"
+    keep = cap - 1
+    head = (keep + 1) // 2
+    tail = keep - head
+    return value[:head] + "…" + (value[-tail:] if tail else "")
+
+
+def _trim_history_for_api(
+    messages: list,
+    max_chars: int = 6000,
+    *,
+    max_messages: int | None = None,
+    user_cap: int = HISTORY_USER_MESSAGE_CAP,
+    assistant_cap: int = HISTORY_ASSISTANT_MESSAGE_CAP,
+    always_include_newest_user: bool = True,
+) -> list:
+    """Keep the newest conversation turns within a character budget.
+
+    Oldest turns are dropped first and the result never exceeds max_chars.
+    Every kept message is clipped to its role cap (user ~2000, assistant
+    ~1200 chars), and the newest user message is always kept up to its cap.
+    """
+    if not isinstance(messages, list) or max_chars <= 0:
+        return []
+    if max_messages is not None and max_messages <= 0:
+        return []
+    items = []
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = item.get("content")
+        if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+            items.append((role, content))
+    if not items:
+        return []
+    selected = {}
+    used = 0
+    newest_user = None
+    if always_include_newest_user:
+        for index in range(len(items) - 1, -1, -1):
+            if items[index][0] == "user":
+                newest_user = index
+                break
+    if newest_user is not None:
+        clipped = _clip_history_message(items[newest_user][1], min(user_cap, max_chars))
+        selected[newest_user] = {"role": "user", "content": clipped}
+        used = len(clipped)
+    count = len(selected)
+    for index in range(len(items) - 1, -1, -1):
+        if index in selected:
+            continue
+        if max_messages is not None and count >= max_messages:
+            break
+        role, content = items[index]
+        cap = user_cap if role == "user" else assistant_cap
+        clipped = _clip_history_message(content, cap)
+        if used + len(clipped) > max_chars:
+            break
+        selected[index] = {"role": role, "content": clipped}
+        used += len(clipped)
+        count += 1
+    return [selected[index] for index in sorted(selected)]
 
 
 def _split_text(text: str, max_chars: int, overlap: int = 0) -> list[str]:
@@ -3357,24 +3596,31 @@ async def _prepare_oversized_prompt(
 
 
 def _select_task_model(requested: str, available: list[str], agent_role: str = "auto") -> str:
-    """Prefer the requested model when it is locally installed; otherwise choose a local fallback."""
+    """Prefer the requested model when locally installed and tool-capable.
+
+    Software tasks always need native tool calls. A model that Ollama
+    rejects for tool schemas (e.g. registry dolphin3:8b) used to be selected
+    whenever it was merely installed, failing the whole task with HTTP 400;
+    selection now falls back to an installed tool-capable model, and refuses
+    to queue when none exists.
+    """
     # The RTL chat model cannot accept tool schemas; software tasks always need tools.
     if requested == _RTL_LOCAL_MODEL:
         requested = "qwen3.5:4b"
-    if requested in available:
+    if requested in available and _model_supports_tools(requested):
         return requested
     try:
         configured = json.loads(os.getenv("OLLAMA_ROLE_MODELS", "{}"))
         role_model = configured.get(agent_role) if isinstance(configured, dict) else None
-        if role_model in available:
+        if role_model in available and _model_supports_tools(role_model):
             return role_model
     except (json.JSONDecodeError, AttributeError):
         logger.warning("OLLAMA_ROLE_MODELS is invalid JSON; ignoring role model preferences")
-    preferred = "qwen3.5:4b"
-    if preferred in available:
-        return preferred
+    fallback = _tool_capable_fallback(available)
+    if fallback:
+        return fallback
     if available:
-        return available[0]
+        raise HTTPException(status_code=503, detail="No installed local model supports tool calls; software task was not queued.")
     raise HTTPException(status_code=503, detail="Ollama advertises no available models; software task was not queued.")
 
 
@@ -4179,11 +4425,11 @@ class ChatReq(BaseModel):
     job_kind: str = "chat"
     # Direct mode keeps work inline in the conversation; full is opt-in delegation.
     tool_mode: str = "direct"
-    prompt: Optional[str] = None
-    messages: Optional[List[Dict[str, Any]]] = None
-    images: Optional[List[str]] = None
+    prompt: Optional[str] = Field(default=None, max_length=1_000_000)
+    messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+    images: Optional[List[str]] = Field(default=None, max_length=10)
     # Explicit allow-list of tool names; empty/None means server default selection.
-    allowed_tools: Optional[List[str]] = None
+    allowed_tools: Optional[List[str]] = Field(default=None, max_length=64)
     plan_approved: bool = False
     language: str = ""
 
@@ -4192,9 +4438,9 @@ class PureChatReq(BaseModel):
     """App-owned conversation: the bridge runs inference only, with no tools or server history."""
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
-    system_prompt: str = ""
-    messages: Optional[List[Dict[str, Any]]] = None
-    prompt: Optional[str] = None
+    system_prompt: str = Field(default="", max_length=100_000)
+    messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+    prompt: Optional[str] = Field(default=None, max_length=1_000_000)
 
 
 class AgentNoteReq(BaseModel):
@@ -4263,6 +4509,158 @@ def _is_website_build_request(prompt: str) -> bool:
         r"\b(make|create|build|implement|write|enhance|improve|update|upgrade|redesign|add|fix)\b", text)
     asks_for_site = re.search(r"\b(website|web\s*site|full[- ]stack|web\s*app)\b", text)
     return bool(asks_to_build and asks_for_site)
+
+
+def _auto_queue_workspace(prompt: str) -> str:
+    """Return the Desktop folder the user named, falling back to ~/Desktop/website."""
+    desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
+    desktop_plain = os.path.normpath(os.path.join(HOME_DIR, "Desktop"))
+    candidates = []
+    # Normalize separators and resolve symlinks (e.g. macOS /var -> /private/var,
+    # Windows backslash/short-name paths) so prompt paths match the Desktop
+    # folder in either resolved or plain form.
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+|/[A-Za-z0-9_.\-/~]+)", (prompt or "").replace("\\", "/")):
+        path = match.rstrip(".,;:)")
+        if os.path.splitext(path)[1]:
+            path = os.path.dirname(path)
+        if not path:
+            continue
+        resolved = os.path.realpath(path)
+        plain = os.path.normpath(path)
+        if not (resolved.startswith(desktop + os.sep) or plain.startswith(desktop_plain + os.sep)):
+            continue
+        if resolved not in candidates:
+            candidates.append(resolved)
+    return candidates[0] if candidates else os.path.join(desktop, "website")
+
+
+_REQUESTED_FILE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".sh", ".md",
+    ".json", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
+}
+# Workspace-relative paths such as opsec/secrets.py or static/app.js. The
+# lookbehind keeps the tail of an absolute path or a URL out of this pass.
+_RELATIVE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/])([A-Za-z_][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.\-]+)+)")
+
+
+def _auto_queue_files(prompt: str, workspace: str) -> list:
+    """Files under the workspace that the user explicitly asked for.
+
+    Matches absolute paths and workspace-relative paths (opsec/secrets.py,
+    static/index.html, ...). Relative-only matching matters: build prompts
+    normally list files relative to the project folder, and when no files
+    were recognised the on-disk checklist and rewrite suppression silently
+    had nothing to work with.
+    """
+    files = []
+    base = os.path.realpath(workspace) if workspace else ""
+    text = (prompt or "").replace("\\", "/")
+    for match in re.findall(r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8}|/[A-Za-z0-9_.\-/~]+\.[A-Za-z0-9]{1,8})", text):
+        path = match.rstrip(".,;:)")
+        if not base:
+            if path not in files:
+                files.append(path)
+            continue
+        try:
+            relative = os.path.relpath(os.path.realpath(path), base)
+        except ValueError:
+            continue
+        if relative == ".." or relative.startswith(".." + os.sep):
+            continue
+        native = os.path.join(workspace, *relative.split(os.sep))
+        if native not in files:
+            files.append(native)
+    for match in _RELATIVE_FILE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        extension = os.path.splitext(path)[1].lower()
+        if extension not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        if any(part in ("", ".", "..") for part in path.split("/")):
+            continue
+        native = os.path.join(workspace, *path.split("/")) if base else path
+        if native not in files:
+            files.append(native)
+    return files
+
+
+def _auto_queue_verify_commands(prompt: str, workspace: str) -> list:
+    """Verification derived from the user's own request, not a canned template."""
+    files = _auto_queue_files(prompt, workspace)
+    commands = [f"test -f {shlex.quote(path)}" for path in files[:10]]
+    js_files = [path for path in files if path.endswith(".js")]
+    if js_files:
+        commands.append("node --jitless --check " + " ".join(shlex.quote(path) for path in js_files[:6]))
+    commands.append(f"test -d {shlex.quote(workspace)}")
+    if _asks_to_run_on_port(prompt):
+        commands.append(f"bash {shlex.quote(os.path.join(workspace, 'run.sh'))}")
+    return commands[:12]
+
+
+def _asks_to_run_on_port(prompt: str) -> bool:
+    """True when the user wants the finished app started on a network port."""
+    return bool(re.search(
+        r"\b(run|serve|start|launch|host)\b[^\n]{0,80}\b(port|server|localhost|http)\b",
+        prompt or "", re.IGNORECASE,
+    ))
+
+
+_LARGE_BUILD_MARKERS = (
+    "full-stack", "full stack", "backend", "database", "sqlite", "api",
+    "multi-page", "ecommerce", "authentication", "express", "react", "flask",
+)
+
+
+def _should_predelegate_website(prompt: str) -> bool:
+    """Large multi-file builds are queued before a small model can fumble them."""
+    if not _is_website_build_request(prompt):
+        return False
+    text = (prompt or "").lower()
+    if re.match(r"^\s*(how|what|why|when|where|who|explain)\b", text):
+        return False
+    if len(text) >= 1200:
+        return True
+    return len(text) >= 500 and any(marker in text for marker in _LARGE_BUILD_MARKERS)
+
+
+def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
+    """Task request built from the user's own workspace, files, and verification."""
+    workspace = _auto_queue_workspace(prompt)
+    objective = (
+        f"{prompt.strip()}\n\n"
+        f"Work autonomously in the existing workspace {workspace}. "
+        "Use write_file for every requested file with its complete content, in the order listed. "
+        "Do not re-read or rewrite a file you just wrote; the server checks on disk which requested "
+        "files exist and blocks rewrites of finished files while others are still missing. "
+        "Do not ask the user questions; choose sensible defaults and keep going until the requested files are written."
+    )
+    if _asks_to_run_on_port(prompt):
+        objective += (
+            " Create run.sh that finds a free TCP port, starts the app detached with nohup, "
+            "writes the chosen URL to PORT.txt, waits for the health endpoint, and exits 0 only after "
+            "curl succeeds. Keep the app running after this task finishes."
+        )
+    criteria = [
+        "Every file named in the objective exists in the workspace with the requested content.",
+        "The delivered site or program works as described when opened or run locally.",
+        "No unrelated user files are overwritten or deleted.",
+    ]
+    if _asks_to_run_on_port(prompt):
+        criteria.append("run.sh starts the app on a free port and its health check succeeds.")
+    return {
+        "objective": objective,
+        "workspace": workspace,
+        "acceptance_criteria": criteria,
+        "verify_commands": _auto_queue_verify_commands(prompt, workspace),
+        "parent_task_id": f"chat-{request_id}",
+        "max_steps": 60,
+        "max_seconds": 21600,
+    }
+
+
+def _is_autonomous_chat_task(task: dict) -> bool:
+    """Chat-delegated tasks must finish without asking the user for input."""
+    return str(task.get("parent_task_id") or "").startswith("chat-")
 
 
 def _is_live_system_status_request(prompt: str) -> bool:
@@ -4806,52 +5204,66 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             _is_website_build_request(action_context),
         ):
             return False
-        workspace = os.path.join(HOME_DIR, "Desktop", "website")
-        has_express_scaffold = (
-            os.path.isfile(os.path.join(workspace, "backend", "package.json"))
-            and os.path.isdir(os.path.join(workspace, "backend", "node_modules", "express"))
-        )
-        if has_express_scaffold:
-            implementation_stack = (
-                "Reuse the existing Node/Express dependencies and backend/frontend directories. Build a small original task-board demo with a vanilla HTML/CSS/JavaScript UI, "
-                "Express JSON API, and lightweight JSON-file persistence. Add no new packages, authentication, or database server. "
-                "Provide backend/src/server.js, frontend/index.html, frontend/src/app.js, a meaningful backend npm test, and README.md."
-            )
-            verify_commands = [
-                "test -f backend/src/server.js && test -f frontend/index.html && test -f frontend/src/app.js && test -f README.md",
-                "node --check backend/src/server.js && node --check frontend/src/app.js && npm --prefix backend test"
-            ]
-        else:
-            implementation_stack = (
-                "Build a small original task-board demo with a working browser UI, a Python standard-library backend, and SQLite persistence. "
-                "Provide index.html, server.py, and README.md; use no third-party dependencies."
-            )
-            verify_commands = [
-                "test -f index.html && test -f server.py && test -f README.md",
-                "python3 -m py_compile server.py"
-            ]
-        task_args = {
-            "objective": (
-                f"Fulfill this website request: {action_context}\n"
-                f"Complete the project in the existing workspace {workspace}. Inspect and reuse existing files and dependencies first. "
-                f"{implementation_stack} Implement the essential end-to-end path first, document setup and usage, and preserve existing user files."
-            ),
-            "workspace": workspace,
-            "acceptance_criteria": [
-                "The workspace contains a working frontend and backend implementation.",
-                "The UI demonstrates at least one complete user workflow backed by the local backend.",
-                "README.md explains how to run the demo and describes its routes and data storage.",
-                "The implementation includes useful error handling and a meaningful automated smoke test.",
-                "The implementation adds no new packages or services unless the existing project cannot run without them."
-            ],
-            "verify_commands": verify_commands
-        }
+        task_args = _auto_queue_task_args(action_context, request_id)
+        workspace = task_args["workspace"]
+        requested_files = _auto_queue_files(action_context, workspace)
+        if requested_files:
+            logger.info("Request %s | Auto-queue workspace %s with %d requested file(s)", request_id, workspace, len(requested_files))
         result = await start_chat_software_task(task_args, _internal=True)
         output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
         tool_results.append({"tool": "start_software_task", "arguments": task_args, "output": output, "data": result})
         actions_taken.append("start_software_task(automatic website-build fallback)")
         logger.info("Request %s | Automatically queued website task after recovery turns produced no change", request_id)
         return True
+
+    # A large multi-file build should not be attempted inline by a small model.
+    # Queue one durable task immediately; the bridge then plans and executes it
+    # in phases without asking the phone for anything else.
+    if (WEBSITE_AUTOQUEUE_ENABLED and not images
+            and _should_predelegate_website(action_context)
+            and not _chat_software_tasks(tool_results)):
+        task_args = _auto_queue_task_args(action_context, request_id)
+        early_result = await start_chat_software_task(task_args, _internal=True)
+        early_output = (json.dumps(early_result, ensure_ascii=False)
+                        if isinstance(early_result, (dict, list)) else str(early_result))
+        tool_results.append({
+            "tool": "start_software_task",
+            "arguments": task_args,
+            "output": early_output,
+            "data": early_result,
+        })
+        if not (isinstance(early_result, dict) and early_result.get("error")):
+            actions_taken.append("start_software_task(automatic large-build delegation)")
+            logger.info("Request %s | Large website build delegated immediately to a durable task", request_id)
+            queued_message = (
+                "I queued this as one background PC build. The agent will plan it in phases, "
+                "write every file itself, run the checks, and start the app on a free port. "
+                "No action is needed from you."
+            )
+            save_message_to_db(req.session_id, "assistant", queued_message)
+            return {
+                "request_id": request_id,
+                "session_id": req.session_id,
+                "message": {"role": "assistant", "content": queued_message},
+                "assistant_text": queued_message,
+                "actions": actions_taken,
+                "tool_results": tool_results,
+                "ollama_queue_wait_ms": 0.0,
+                "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": 0.0},
+                "ollama": {},
+                "error": None,
+                "execution_status": "task_queued",
+                "tool_retry_used": False,
+                "model_route": "strong",
+                "model_used": req.model,
+                "requested_model": req.model,
+                "route_reason": "auto_delegated_large_build",
+                "cloud_fallback_used": False,
+                "software_tasks": _chat_software_tasks(tool_results),
+                "grounded_by_tool": True,
+            }
+        logger.warning("Request %s | Early build delegation failed; continuing inline: %s",
+                       request_id, str(early_result)[:500])
 
     request_dispatch = dict(DISPATCH)
     request_dispatch["start_software_task"] = start_chat_software_task
@@ -5252,8 +5664,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         logger.info("Request %s | No change tool after %d recovery turn(s); returning not_executed", request_id, mutation_recovery_turns)
                     # The clean model answer is the user-facing text; tool cards and the
                     # verified-change block carry the execution details instead of a raw dump.
-                    await maybe_auto_queue_website()
+                    auto_queued = await maybe_auto_queue_website()
                     final_content = _localize_final_answer(assistant_content, reply_language)
+                    if auto_queued:
+                        final_content = (
+                            "I queued this as a background PC build. The agent will plan it in phases "
+                            "and write the files itself; no action is needed from you."
+                        )
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
                     execution_status = (
@@ -5325,7 +5742,29 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         args = {}
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
-                    
+
+                    # Server-side allow-list: never execute a tool the
+                    # model was not offered for this request (schemas only
+                    # filtered what the model saw; enforce at dispatch).
+                    _allowed_names = {(t.get("function") or {}).get("name") for t in request_tools}
+                    if req.tool_mode == "full" and "start_software_task" in TOOL_BY_NAME:
+                        _allowed_names.add("start_software_task")
+                    if fn not in _allowed_names:
+                        logger.warning("Request %s | Rejected tool %s not in this request's allow-list", request_id, fn)
+                        _rejected = {"error": f"Tool '{fn}' is not available in this request. Use only the tools offered to you."}
+                        tool_results.append({"tool": fn, "arguments": args, "output": json.dumps(_rejected), "data": _rejected})
+                        _rejected_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(json.dumps(_rejected))}
+                        if tc.get("id"):
+                            _rejected_msg["tool_call_id"] = tc["id"]
+                        messages.append(_rejected_msg)
+                        continue
+                    # Model-supplied confirm/as_root is self-attestation;
+                    # honor it only when grounded in the user's own prompt.
+                    for _flag in ("confirm", "as_root"):
+                        if args.get(_flag) and not _confirm_grounded(user_prompt, args):
+                            logger.warning("Request %s | Ignored ungrounded %s=true from model tool %s", request_id, _flag, fn)
+                            args[_flag] = False
+
                     if fn not in early_tools:
                         _chat_request_event(stream_request_id or request_id, "tool_started", f"Running {fn}", {"tool": fn})
                     prior_content = None
@@ -5398,7 +5837,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             f"### {item['tool']}\n```text\n{_safe_tool_excerpt(item['output'])}\n```" for item in tool_results
         )
         clean_answer = chat_error or ""
-    await maybe_auto_queue_website()
+    auto_queued = await maybe_auto_queue_website()
+    if auto_queued:
+        clean_answer = (
+            "I queued this as a background PC build. The agent will plan it in phases "
+            "and write the files itself; no action is needed from you."
+        )
+        chat_error = None
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
@@ -5756,7 +6201,14 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             messages.append({"role": role, "content": content})
     if not messages:
         messages = [{"role": "user", "content": str(payload.get("prompt") or "Hello")}]
-    num_ctx, prompt_budget_chars = _prompt_char_budget(model, system_prompt, messages[:-1], [])
+    # Hard-cap conversational history regardless of num_ctx, then let
+    # _fit_history trim further for smaller model contexts.
+    history_input = _trim_history_for_api(
+        messages[:-1],
+        PURE_CHAT_HISTORY_MAX_CHARS,
+        max_messages=PURE_CHAT_HISTORY_MAX_MESSAGES,
+    )
+    num_ctx, prompt_budget_chars = _prompt_char_budget(model, system_prompt, history_input, [])
     last = messages[-1]
     if len(last["content"]) > prompt_budget_chars:
         _chat_request_event(request_id, "progress", "Condensing a large prompt for the model.")
@@ -5772,7 +6224,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         if meta.get("mode") not in (None, "none"):
             _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
-    history = _fit_history(messages[:-1], history_budget)
+    history = _fit_history(history_input, history_budget)
     ollama_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]
     ollama_payload = {
         "model": model,
@@ -6270,16 +6722,16 @@ def _sweep_stale_records():
         _task_event(row["task_id"], "interrupted", "Task execution stopped without a final status; inspect its events and workspace before resuming.")
         logger.warning("Marked stale software task %s as interrupted.", row["task_id"])
     # Tasks paused by transient low memory are never re-enqueued by the worker;
-    # after 15 minutes mark them interrupted so the user can resume explicitly.
+    # after the grace window mark them interrupted so the user can resume explicitly.
     for row in pressure_paused:
         if row["task_id"] in SOFTWARE_TASK_RUNNERS:
             continue
         paused_at = _parse_timestamp(row["updated_at"])
-        if paused_at is not None and time.time() - paused_at < 900:
+        if paused_at is not None and time.time() - paused_at < SOFTWARE_TASK_PAUSE_GRACE_SECONDS:
             continue
         _task_update(row["task_id"], status="interrupted", phase="interrupted",
                      error="Paused for low memory or a transient Ollama error and not resumed; inspect events and workspace before resuming.")
-        _task_event(row["task_id"], "interrupted", "Non-client pause exceeded 15 minutes; explicit resume required.")
+        _task_event(row["task_id"], "interrupted", f"Non-client pause exceeded {SOFTWARE_TASK_PAUSE_GRACE_SECONDS // 3600} hours; explicit resume required.")
         logger.warning("Marked stale paused software task %s as interrupted.", row["task_id"])
     for row in stale_jobs:
         if row["job_id"] in JOB_TASKS:
@@ -6289,6 +6741,41 @@ def _sweep_stale_records():
             continue
         update_job(row["job_id"], status="interrupted")
         logger.warning("Marked stale command job %s as interrupted.", row["job_id"])
+
+
+def _auto_resume_budget_task() -> bool:
+    """Extend and resume one budget-exhausted task still missing files.
+
+    Small models need several 120-step budgets for a huge build; chaining
+    successor tasks by hand (or losing the task when the pause sweeper
+    expires it) was the norm. Automatic bounded extension (at most 120
+    steps per resume, never past SOFTWARE_TASK_RESUME_MAX_STEPS total)
+    keeps one durable task grinding until its requested files exist or
+    the hard ceiling is reached.
+    """
+    if SOFTWARE_TASK_RUNNERS or _resource_pressure():
+        return False
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT task_id FROM software_tasks WHERE status='paused' AND phase='budget_exhausted' ORDER BY updated_at"
+        ).fetchall()
+    for row in rows or []:
+        task_id = row[0]
+        task = _task_row(task_id)
+        if not task or task_id in SOFTWARE_TASK_RUNNERS:
+            continue
+        if int(task.get("max_steps") or 0) >= SOFTWARE_TASK_RESUME_MAX_STEPS:
+            continue
+        _, missing = _task_files_status(task)
+        if not missing:
+            continue
+        next_steps = min(int(task["max_steps"]) + 120, SOFTWARE_TASK_RESUME_MAX_STEPS)
+        _task_event(task_id, "budget_extended", f"Auto-extending step budget {task['max_steps']} -> {next_steps} with {len(missing)} requested file(s) still missing; resuming automatically.", {"max_steps": next_steps})
+        _task_update(task_id, max_steps=next_steps, status="queued", phase="queued", error="")
+        SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
+        logger.info("Auto-extended and resumed budget-exhausted software task %s to %s steps", task_id, next_steps)
+        return True
+    return False
 
 
 async def _stale_record_sweeper():
@@ -6309,6 +6796,7 @@ async def _stale_record_sweeper():
                     _task_update(task_id, status="queued", phase="queued", error="")
                     SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
                     logger.info("Auto-resumed resource-paused software task %s", task_id)
+            _auto_resume_budget_task()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -6351,6 +6839,7 @@ class SoftwareTaskReq(BaseModel):
     use_worktree: bool = True
     max_steps: int = Field(default=24, ge=4, le=120)
     max_seconds: int = Field(default=21600, ge=300, le=86400)
+    parent_task_id: str = Field(default="", max_length=160)
 
 
 class SoftwareTaskResumeReq(BaseModel):
@@ -6459,17 +6948,171 @@ def _agent_role_for_task(task: dict) -> str:
     return "software_developer"
 
 
+def _task_requested_files(task: dict, cwd: str = "") -> list:
+    """Requested absolute files remapped into the task's effective workspace."""
+    workspace = str(task.get("workspace") or "")
+    if not workspace:
+        return []
+    base = cwd or str(task.get("worktree_path") or workspace)
+    files = []
+    for path in _auto_queue_files(str(task.get("objective", "")), workspace):
+        try:
+            relative = os.path.relpath(path, workspace)
+        except ValueError:
+            relative = os.path.basename(path)
+        candidate = os.path.join(base, relative) if base else path
+        if candidate not in files:
+            files.append(candidate)
+    return files
+
+
+def _task_files_status(task: dict, cwd: str = "") -> tuple:
+    """(existing, missing) requested files, checked on disk right now."""
+    existing, missing = [], []
+    for path in _task_requested_files(task, cwd):
+        try:
+            done = os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            done = False
+        (existing if done else missing).append(path)
+    return existing, missing
+
+
+def _suppressed_rewrite_reason(task: dict, target_path: str, cwd: str = "") -> str:
+    """Block rewriting a finished requested file while others are still missing.
+
+    A small model loops by regenerating the first file forever; the disk, not
+    the model's memory of the plan, decides what is done. Rewriting a done
+    file is allowed again once nothing is missing (repair after verification).
+    """
+    target_text = str(target_path or "")
+    if not target_text:
+        return ""
+    expanded = os.path.expanduser(target_text)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    target = os.path.abspath(expanded)
+    existing, missing = _task_files_status(task, cwd)
+    if not missing:
+        return ""
+    if target not in {os.path.abspath(path) for path in existing}:
+        return ""
+    return (
+        f"WRITE SUPPRESSED: {target} already exists and is complete on disk. "
+        f"Do not rewrite it now. Your next write_file MUST create {missing[0]} "
+        f"with its complete content. Still missing: {', '.join(missing)}."
+    )
+
+
+def _shrunk_write_reason(target_path: str, content, cwd: str = "") -> str:
+    """Block a write_file that would gut an existing file to a stub.
+
+    Small uncensored/other models sometimes "rewrite" a finished 5-10 KB
+    implementation as a 600-1400 byte skeleton, silently destroying working
+    code. Unlike _suppressed_rewrite_reason this guard needs no requested-
+    file parsing: any write_file replacing a file of at least 2048 bytes
+    with less than half its size is refused and explained to the model,
+    which can then use edit_file or a heredoc rewrite after re-reading.
+    """
+    target_text = str(target_path or "")
+    if not target_text:
+        return ""
+    expanded = os.path.expanduser(target_text)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    target = os.path.abspath(expanded)
+    try:
+        existing_size = os.path.getsize(target) if os.path.isfile(target) else 0
+    except OSError:
+        return ""
+    if existing_size < 2048:
+        return ""
+    new_text = content if isinstance(content, str) else ("" if content is None else str(content))
+    new_size = len(new_text.encode("utf-8", "replace"))
+    if new_size * 2 >= existing_size:
+        return ""
+    return (
+        f"WRITE BLOCKED: refusing to shrink {target} from {existing_size} bytes "
+        f"to {new_size} bytes. The existing file is much larger and this write "
+        "would lose working code. Re-read the current file first; if a shorter "
+        "complete rewrite is genuinely required, use edit_file for focused "
+        "changes or run_command with a quoted heredoc (cat > path <<'EOF')."
+    )
+
+
+async def _unload_ollama_model(model: str) -> None:
+    """Best-effort: free model-runner RAM before native verification commands.
+
+    On this small host a loaded 4B runner leaves too little memory for
+    sidecar tools such as ``node --check``, which then crash instead of
+    reporting a result. Unloading is safe: the next model step reloads it.
+    """
+    if not model or _is_cloud_model(model):
+        return
+    base = OLLAMA_URL.rstrip("/")
+    for suffix in ("/api/chat", "/api/generate"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    try:
+        async with ollama_http_client() as client:
+            await client.post(
+                base + "/api/generate",
+                json={"model": model, "prompt": "", "keep_alive": 0},
+                timeout=30.0,
+            )
+    except Exception:
+        pass
+
+
+def _rescue_verification_due(task: dict, cwd: str = "") -> bool:
+    """True when files are done but the model is looping on checks.
+
+    The model must still get the first chance to finish itself; only after
+    repeated check-only tool calls with every requested file present does
+    the server run its own verification directly (and only complete the
+    task if those independent checks actually pass).
+    """
+    checkpoint = task.get("checkpoint") or {}
+    if int(checkpoint.get("rescue_attempts", 0) or 0) >= 6:
+        return False
+    if int(checkpoint.get("check_streak", 0) or 0) < 5:
+        return False
+    existing, missing = _task_files_status(task, cwd)
+    return bool(existing) and not missing
+
+
 def _task_prompt(task: dict) -> str:
-    events = _task_recent_events(task["task_id"], 8)
+    events = _task_recent_events(task["task_id"], 10)
     trail = []
     for event in events:
         data = json.loads(event["data_json"] or "{}")
-        detail = data.get("detail", "")
+        detail = str(data.get("detail", "") or "")
         if detail:
-            trail.append(f"{event['event_type']}: {event['message']}\n{detail}")
+            # Never feed whole file bodies back: a read of the file just written
+            # primes the model to regenerate that same file instead of moving on.
+            trail.append(f"{event['event_type']}: {event['message']}\n{detail[:350]}")
         else:
             trail.append(f"{event['event_type']}: {event['message']}")
-    history = "\n\n".join(trail)[-14000:] or "No work has been recorded yet. Inspect the project first."
+    history = "\n\n".join(trail)[-4000:] or "No work has been recorded yet. Inspect the project first."
+    checkpoint = task.get("checkpoint") or {}
+    read_only_streak = int(checkpoint.get("read_only_streak", 0) or 0)
+    existing_files, missing_files = _task_files_status(task)
+    if missing_files:
+        checklist = (
+            "\nRequested files checklist (checked on disk just now):\n"
+            + (f"DONE (already on disk, do NOT rewrite): {', '.join(existing_files)}\n" if existing_files else "")
+            + f"MISSING (create in this order): {', '.join(missing_files)}\n"
+            + f"Your next write_file MUST create {missing_files[0]} with its complete content in one call.\n"
+        )
+    elif existing_files:
+        checklist = (
+            "\nRequested files checklist (checked on disk just now):\n"
+            f"DONE (all requested files exist): {', '.join(existing_files)}\n"
+            "Do not rewrite any of them. Run the verification commands, repair only if a check fails, then finish.\n"
+        )
+    else:
+        checklist = ""
     return (
         f"SOFTWARE TASK {task['task_id']}\n"
         f"Objective: {task['objective']}\n"
@@ -6478,23 +7121,56 @@ def _task_prompt(task: dict) -> str:
         f"Required verification commands (the server runs these independently before completion): {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
         f"Persisted implementation plan: {task.get('plan') or '(not created yet)'}\n"
         f"Assigned agent role: {task.get('agent_role', 'auto')}\n"
-        f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n\n"
+        f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n"
+        f"{checklist}\n"
         f"Recent durable task events:\n{history}\n\n"
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
+        "Write each requested file completely. Keep each write_file content under about 8000 characters so the response is not truncated mid-file. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
         "Keep edits focused, preserve unrelated changes, and check every command result. Do not claim completion until acceptance criteria are met. "
         "When finished, make one final response beginning exactly `TASK_STATUS: COMPLETE` and summarize changes and evidence. "
         "If blocked, begin `TASK_STATUS: BLOCKED` and state the precise missing input. If more work remains, use tools; do not answer with a progress-only message."
+    ) + (
+        "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
+        "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
+        "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
+        if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0 else ""
+    ) + (
+        f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
+        "without writing a new file. Do not list, read, or run ls/mkdir again. "
+        + (
+            f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
+            "with its COMPLETE content in one call. After that, call write_file for each "
+            "remaining missing file in checklist order, one per call. Only then run the "
+            "verification commands."
+            if missing_files else (
+                "All requested files already exist. Your VERY NEXT tool call MUST be "
+                "run_command running the verification commands (for example "
+                f"python3 -m py_compile {existing_files[0]}, then bash "
+                f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
+                if existing_files else
+                "Your VERY NEXT tool call MUST be write_file creating the first requested "
+                "file with its COMPLETE content in one call. After that, call write_file "
+                "for each remaining requested file, one per call. Only then run the "
+                "verification commands."
+            )
+        )
+        if read_only_streak >= 2 else ""
     )
 
 
 def _fallback_software_task_plan(task: dict) -> list[str]:
     """Keep implementation moving when a local model cannot satisfy the plan format."""
     criteria = task.get("acceptance_criteria", [])
+    objective = str(task.get("objective", ""))
+    workspace = str(task.get("worktree_path") or task.get("workspace") or "")
+    requested_files = _auto_queue_files(objective, workspace)
     steps = [
-        "Inspect the workspace files and project instructions relevant to the requested change.",
-        f"Implement the requested deliverable: {str(task.get('objective', ''))[:500]}",
+        f"Implement the requested deliverable now: {objective[:500]}",
     ]
+    if requested_files:
+        steps.append("Create every requested file with write_file, complete content: "
+                     + ", ".join(requested_files[:12]))
     steps.extend(f"Implement and check this acceptance criterion: {item[:400]}" for item in criteria[:6])
     steps.extend([
         "Run every required verification command and review its complete exit status and output.",
@@ -6575,21 +7251,59 @@ async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: i
     return await _wait_for_task_job(task_id, job)
 
 
-async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str) -> Any:
+def _within_root(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath((os.path.realpath(path), os.path.realpath(root))) == os.path.realpath(root)
+    except (ValueError, OSError):
+        return False
+
+
+async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str,
+                             allowed_tools=None, user_text: str = "", confine_root: str = "") -> Any:
+    # Server-side allow-list (planning phase may only inspect).
+    if allowed_tools is not None and name not in allowed_tools:
+        logger.warning("Task %s | Rejected tool %s not in the task allow-list", task_id, name)
+        return {"error": f"Tool '{name}' is not available in this task phase. Use only the tools offered to you."}
+    # Ungrounded model-supplied elevation/confirmation is ignored.
+    for _flag in ("confirm", "as_root"):
+        if args.get(_flag) and not _confirm_grounded(user_text, args):
+            logger.warning("Task %s | Ignored ungrounded %s=true from model tool %s", task_id, _flag, name)
+            args[_flag] = False
+    root = confine_root or cwd
     if name in {"run_command", "start_background_command"}:
         command = args.get("command", "")
         timeout = max(1, min(int(args.get("timeout_seconds", 3600)), 3600))
         requested_cwd = args.get("cwd", "") or cwd
         tool_cwd = os.path.abspath(os.path.join(cwd, requested_cwd)) if requested_cwd and not os.path.isabs(requested_cwd) else expand_path(requested_cwd)
+        if root and not _within_root(tool_cwd, root):
+            return {"error": f"Working directory {tool_cwd} is outside the task workspace {root}; task commands are confined to the workspace."}
         return await _task_run_job(task_id, command, tool_cwd, timeout, bool(args.get("as_root", False)))
     if name in {"read_file", "write_file"}:
         key = "path"
         if isinstance(args.get(key), str) and args[key] and not os.path.isabs(os.path.expanduser(args[key])):
             args[key] = os.path.join(cwd, args[key])
+        if root and isinstance(args.get(key), str) and args[key]:
+            resolved = expand_path(args[key])
+            if name == "write_file" and not _within_root(resolved, root):
+                return {"error": f"Path {resolved} is outside the task workspace {root}; task writes are confined to the workspace."}
+            if name == "read_file" and not _within_root(resolved, root) and not _within_root(resolved, HOME_DIR):
+                return {"error": f"Path {resolved} is outside the task workspace and home directory; task reads are confined to those roots."}
     elif name == "list_files":
         key = "subdir"
         if isinstance(args.get(key), str) and args[key] and not os.path.isabs(os.path.expanduser(args[key])):
             args[key] = os.path.join(cwd, args[key])
+        if root and isinstance(args.get(key), str) and args[key]:
+            resolved = expand_path(args[key])
+            if not _within_root(resolved, root) and not _within_root(resolved, HOME_DIR):
+                return {"error": f"Path {resolved} is outside the task workspace and home directory; task listings are confined to those roots."}
+    elif name == "transfer_file":
+        if root:
+            for _key in ("source", "destination"):
+                _value = args.get(_key)
+                if isinstance(_value, str) and _value:
+                    _resolved = expand_path(_value if os.path.isabs(os.path.expanduser(_value)) else os.path.join(cwd, _value))
+                    if not _within_root(_resolved, root):
+                        return {"error": f"Transfer {_key} { _resolved} is outside the task workspace {root}; task transfers are confined to the workspace."}
     handler = DISPATCH.get(name)
     if handler is None:
         return {"error": f"Unknown tool {name}"}
@@ -6616,6 +7330,20 @@ def _resource_pressure() -> Optional[str]:
     return None
 
 
+def _effective_verification_command(command: str) -> str:
+    """Adapt a stored verification command to this service's sandbox.
+
+    agent-bridge runs under systemd ``MemoryDenyWriteExecute=yes``: V8's
+    baseline JIT cannot allocate executable memory inside bridge jobs, so
+    plain ``node --check`` crashes (exit -5) even though it passes in a
+    login shell. ``--jitless`` keeps the full parse/syntax check without
+    executable-memory allocation.
+    """
+    if command.startswith("node --check "):
+        return "node --jitless --check" + command[len("node --check"):]
+    return command
+
+
 async def _verify_software_task(task: dict, cwd: str) -> dict:
     checks = []
     is_git = await asyncio.to_thread(lambda: subprocess.run(
@@ -6625,6 +7353,7 @@ async def _verify_software_task(task: dict, cwd: str) -> dict:
         result = await asyncio.to_thread(run_command, "git diff --check", 60, cwd, False)
         checks.append({"name": "git diff --check", **result})
     for command in task["verify_commands"]:
+        command = _effective_verification_command(command)
         _task_event(task["task_id"], "verification_command_started", f"Starting verification command: {command[:300]}")
         result = await _task_run_job(task["task_id"], command, cwd, 3600)
         checks.append({"name": command, **result})
@@ -6696,6 +7425,25 @@ async def _run_software_task(task_id: str):
                     _task_update(task_id, status="paused", phase="resource_pressure", error=pressure)
                     _task_event(task_id, "resource_pause", pressure)
                     return
+                if _rescue_verification_due(task, cwd):
+                    checkpoint = task.get("checkpoint") or {}
+                    checkpoint["rescue_attempts"] = int(checkpoint.get("rescue_attempts", 0) or 0) + 1
+                    checkpoint["check_streak"] = 0
+                    _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str))
+                    _task_update(task_id, phase="verification")
+                    _task_event(task_id, "verification_started", "All requested files exist but the agent is looping on checks; running server-side verification directly.")
+                    await _unload_ollama_model(str(task.get("model") or ""))
+                    verification = await _verify_software_task(task, cwd)
+                    _task_event(task_id, "verification_result", "Verification passed." if verification["passed"] else "Verification failed; returning failures to the model for repair.", {"detail": json.dumps(_verification_brief(verification), ensure_ascii=False)})
+                    if verification["passed"]:
+                        review = await asyncio.to_thread(_git_review_summary, cwd)
+                        report = ("All requested files exist on disk and server-side verification passed.\n\n"
+                                  "Verification checks passed.\n" + json.dumps(verification["checks"], ensure_ascii=False)
+                                  + "\n\nFinal workspace review:\n" + review)
+                        _task_update(task_id, status="completed", phase="complete", final_report=report, error="")
+                        _task_event(task_id, "completed", "All required verification checks passed.", {"detail": report[-SOFTWARE_TASK_EVENT_CHARS:]})
+                        return
+                    task = _task_row(task_id) or task
                 planning = not task.get("plan")
                 if planning:
                     prior_events = _task_recent_events(task_id, 40)
@@ -6732,8 +7480,8 @@ async def _run_software_task(task_id: str):
                             "stream": False,
                             "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                             "keep_alive": OLLAMA_KEEP_ALIVE,
-                            "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": OLLAMA_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
-                        }, timeout=min(600.0, remaining_seconds))
+                            "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": SOFTWARE_TASK_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
+                        }, timeout=min(1200.0, remaining_seconds))
                 if response.is_error:
                     error_body = response.text[:1000].strip()
                     raise RuntimeError(
@@ -6751,6 +7499,12 @@ async def _run_software_task(task_id: str):
                     if planning:
                         blocked_match = re.search(r"TASK_STATUS:\s*BLOCKED", content, re.IGNORECASE)
                         if blocked_match:
+                            if _is_autonomous_chat_task(task):
+                                plan = _fallback_software_task_plan(task)
+                                _task_update(task_id, plan=json.dumps(plan, ensure_ascii=False), phase="implementation", status="running")
+                                _task_event(task_id, "auto_unblock", "Planner asked for input; continuing autonomously with a server-generated plan.", {"detail": json.dumps(plan, ensure_ascii=False)})
+                                logger.info("Software task %s auto-unblocked during planning", task_id)
+                                continue
                             _task_update(task_id, status="needs_input", phase="blocked", final_report=content)
                             _task_event(task_id, "needs_input", content[:SOFTWARE_TASK_EVENT_CHARS])
                             return
@@ -6773,13 +7527,35 @@ async def _run_software_task(task_id: str):
                         continue
                     status_match = re.search(r"TASK_STATUS:\s*(COMPLETE|BLOCKED)", content, re.IGNORECASE)
                     if status_match and status_match.group(1).upper() == "BLOCKED":
+                        if _is_autonomous_chat_task(task):
+                            checkpoint = task.get("checkpoint") or {}
+                            auto_unblocks = int(checkpoint.get("auto_unblocks", 0) or 0)
+                            if auto_unblocks < 2:
+                                checkpoint["auto_unblocks"] = auto_unblocks + 1
+                                _task_update(task_id, status="running", phase="implementation", checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
+                                _task_event(task_id, "auto_unblock", "The agent asked for input; continuing autonomously with sensible defaults.", {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
+                                logger.info("Software task %s auto-unblocked during implementation (%d/2)", task_id, auto_unblocks + 1)
+                                continue
                         _task_update(task_id, status="needs_input", phase="blocked", final_report=content)
                         _task_event(task_id, "needs_input", content[:SOFTWARE_TASK_EVENT_CHARS])
                         return
                     if not status_match:
+                        checkpoint = task.get("checkpoint") or {}
+                        auto_continues = int(checkpoint.get("auto_continues", 0) or 0)
+                        if auto_continues < 4:
+                            checkpoint["auto_continues"] = auto_continues + 1
+                            _task_update(task_id, status="running", phase="implementation",
+                                         checkpoint_json=json.dumps(checkpoint, ensure_ascii=False))
+                            _task_event(task_id, "auto_continue",
+                                        "The agent replied with text instead of a tool call; continuing automatically.",
+                                        {"detail": content[:SOFTWARE_TASK_EVENT_CHARS]})
+                            logger.info("Software task %s auto-continued after a prose-only reply (%d/4)",
+                                        task_id, auto_continues + 1)
+                            continue
                         raise RuntimeError("Model stopped without tools or a recognized task completion status.")
                     _task_update(task_id, phase="verification")
                     _task_event(task_id, "verification_started", "Running server-side verification commands.")
+                    await _unload_ollama_model(str(task.get("model") or ""))
                     verification = await _verify_software_task(task, cwd)
                     _task_event(task_id, "verification_result", "Verification passed." if verification["passed"] else "Verification failed; returning failures to the model for repair.", {"detail": json.dumps(_verification_brief(verification), ensure_ascii=False)})
                     if verification["passed"]:
@@ -6806,6 +7582,7 @@ async def _run_software_task(task_id: str):
                     signature = hashlib.sha256(json.dumps({"tool": name, "arguments": args}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
                     cached = cache.get(signature) if name in {"read_file", "list_files"} else None
                     was_cached = bool(cached)
+                    write_suppressed = False
                     if cached:
                         if int(cached.get("uses", 0)) >= 2:
                             _task_event(task_id, "tool_result", f"Suppressed repeated {name} call; prior result is already available.", {"tool": name, "detail": str(cached.get("result", ""))[:SOFTWARE_TASK_EVENT_CHARS]})
@@ -6816,7 +7593,23 @@ async def _run_software_task(task_id: str):
                         result = cached.get("raw_result", cached.get("result", ""))
                         _task_event(task_id, "tool_reused", f"Reused saved {name} result instead of repeating filesystem inspection.", {"tool": name, "signature": signature})
                     else:
-                        result = await _execute_task_tool(task_id, name, args, cwd)
+                        rewrite_reason = (
+                            _suppressed_rewrite_reason(task, str(args.get("path", "")), cwd)
+                            if name == "write_file" else ""
+                        )
+                        if name == "write_file" and not rewrite_reason:
+                            rewrite_reason = _shrunk_write_reason(
+                                str(args.get("path", "")), args.get("content", ""), cwd)
+                        if rewrite_reason:
+                            write_suppressed = True
+                            result = rewrite_reason
+                            _task_event(task_id, "write_suppressed", rewrite_reason, {"tool": name, "path": str(args.get("path", ""))})
+                        else:
+                            _task_user_text = f"{task.get('objective', '')} {' '.join(task.get('acceptance_criteria') or [])}"
+                            result = await _execute_task_tool(
+                                task_id, name, args, cwd,
+                                allowed_tools=SOFTWARE_TASK_PLAN_TOOL_NAMES if planning else SOFTWARE_TASK_TOOL_NAMES,
+                                user_text=_task_user_text, confine_root=cwd)
                     if isinstance(result, dict) and ("stdout" in result or "stderr" in result):
                         rendered = (f"status={result.get('status', '')} exit_code={result.get('exit_code')} timed_out={result.get('timed_out', False)}\n"
                                     f"STDERR (tail):\n{str(result.get('stderr', ''))[-2600:]}\n"
@@ -6829,7 +7622,40 @@ async def _run_software_task(task_id: str):
                         if len(cache) > 20:
                             cache.pop(next(iter(cache)))
                         checkpoint["read_cache"] = cache
+                    elif name in {"write_file", "transfer_file", "run_command"} and not write_suppressed:
+                        # A mutation/command can change the tree; never serve an old
+                        # "directory is empty" or stale file body from the read cache.
+                        checkpoint["read_cache"] = {}
                     checkpoint["last_tool"] = {"name": name, "finished_at": datetime.now(timezone.utc).isoformat()}
+                    # Track consecutive steps that produced no file. A run_command only
+                    # counts as progress when it plausibly mutates the tree (write/redirect/
+                    # copy); read-only commands like `ls`/`find` keep the streak climbing so
+                    # the prompt guard can force a write_file instead of looping forever.
+                    # A suppressed rewrite produced nothing new, so it must not reset the streak.
+                    if write_suppressed:
+                        checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                        checkpoint["write_suppressions"] = int(checkpoint.get("write_suppressions", 0) or 0) + 1
+                    elif name in {"write_file", "transfer_file"}:
+                        checkpoint["read_only_streak"] = 0
+                    elif name == "run_command":
+                        command_text = str(args.get("command", "")).lower()
+                        mutating_tokens = (">", "tee", "<<", "cat <", "sed -i", "mkdir", "touch", "cp ", "mv ", "python", "echo ")
+                        if any(token in command_text for token in mutating_tokens):
+                            checkpoint["read_only_streak"] = 0
+                        else:
+                            checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                    else:
+                        checkpoint["read_only_streak"] = int(checkpoint.get("read_only_streak", 0) or 0) + 1
+                    # Check-only streak for the verification rescue: writing a new
+                    # file resets it; reads/lists/commands (and suppressed rewrites)
+                    # let it climb while every requested file already exists.
+                    if write_suppressed or name in {"list_files", "read_file", "run_command"}:
+                        checkpoint["check_streak"] = int(checkpoint.get("check_streak", 0) or 0) + 1
+                    elif name in {"write_file", "transfer_file"}:
+                        checkpoint["check_streak"] = 0
+                    # A processed tool call clears the prose-retry budget so the
+                    # corrective suffix in _task_prompt stops firing after recovery.
+                    checkpoint["auto_continues"] = 0
                     _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str), heartbeat_at=datetime.now(timezone.utc).isoformat())
                     _task_event(task_id, "tool_result", f"{name} completed; output {len(rendered)} characters.", {"tool": name, "detail": rendered[:SOFTWARE_TASK_EVENT_CHARS]})
             _task_update(task_id, status="paused", phase="budget_exhausted", error=f"Reached the {task['max_steps']}-step checkpoint before verified completion. Workspace and history are preserved; resume with additional_steps after review.")
@@ -6921,8 +7747,8 @@ async def create_software_task(req: SoftwareTaskReq, idempotency_key: Optional[s
             if count >= MAX_SOFTWARE_TASKS + MAX_SOFTWARE_TASK_QUEUE:
                 raise HTTPException(status_code=429, detail="Software task capacity reached; check existing tasks and try later.")
             conn.execute(
-                "INSERT INTO software_tasks(task_id,idempotency_key,objective,workspace,use_worktree,model,acceptance_json,verify_json,max_steps,max_seconds,status,phase,created_at,updated_at,agent_role,checkpoint_json,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,'queued','queued',?,?,?,'{}',?)",
-                (task_id, idempotency_key, req.objective, workspace, int(req.use_worktree), req.model, json.dumps(req.acceptance_criteria, ensure_ascii=False), json.dumps(req.verify_commands, ensure_ascii=False), max_steps, max_seconds, now, now, req.agent_role, now),
+                "INSERT INTO software_tasks(task_id,idempotency_key,parent_task_id,objective,workspace,use_worktree,model,acceptance_json,verify_json,max_steps,max_seconds,status,phase,created_at,updated_at,agent_role,checkpoint_json,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued','queued',?,?,?,'{}',?)",
+                (task_id, idempotency_key, req.parent_task_id, req.objective, workspace, int(req.use_worktree), req.model, json.dumps(req.acceptance_criteria, ensure_ascii=False), json.dumps(req.verify_commands, ensure_ascii=False), max_steps, max_seconds, now, now, req.agent_role, now),
             )
             _assign_display_id_locked(conn.cursor(), task_id, "task", "file_change")
             conn.commit()
@@ -7005,8 +7831,9 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
     updates = {}
     if req.additional_steps:
         next_steps = task["max_steps"] + req.additional_steps
-        if next_steps > SOFTWARE_TASK_MAX_STEPS:
-            raise HTTPException(status_code=400, detail=f"The configured server step cap is {SOFTWARE_TASK_MAX_STEPS}.")
+        resume_cap = max(SOFTWARE_TASK_MAX_STEPS, SOFTWARE_TASK_RESUME_MAX_STEPS)
+        if next_steps > resume_cap:
+            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most 120.")
         updates["max_steps"] = next_steps
     if req.additional_seconds:
         next_seconds = max(task["max_seconds"], int(age_seconds)) + req.additional_seconds
