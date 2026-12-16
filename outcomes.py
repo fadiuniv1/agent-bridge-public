@@ -109,6 +109,17 @@ def _clean_noop_answer(text: str) -> str:
         return candidate
     return ""
 
+
+def _not_executed_content(answer: str, notice: str) -> str:
+    """Prefix the not-executed notice while keeping the answer the user already saw stream."""
+    text = str(answer or "").strip()
+    notice = str(notice or "").strip()
+    if not text:
+        return notice
+    if not notice or notice in text:
+        return text
+    return notice + "\n\n" + text
+
 _OUTCOMES = {
     "not_needed": "chat_ok",
     "tools_invoked": "work_done",

@@ -1567,6 +1567,21 @@ class NoOpAnswerTests(unittest.TestCase):
         question = "Should I add a dark mode toggle, or a green theme?"
         self.assertEqual(server._clean_noop_answer(question), question)
 
+    def test_not_executed_keeps_the_streamed_answer(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        merged = server._not_executed_content("I would add a dark mode toggle in styles.css.", notice)
+        self.assertTrue(merged.startswith(notice))
+        self.assertIn("dark mode toggle", merged)
+
+    def test_not_executed_empty_answer_is_notice_only(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        self.assertEqual(server._not_executed_content("", notice), notice)
+
+    def test_not_executed_does_not_duplicate_the_notice(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        already = notice + "\n\nExtra detail."
+        self.assertEqual(server._not_executed_content(already, notice), already)
+
 
 class SessionMemoryV2Tests(unittest.TestCase):
     """Successful work is retained; no-op turns cannot erase it."""

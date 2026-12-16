@@ -41,6 +41,7 @@ from outcomes import (
     _claims_work_without_tools,
     _has_mutating_tool_attempt,
     _mutation_recovery_message,
+    _not_executed_content,
     _should_auto_queue_website,
     _chat_software_tasks,
     _chat_software_task_error,
@@ -5749,15 +5750,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     if execution_status == "not_needed" and _claims_work_without_tools(final_content, tool_results):
                         execution_status = "not_executed"
                     if execution_status == "not_executed":
-                        question = _clean_noop_answer(assistant_content)
-                        final_content = _localize_final_answer(
+                        notice = _localize_final_answer(
                             "No PC changes were made: the model did not invoke a change tool.",
                             reply_language,
                         )
+                        # Keep what the user already watched stream in; never replace it
+                        # with only the notice.
+                        model_answer = _localize_final_answer(assistant_content, reply_language).strip()
+                        final_content = _not_executed_content(model_answer, notice)
+                        if not model_answer:
+                            question = _clean_noop_answer(assistant_content)
+                            if question:
+                                final_content += "\n\n" + question
                         if _is_website_build_request(action_context):
                             final_content += "\n\nTip: for heavy website builds on this host, selecting cloud:strong in the app can be faster when a cloud key is configured."
-                        if question:
-                            final_content += "\n\n" + question
                     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
                     logger.info("Request %s | tokens prompt=%d output=%d turns=%d model=%s",
@@ -5928,13 +5934,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
     if execution_status == "not_executed":
-        bare_text = chat_error or ""
-        question = _clean_noop_answer(bare_text)
-        fallback = _localize_final_answer(
+        notice = _localize_final_answer(
             "No PC changes were made: the model did not invoke a change tool.",
             reply_language,
         )
-        if question:
+        existing = (fallback or "").strip()
+        fallback = _not_executed_content(existing, notice)
+        question = _clean_noop_answer(chat_error or "")
+        if question and question not in fallback:
             fallback += "\n\n" + question
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
