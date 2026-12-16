@@ -5,6 +5,7 @@ FastAPI service that runs on an Ubuntu machine and gives the MY local AI Android
 ## What it does
 
 - **Chat jobs** - `POST /api/chat/jobs` creates async jobs. Events/tokens stream over SSE. Jobs can be polled, cancelled, and recovered after reconnect.
+- **Hermes Agent backend (optional)** - a chat job with `"backend": "hermes"` runs on a loopback-only Hermes Agent gateway (`/v1/runs`), with its events translated into the same chat-job events. Hermes is never exposed on the tailnet and never silently falls back to Ollama.
 - **Local model by default** - talks to Ollama on the host. Optional cloud models can be configured through environment variables.
 - **Session memory** - SQLite stores sessions, messages, job events, and task state.
 - **Tools** - file read/write/transfer, shell commands, system status, package/service/schedule helpers, desktop actions, screenshots, uploads/downloads, and software tasks.
@@ -37,7 +38,8 @@ uvicorn server:app --host <tailscale-ip> --port 8081
 | `GET /api/health` | Health, uptime, disk/memory/load, worker/job counts |
 | `GET /api/version` | Version/build info |
 | `GET /api/tags` | Available models (local + configured cloud) |
-| `POST /api/chat/jobs` | Create async chat job |
+| `GET /api/agents` | Agent backends and Hermes availability |
+| `POST /api/chat/jobs` | Create async chat job (`backend`: `ollama` or `hermes`) |
 | `GET /api/chat/jobs/{id}` | Poll job status |
 | `GET /api/chat/jobs/{id}/events` | Job events/SSE stream |
 | `GET /api/session-state?session_id=...` | Session goal/workspace memory |
@@ -60,6 +62,10 @@ Copy `.env.example` values into your environment or service drop-in. Common sett
 - `BRIDGE_API_TOKEN` / `AGENT_BRIDGE_API_TOKEN` - optional auth
 - `CLOUD_BASE_URL`, `CLOUD_API_KEY`, `CLOUD_FAST_MODEL`, `CLOUD_STRONG_MODEL` - optional OpenAI-compatible cloud provider
 - `OLLAMA_*` - Ollama host/model/context/keep-alive settings
+- `HERMES_API_URL` - Hermes gateway URL; keep it on loopback (`http://127.0.0.1:8642`)
+- `HERMES_MODEL` - Hermes model name reported by `/api/agents` (default `gemma4-agent`)
+- `HERMES_API_KEY` - Hermes Bearer key, supplied through a root-owned mode-600 EnvironmentFile; never logged
+- `HERMES_RUN_TIMEOUT_SECONDS`, `HERMES_IDLE_TIMEOUT_SECONDS`, `HERMES_STOP_GRACE_SECONDS` - Hermes run limits
 
 Do not commit `.env` or API keys.
 

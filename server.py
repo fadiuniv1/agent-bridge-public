@@ -29,6 +29,8 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request, Header
+
+import hermes_backend as hb
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
@@ -150,6 +152,8 @@ async def request_body_size_limit(request: Request, call_next):
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 TAGS_URL = os.getenv("TAGS_URL", "http://127.0.0.1:11434/api/tags")
+# Hermes Agent backend (loopback-only gateway). The key is never logged or returned.
+HERMES_STOP_GRACE_SECONDS = float(os.getenv("HERMES_STOP_GRACE_SECONDS", "20"))
 TAGS_CACHE_TTL_SECONDS = max(10, int(os.getenv("TAGS_CACHE_TTL_SECONDS", "60")))
 TAGS_MIN_REFRESH_SECONDS = max(60, int(os.getenv("TAGS_MIN_REFRESH_SECONDS", "60")))
 TAGS_CACHE = {"value": None, "expires_at": 0.0, "last_attempt_at": 0.0}
@@ -433,6 +437,14 @@ def _init_db_schema(conn):
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_requests_session_hash ON chat_requests(session_id,payload_hash,status,created_at)")
+    # Optional Hermes backend metadata; existing Ollama rows keep the defaults.
+    chat_columns = {row[1] for row in cursor.execute("PRAGMA table_info(chat_requests)").fetchall()}
+    for column, declaration in {
+        "backend": "TEXT NOT NULL DEFAULT 'ollama'",
+        "hermes_run_id": "TEXT NOT NULL DEFAULT ''",
+    }.items():
+        if column not in chat_columns:
+            cursor.execute(f"ALTER TABLE chat_requests ADD COLUMN {column} {declaration}")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS chat_request_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -600,6 +612,7 @@ SOFTWARE_TASK_RUNNERS: Dict[str, asyncio.Task] = {}
 SOFTWARE_TASK_CANCEL_REQUESTS = set()
 SOFTWARE_TASK_PAUSE_REQUESTS = set()
 CHAT_REQUEST_RUNNERS: Dict[str, asyncio.Task] = {}
+HERMES_STOP_REQUESTS: set = set()
 OLLAMA_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
 def _update_session_summary(session_id: str, user_prompt: str, result: dict) -> None:
@@ -2839,6 +2852,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "restart": "Queued parent requests resume. Running chat requests become interrupted because model tool side effects may be uncertain. Software tasks resume automatically only if the last operation was read-only or fully recorded."
         },
         "capability_notes": {
+            "agent_backends": "GET /api/agents lists agent backends. POST /api/chat/jobs accepts backend='hermes' to run one chat job on the loopback-only Hermes Agent gateway; plan and pure-chat jobs keep their existing pipelines. Hermes jobs stream translated events, auto-deny approvals, and never silently fall back to Ollama. GET /api/tags stays an Ollama-only catalog.",
             "direct_command": "POST /api/command returns structured result, assistant-style message, and duration_ms without an Ollama round trip. Commands use the host shell (bash on Linux/macOS, PowerShell-aware on Windows).",
             "chat_execution": "Action requests, including clear follow-ups such as 'start building it', inherit the previous actionable user request and get one recovery turn if the model only narrates or performs read-only calls. Empty model responses also get one recovery turn and are never saved as blank assistant messages. Explicit website-build requests that still have no successfully queued durable task are automatically queued as a small educational full-stack demo in ~/Desktop/website, even if the model made partial setup changes. The fallback reuses an existing Express scaffold when present, otherwise it uses Python's standard library. Other requests that still omit a change tool return execution_status=not_executed and state no changes were made. Task creation retries only report an error when no task was successfully queued. The top-level software_tasks list contains task_id and status/events/diff URLs; task_queued means the task is still running, not complete.",
             "model_catalog": f"GET /api/tags caches Ollama results for {TAGS_CACHE_TTL_SECONDS} seconds by default. Refreshes, including ?refresh=true, are serialized and limited to one upstream lookup per {TAGS_MIN_REFRESH_SECONDS} seconds; stale cached results are returned during that interval or when Ollama is unavailable. If no stale catalog exists and Ollama is unreachable, models is empty and error explains why; Android should not poll more often than once per minute.",
@@ -3062,6 +3076,50 @@ DISPATCH = {
 }
 
 # --- Endpoints ---
+
+HERMES_AGENT_CACHE = {"at": 0.0, "value": {}}
+HERMES_AGENT_CACHE_TTL_SECONDS = 30
+
+
+def _hermes_agent_status() -> dict:
+    """Short, cached Hermes availability probe; never exposes the API key."""
+    now = time.monotonic()
+    cached = HERMES_AGENT_CACHE.get("value") or {}
+    if cached and now - HERMES_AGENT_CACHE.get("at", 0.0) < HERMES_AGENT_CACHE_TTL_SECONDS:
+        return dict(cached)
+    status = {
+        "configured": hb.configured(),
+        "model": hb.model_name(),
+        "url": hb.base_url(),
+        "available": False,
+        "status": "unconfigured",
+    }
+    if status["configured"]:
+        try:
+            response = httpx.get(hb.base_url() + "/health", timeout=httpx.Timeout(1.5, connect=1.0))
+            reachable = response.status_code == 200
+            status.update({"available": reachable, "status": "ok" if reachable else f"http_{response.status_code}"})
+        except httpx.HTTPError:
+            status.update({"available": False, "status": "unreachable"})
+    HERMES_AGENT_CACHE.update({"at": now, "value": status})
+    return dict(status)
+
+
+@app.get("/api/agents")
+def get_agents():
+    """List agent backends. Hermes availability comes from a short cached probe."""
+    hermes = _hermes_agent_status()
+    return {
+        "agents": [{
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "model": hermes["model"],
+            "available": hermes["available"],
+            "backend": "hermes",
+            "status": hermes["status"],
+        }]
+    }
+
 
 @app.get("/api/tags")
 def get_tags(refresh: bool = Query(False)):
@@ -4101,6 +4159,7 @@ def api_health():
         "memory": _host_memory_status(),
         "system": _host_resource_status(),
         "resources": {**_host_memory_status(), **_host_resource_status()},
+        "hermes": _hermes_agent_status(),
         "cleanup_policy": {"capture_retention_hours": CAPTURE_RETENTION_HOURS, "capture_max_files": CAPTURE_MAX_FILES, "terminal_job_history_days": JOB_HISTORY_DAYS},
     }
 
@@ -4421,6 +4480,8 @@ def get_server_logs(lines: int = Query(50, ge=1, le=500)):
 class ChatReq(BaseModel):
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
+    # "ollama" (default) or "hermes". Hermes only serves job_kind="chat".
+    backend: str = Field(default="ollama", max_length=32)
     # "plan" runs the planning pipeline inside a durable job; "chat" is normal.
     job_kind: str = "chat"
     # Direct mode keeps work inline in the conversation; full is opt-in delegation.
@@ -4729,14 +4790,14 @@ def _is_action_continuation(prompt: str) -> bool:
     return False
 
 
-def _chat_token_event(request_id: str, text: str):
+def _chat_token_event(request_id: str, text: str, data: Optional[dict] = None):
     """Persist a small streamed answer fragment; no INFO log per token."""
     if not text:
         return
     with _db() as conn:
         conn.execute(
             "INSERT INTO chat_request_events(request_id,event_type,message,data_json,created_at) VALUES(?,?,?,?,?)",
-            (request_id, "token", _redact_task_text(text)[:2000], "{}", datetime.now(timezone.utc).isoformat()),
+            (request_id, "token", _redact_task_text(text)[:2000], json.dumps(data or {}, ensure_ascii=False)[:12000], datetime.now(timezone.utc).isoformat()),
         )
         conn.commit()
 
@@ -5039,6 +5100,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         raise HTTPException(status_code=400, detail="images must contain at most four base64 strings.")
     if sum(len(image) for image in images) > 16 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
+    backend = str(req.backend or "ollama").strip().lower()
+    if backend not in {"ollama", "hermes"}:
+        raise HTTPException(status_code=400, detail="Invalid backend; use 'ollama' or 'hermes'.")
+    if backend == "hermes":
+        raise HTTPException(status_code=400, detail="The Hermes backend runs through POST /api/chat/jobs; this synchronous endpoint serves the Ollama pipeline.")
     logger.info("Request %s | Session: %s | Prompt chars: %d | images=%d", request_id, req.session_id, len(user_prompt), len(images))
     
     if req.tool_mode == "direct":
@@ -6154,6 +6220,17 @@ def _chat_request_event(request_id: str, event_type: str, message: str, data: Op
     logger.info("Chat job %s | %s | %s", request_id, event_type, message[:240])
 
 
+def _emit_hermes_event(request_id: str, event_type: str, message: str, data: Optional[dict] = None, seq: Optional[int] = None):
+    """Emit a mapped Hermes event through the existing Bridge chat event store."""
+    payload = dict(data or {})
+    if seq is not None:
+        payload.setdefault("hermes_seq", seq)
+    if event_type == "token":
+        _chat_token_event(request_id, str(message or ""), payload)
+    else:
+        _chat_request_event(request_id, event_type, str(message or ""), payload)
+
+
 def _chat_request_public(request_id: str) -> Optional[dict]:
     with _db() as conn:
         conn.row_factory = sqlite3.Row
@@ -6291,7 +6368,200 @@ async def _run_plan_job(request_id: str, payload: dict):
     })
 
 
+def _hermes_result(request_id: str, payload: dict, outcome: dict) -> dict:
+    """Shape a Hermes outcome like the existing Bridge chat response contract."""
+    status = str(outcome.get("status") or "failed")
+    text = str(outcome.get("assistant_text") or "")
+    tool_results = [item for item in (outcome.get("tool_results") or []) if isinstance(item, dict)][:20]
+    execution_status = {
+        "completed": "tools_invoked" if tool_results else "answered",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "interrupted": "interrupted",
+    }.get(status, "failed")
+    return {
+        "request_id": request_id,
+        "session_id": str(payload.get("session_id") or "default_session"),
+        "message": {"role": "assistant", "content": text},
+        "assistant_text": text,
+        "actions": [str(item.get("tool")) for item in tool_results if item.get("tool")],
+        "tool_results": tool_results,
+        "ollama": {},
+        "hermes": {
+            "run_id": outcome.get("run_id"),
+            "status": status,
+            "usage": outcome.get("usage") or {},
+            "runtime": outcome.get("runtime") or {},
+        },
+        "error": outcome.get("error"),
+        "execution_status": execution_status,
+        "model_route": "hermes",
+        "model_used": f"hermes:{hb.model_name()}",
+        "requested_model": str(payload.get("model") or hb.model_name()),
+        "backend": "hermes",
+        "hermes_run_id": str(outcome.get("run_id") or ""),
+        "software_tasks": [],
+        "grounded_by_tool": bool(tool_results),
+        "tool_retry_used": False,
+    }
+
+
+def _finalize_hermes_chat(request_id: str, payload: dict, outcome: dict) -> dict:
+    """Persist the terminal Hermes outcome and publish its final event."""
+    result = _hermes_result(request_id, payload, outcome)
+    status = str(outcome.get("status") or "failed")
+    db_status = {"completed": "completed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "failed")
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status=?,response_json=?,error=?,backend='hermes',hermes_run_id=?,updated_at=?,completed_at=? WHERE request_id=?",
+            (db_status, json.dumps(result, ensure_ascii=False, default=str), str(result.get("error") or "")[:2000],
+             result["hermes_run_id"], now, now, request_id),
+        )
+        conn.commit()
+    event_type = {"completed": "completed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "failed")
+    message = {
+        "completed": "Hermes Agent run completed.",
+        "cancelled": "Hermes Agent run cancelled.",
+        "interrupted": "Hermes Agent run interrupted.",
+    }.get(status, "Hermes Agent run failed.")
+    _chat_request_event(request_id, event_type, message, {
+        "execution_status": result["execution_status"],
+        "hermes_run_id": result["hermes_run_id"],
+        "model_used": result["model_used"],
+    })
+    return result
+
+
+def _record_hermes_run(request_id: str, run_id: str) -> None:
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET backend='hermes',hermes_run_id=?,updated_at=? WHERE request_id=?",
+            (run_id, datetime.now(timezone.utc).isoformat(), request_id),
+        )
+        conn.commit()
+
+
+def _hermes_emit(request_id: str):
+    def emit(event_type, message, data=None, seq=None):
+        _emit_hermes_event(request_id, event_type, message, data, seq)
+    return emit
+
+
+async def _run_hermes_chat_job(request_id: str, payload: dict) -> dict:
+    """Durable Hermes Agent runner for one persisted Bridge chat job."""
+    _chat_request_event(request_id, "started", "Hermes Agent execution started.")
+    _chat_token_event(request_id, "Starting on your request — the Hermes agent will do the work on the PC and report back.\n")
+    outcome = await hb.run_chat_job(
+        request_id, payload, emit=_hermes_emit(request_id),
+        stop_requested=lambda: request_id in HERMES_STOP_REQUESTS,
+        on_run_created=lambda run_id: _record_hermes_run(request_id, run_id),
+    )
+    return _finalize_hermes_chat(request_id, payload, outcome)
+
+
+def _hermes_last_seq(request_id: str) -> Optional[int]:
+    """Highest Hermes SSE sequence recorded for a job, for replay-free reattach."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT data_json FROM chat_request_events WHERE request_id=? ORDER BY event_id DESC LIMIT 200",
+            (request_id,),
+        ).fetchall()
+    best: Optional[int] = None
+    for (raw,) in rows:
+        try:
+            data = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            continue
+        seq = data.get("hermes_seq") if isinstance(data, dict) else None
+        if isinstance(seq, int) and (best is None or seq > best):
+            best = seq
+    return best
+
+
+def _mark_hermes_recovery_interrupted(request_id: str, message: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
+            (message, now, request_id),
+        )
+        conn.commit()
+    _chat_request_event(request_id, "interrupted", message)
+
+
+async def _resume_hermes_chat_job(request_id: str, payload: dict, run_id: str, last_seq: Optional[int]) -> None:
+    """Reattach to a Hermes run after a Bridge restart and finish the Bridge row."""
+    try:
+        outcome = await hb.resume_chat_job(
+            run_id, last_seq, emit=_hermes_emit(request_id),
+            stop_requested=lambda: request_id in HERMES_STOP_REQUESTS,
+        )
+        _finalize_hermes_chat(request_id, payload, outcome)
+    except asyncio.CancelledError:
+        if request_id not in HERMES_STOP_REQUESTS:
+            _chat_request_event(request_id, "recovering", "Bridge stopping; the Hermes run stays durable and will be reattached on restart.")
+            raise
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
+                ("Cancelled while reattached to a Hermes run. Inspect its events before retrying.", now, request_id),
+            )
+            conn.commit()
+        _chat_request_event(request_id, "interrupted", "Reattached Hermes execution stopped; inspect events before retrying.")
+        raise
+    except Exception as exc:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE chat_requests SET status='failed',error=?,updated_at=?,completed_at=? WHERE request_id=?",
+                (str(exc)[:2000], now, now, request_id),
+            )
+            conn.commit()
+        _chat_request_event(request_id, "failed", str(exc))
+        logger.exception("Resumed Hermes chat job %s failed", request_id)
+    finally:
+        CHAT_REQUEST_RUNNERS.pop(request_id, None)
+        HERMES_STOP_REQUESTS.discard(request_id)
+
+
+async def _recover_hermes_chat(request_id: str, run_id: str) -> None:
+    """Restart recovery for one running Hermes-backed chat job."""
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT payload_json FROM chat_requests WHERE request_id=?", (request_id,)).fetchone()
+    try:
+        payload = json.loads(row["payload_json"]) if row else {"session_id": "default_session"}
+    except (TypeError, ValueError):
+        payload = {"session_id": "default_session"}
+    if not run_id:
+        _mark_hermes_recovery_interrupted(request_id, "Bridge restarted but no Hermes run id was recorded; the run cannot be found. Inspect the PC before retrying.")
+        return
+    try:
+        status = await hb.get_run_status(run_id)
+    except hb.HermesError as exc:
+        _mark_hermes_recovery_interrupted(
+            request_id,
+            "Bridge restarted while this Hermes run was active and the Hermes gateway is unreachable ("
+            + hb.safe_text(exc, 300) + "). Inspect the PC and retry.",
+        )
+        return
+    if status is None:
+        _finalize_hermes_chat(request_id, payload, hb.outcome_from_status(run_id, None))
+        return
+    state = str(status.get("status") or "")
+    if state in hb.TERMINAL_STATUSES:
+        _finalize_hermes_chat(request_id, payload, hb.outcome_from_status(run_id, status))
+        return
+    last_seq = _hermes_last_seq(request_id)
+    _chat_request_event(request_id, "recovered", "Bridge restarted; reattaching to the running Hermes run.",
+                        {"run_id": run_id, "last_seq": last_seq})
+    CHAT_REQUEST_RUNNERS[request_id] = asyncio.create_task(_resume_hermes_chat_job(request_id, payload, run_id, last_seq))
+
+
 async def _run_chat_request(request_id: str, stable_task_key: str):
+    payload: dict = {}
     try:
         with _db() as conn:
             conn.row_factory = sqlite3.Row
@@ -6309,6 +6579,9 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
             return
         if job_kind == "pure_chat":
             await _run_pure_chat_job(request_id, payload)
+            return
+        if str(payload.get("backend") or "ollama") == "hermes":
+            await _run_hermes_chat_job(request_id, payload)
             return
         _chat_request_event(request_id, "started", "Background chat execution started.")
         # Show real text in the chat bubble immediately. On this host prompt evaluation
@@ -6412,6 +6685,11 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         else:
             _chat_request_event(request_id, "completed", "Background chat request completed.", {"execution_status": result.get("execution_status")})
     except asyncio.CancelledError:
+        if str(payload.get("backend") or "ollama") == "hermes" and request_id not in HERMES_STOP_REQUESTS:
+            # Bridge shutdown/restart: the Hermes run is durable and startup recovery
+            # reattaches to it. Marking the row interrupted here would orphan the run.
+            _chat_request_event(request_id, "recovering", "Bridge stopping; the Hermes run stays durable and will be reattached on restart.")
+            raise
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
@@ -6447,6 +6725,17 @@ async def _enqueue_stored_request(payload: dict, idempotency_key: Optional[str])
     request_id = str(uuid.uuid4())
     stable_key = idempotency_key or f"chat-job-{request_id}"
     job_kind = str(payload.get("job_kind") or "chat")
+    backend = str(payload.get("backend") or "ollama").strip().lower()
+    if backend not in {"ollama", "hermes"}:
+        raise HTTPException(status_code=400, detail="Invalid backend; use 'ollama' or 'hermes'.")
+    payload["backend"] = backend
+    if backend == "hermes":
+        if job_kind != "chat":
+            raise HTTPException(status_code=400, detail="The Hermes backend is only available for chat jobs; plan and pure-chat keep their existing pipelines.")
+        if payload.get("images"):
+            raise HTTPException(status_code=400, detail="The Hermes backend does not accept image inputs; use Bridge Fast for vision requests.")
+        if not hb.configured():
+            raise HTTPException(status_code=503, detail="Hermes backend is not configured on this Bridge.")
     prompt_class = "plan" if job_kind == "plan" else _classify_prompt(str(payload.get("prompt") or ""))
     try:
         with _db() as conn:
@@ -6606,6 +6895,29 @@ async def cancel_chat_request(request_id: str):
             runner.cancel()
         _chat_request_event(request_id, "cancelled", "Cancelled before execution started.")
         return {"request_id": request_id, "status": "cancelled", "cancelled": True}
+    if str(row.get("backend") or "ollama") == "hermes":
+        HERMES_STOP_REQUESTS.add(request_id)
+        try:
+            if row.get("hermes_run_id"):
+                await hb.stop_run(str(row["hermes_run_id"]))
+            if runner and not runner.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(runner), timeout=HERMES_STOP_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    runner.cancel()
+                    await asyncio.gather(runner, return_exceptions=True)
+                except Exception:
+                    pass
+        finally:
+            HERMES_STOP_REQUESTS.discard(request_id)
+        row = _chat_request_public(request_id)
+        return {
+            "request_id": request_id,
+            "status": row["status"],
+            "cancelled": row["status"] == "cancelled",
+            "detail": ("Hermes run stopped and reconciled." if row["status"] == "cancelled"
+                       else "Hermes stop was requested; the run may need reconciliation before retrying."),
+        }
     if runner and not runner.done():
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
@@ -6619,8 +6931,11 @@ async def recover_persisted_work():
     with _db() as conn:
         conn.row_factory = sqlite3.Row
         queued_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='queued' ORDER BY created_at").fetchall()
-        running_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='running' ORDER BY created_at").fetchall()
+        running_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='running' AND backend!='hermes' ORDER BY created_at").fetchall()
+        running_hermes = conn.execute("SELECT request_id,hermes_run_id FROM chat_requests WHERE status='running' AND backend='hermes' ORDER BY created_at").fetchall()
         resumable = conn.execute("SELECT task_id,idempotency_key,phase,error,steps_used,max_steps FROM software_tasks WHERE status='paused' AND (phase='recovered_after_restart' OR error LIKE 'Server is stopping%') ORDER BY created_at").fetchall()
+    for row in running_hermes:
+        await _recover_hermes_chat(row["request_id"], str(row["hermes_run_id"] or ""))
     for row in queued_chats[:MAX_PENDING_CHAT_REQUESTS]:
         _schedule_chat_request(row["request_id"], row["idempotency_key"] or f"chat-job-{row['request_id']}")
     # A `running` chat job from a previous process is only safe to replay when no
@@ -6806,7 +7121,15 @@ async def _stale_record_sweeper():
 def recover_records_after_restart() -> None:
     """Mark records left running by a previous process as interrupted/paused."""
     with _db() as conn:
-        conn.execute("UPDATE chat_requests SET status='interrupted', error='Server restarted while the chat request was running. Inspect its events before retrying.', updated_at=datetime('now') WHERE status='running'")
+        running_ids = [row[0] for row in conn.execute("SELECT request_id FROM chat_requests WHERE status='running'").fetchall()]
+        for request_id in running_ids:
+            # A Hermes run reattached by recover_persisted_work keeps its live runner.
+            if request_id in CHAT_REQUEST_RUNNERS:
+                continue
+            conn.execute(
+                "UPDATE chat_requests SET status='interrupted', error='Server restarted while the chat request was running. Inspect its events before retrying.', updated_at=datetime('now') WHERE request_id=? AND status='running'",
+                (request_id,),
+            )
         conn.execute("UPDATE jobs SET status='interrupted', updated_at=datetime('now') WHERE status IN ('queued','running')")
         conn.execute("UPDATE software_tasks SET status='paused', phase='recovered_after_restart', error='Server restarted. Review recent events and the active job before resuming.', updated_at=datetime('now') WHERE status IN ('queued','running','verifying')")
         conn.commit()
