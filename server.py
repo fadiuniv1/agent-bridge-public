@@ -156,6 +156,10 @@ PAPER_SECTION_TIMEOUT_SECONDS = float(os.getenv("PAPER_SECTION_TIMEOUT_SECONDS",
 PAPER_MAX_PASSES_PER_SECTION = max(1, min(int(os.getenv("PAPER_MAX_PASSES_PER_SECTION", "3")), 6))
 PAPER_SECTION_NUM_PREDICT = max(128, int(os.getenv("PAPER_SECTION_NUM_PREDICT", "900")))
 PAPER_SECTION_NUM_CTX = max(1024, int(os.getenv("PAPER_SECTION_NUM_CTX", "2048")))
+PAPER_ARTIFACT_DIR = os.getenv("PAPER_ARTIFACT_DIR", "/home/snow/agent-workspace")
+PAPER_MIN_FREE_BYTES = max(0, int(os.getenv("PAPER_MIN_FREE_BYTES", str(512 * 1024 * 1024))))
+PAPER_MEMORY_POLL_SECONDS = max(0.05, float(os.getenv("PAPER_MEMORY_POLL_SECONDS", "15")))
+MEMINFO_FILE = os.getenv("MEMINFO_FILE", "/proc/meminfo")
 TAGS_URL = os.getenv("TAGS_URL", "http://127.0.0.1:11434/api/tags")
 # Hermes Agent backend (loopback-only gateway). The key is never logged or returned.
 HERMES_STOP_GRACE_SECONDS = float(os.getenv("HERMES_STOP_GRACE_SECONDS", "20"))
@@ -4560,6 +4564,80 @@ def _split_paper_sections(prompt: str) -> list:
     return result[:60]
 
 
+_PAPER_NUMBER_PREFIX = re.compile(r"^\d+(?:\.\d+)*\.?\s*")
+_PAPER_OUTLINE_ECHO = re.compile(r"(?i)^\s*(?:document\s+)?outline\s*:")
+
+
+def _paper_heading_key(line: str) -> str:
+    """Normalized identity of a Markdown heading line ('' when not a heading)."""
+    match = re.match(r"^\s{0,3}#{1,6}\s*(.+?)\s*#*\s*$", str(line or ""))
+    if not match:
+        return ""
+    text = _PAPER_NUMBER_PREFIX.sub("", match.group(1)).strip(" .:-")
+    return text.lower()
+
+
+def _clean_paper_section_text(title: str, text: str) -> str:
+    """Strip echoed headings/outline from a chunk answer; keep real structure."""
+    title_key = _PAPER_NUMBER_PREFIX.sub("", str(title or "")).strip(" .:-").lower()
+    kept = []
+    in_leading_block = True
+    for line in str(text or "").splitlines():
+        if in_leading_block:
+            heading_key = _paper_heading_key(line)
+            if heading_key and (heading_key == title_key or title_key in heading_key):
+                continue
+            if _PAPER_OUTLINE_ECHO.match(line):
+                continue
+            if not line.strip():
+                continue
+            in_leading_block = False
+        if _PAPER_OUTLINE_ECHO.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _paper_eta(section_seconds: list, remaining: int) -> Optional[int]:
+    """Rough seconds left, from the average time of finished sections."""
+    if remaining <= 0 or not section_seconds:
+        return None
+    average = sum(section_seconds) / len(section_seconds)
+    return int(round(average * remaining))
+
+
+def _paper_mem_available() -> Optional[int]:
+    try:
+        with open(MEMINFO_FILE, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _paper_memory_low() -> bool:
+    available = _paper_mem_available()
+    return available is not None and available < PAPER_MIN_FREE_BYTES
+
+
+def _paper_artifact_path(job_id: str, title: str) -> Path:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(title or "")).strip("-").lower()[:40] or "long-answer"
+    return Path(PAPER_ARTIFACT_DIR) / f"paper-{slug}-{job_id[:8]}.md"
+
+
+def _write_paper_artifact(job_id: str, title: str, answer: str) -> Optional[str]:
+    try:
+        path = _paper_artifact_path(job_id, title)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(answer, encoding="utf-8")
+        return str(path)
+    except OSError as exc:
+        logger.warning("Could not save paper artifact for %s: %s", job_id, exc)
+        return None
+
+
 def _paper_event(job_id: str, event_type: str, message: str, data: Optional[dict] = None):
     with _db() as conn:
         conn.execute(
@@ -4593,6 +4671,8 @@ def _paper_public(job_id: str) -> Optional[dict]:
                           for index, item in enumerate(sections)]
     result["section_count"] = len(sections)
     result["sections_done"] = min(len(results), len(sections))
+    seconds = [float(item.get("seconds") or 0.0) for item in results if item.get("seconds")]
+    result["eta_seconds"] = _paper_eta(seconds, max(0, len(sections) - len(results)))
     result.pop("sections_json", None)
     result.pop("results_json", None)
     try:
@@ -4637,7 +4717,31 @@ async def _run_paper_job(job_id: str):
             _paper_event(job_id, "section_started", f"Writing {index + 1}/{len(sections)}: {title}",
                          {"index": index, "title": title})
             text = ""
+            section_started = time.monotonic()
             for pass_number in range(PAPER_MAX_PASSES_PER_SECTION):
+                if job_id in PAPER_CANCEL_REQUESTS:
+                    break
+                # One lane for every Ollama generation on this 8 GB host: wait
+                # while a Hermes agent run holds the model or free memory is low.
+                noted = set()
+                while True:
+                    if job_id in PAPER_CANCEL_REQUESTS:
+                        break
+                    agent_busy = bool(hb.ACTIVE_RUNS)
+                    memory_low = _paper_memory_low()
+                    if not agent_busy and not memory_low:
+                        break
+                    if agent_busy and "agent" not in noted:
+                        _paper_event(job_id, "waiting_for_agent",
+                                     "An agent run is using the model; this section starts when it finishes.",
+                                     {"index": index})
+                        noted.add("agent")
+                    if memory_low and "memory" not in noted:
+                        _paper_event(job_id, "waiting_for_memory",
+                                     "Free memory is low; waiting before starting this section.",
+                                     {"index": index, "min_free_bytes": PAPER_MIN_FREE_BYTES})
+                        noted.add("memory")
+                    await asyncio.sleep(PAPER_MEMORY_POLL_SECONDS)
                 if job_id in PAPER_CANCEL_REQUESTS:
                     break
                 if pass_number:
@@ -4648,7 +4752,8 @@ async def _run_paper_job(job_id: str):
                 else:
                     user = (
                         f"Write ONLY the section titled '{title}' of this document, complete and detailed, "
-                        "in Markdown. Do not write any other section, no preamble, no closing summary.\n\n"
+                        "in Markdown. Start directly with the body: do not repeat the document outline, "
+                        "do not restate or renumber the section heading, no preamble, no closing summary.\n\n"
                         f"Section brief:\n{brief}")
                 context = f"Document outline:\n{titles}\n\n"
                 if text.strip():
@@ -4675,20 +4780,25 @@ async def _run_paper_job(job_id: str):
                     if emitted["chars"] >= 300 or "\n" in piece:
                         _paper_event(job_id, "token", piece, {"index": index, "pass": pass_number + 1})
                         emitted["chars"] = 0
-                async with httpx.AsyncClient(timeout=httpx.Timeout(PAPER_SECTION_TIMEOUT_SECONDS, connect=10.0)) as client:
-                    message, stats, error = await _post_ollama_stream(client, payload, on_token)
+                async with OLLAMA_INFERENCE_SEMAPHORE:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(PAPER_SECTION_TIMEOUT_SECONDS, connect=10.0)) as client:
+                        message, stats, error = await _post_ollama_stream(client, payload, on_token)
                 if error:
                     raise RuntimeError(error)
                 piece = str((message or {}).get("content") or "")
                 if not piece.strip():
                     break
                 text += ("\n" if text and not text.endswith("\n") else "") + piece.strip()
+                # Continue only when Ollama says the answer was cut by the
+                # token limit; a clean stop is a finished section.
+                if str((stats or {}).get("done_reason") or "") != "length":
+                    break
                 if len(text) >= PAPER_SECTION_NUM_PREDICT * 3:
                     break
-                if text.rstrip().endswith((".", "!", "?", "]", "}", "`", "|")) and len(text) >= 300:
-                    break
-            result_row = {"index": index, "title": title, "text": text.strip(),
-                          "chars": len(text.strip())}
+            cleaned = _clean_paper_section_text(title, text)
+            result_row = {"index": index, "title": title, "text": cleaned,
+                          "chars": len(cleaned),
+                          "seconds": round(time.monotonic() - section_started, 1)}
             results.append(result_row)
             now = datetime.now(timezone.utc).isoformat()
             with _db() as conn:
@@ -4720,6 +4830,9 @@ async def _run_paper_job(job_id: str):
             "elapsed_seconds": round(time.monotonic() - begun, 1),
             "model": model,
         }
+        artifact_path = _write_paper_artifact(job_id, str(row["title"] or ""), answer)
+        if artifact_path:
+            response["artifact_path"] = artifact_path
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute(
@@ -5397,7 +5510,7 @@ async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb
                                 entry["function"]["arguments"] = args
                         elif isinstance(cur, str):
                             entry["function"]["arguments"] = cur + args
-                for key in ("total_duration", "load_duration", "prompt_eval_count", "eval_count", "done"):
+                for key in ("total_duration", "load_duration", "prompt_eval_count", "eval_count", "done", "done_reason"):
                     if key in chunk:
                         stats[key] = chunk[key]
             message = {"role": "assistant", "content": "".join(content_parts)}

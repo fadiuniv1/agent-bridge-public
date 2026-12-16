@@ -24,6 +24,9 @@ logger = logging.getLogger("agent_bridge.hermes")
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 ACTIVE_STATUSES = {"queued", "running", "waiting_for_approval", "stopping"}
+# Hermes runs this Bridge process is watching. A Hermes run keeps the single
+# Ollama lane for its whole life, so other heavy work (paper jobs) waits.
+ACTIVE_RUNS: set = set()
 MAX_HISTORY_MESSAGES = 24
 MAX_HISTORY_CHARS = 20000
 _CONTENT_LIMIT = 6000
@@ -624,17 +627,21 @@ async def run_chat_job(
     run_id = str(created["run_id"])
     if on_run_created:
         on_run_created(run_id)
+    ACTIVE_RUNS.add(run_id)
     try:
-        return await _guarded_watch(client, run_id, emit, stop_requested)
-    except asyncio.CancelledError:
-        # Only an explicit stop should end the Hermes run. On Bridge shutdown the
-        # durable run must survive so startup recovery can reattach to it.
-        if stop_requested():
-            try:
-                asyncio.get_running_loop().create_task(client.stop(run_id))
-            except RuntimeError:
-                pass
-        raise
+        try:
+            return await _guarded_watch(client, run_id, emit, stop_requested)
+        except asyncio.CancelledError:
+            # Only an explicit stop should end the Hermes run. On Bridge shutdown the
+            # durable run must survive so startup recovery can reattach to it.
+            if stop_requested():
+                try:
+                    asyncio.get_running_loop().create_task(client.stop(run_id))
+                except RuntimeError:
+                    pass
+            raise
+    finally:
+        ACTIVE_RUNS.discard(run_id)
 
 
 async def resume_chat_job(
@@ -643,4 +650,8 @@ async def resume_chat_job(
 ) -> Dict[str, Any]:
     """Reattach to a run that was already created (restart recovery)."""
     client = HermesClient()
-    return await _guarded_watch(client, run_id, emit, stop_requested, last_seq, initial_tool_results)
+    ACTIVE_RUNS.add(run_id)
+    try:
+        return await _guarded_watch(client, run_id, emit, stop_requested, last_seq, initial_tool_results)
+    finally:
+        ACTIVE_RUNS.discard(run_id)

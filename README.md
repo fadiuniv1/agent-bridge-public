@@ -69,6 +69,10 @@ Copy `.env.example` values into your environment or service drop-in. Common sett
 - `HERMES_MODEL` - Hermes model name reported by `/api/agents` (default `gemma4-agent`)
 - `HERMES_API_KEY` - Hermes Bearer key, supplied through a root-owned mode-600 EnvironmentFile; never logged
 - `HERMES_RUN_TIMEOUT_SECONDS`, `HERMES_IDLE_TIMEOUT_SECONDS`, `HERMES_STOP_GRACE_SECONDS` - Hermes run limits
+- `PAPER_SECTION_NUM_CTX`, `PAPER_SECTION_NUM_PREDICT`, `PAPER_MAX_PASSES_PER_SECTION`, `PAPER_SECTION_TIMEOUT_SECONDS` - chunked long-answer limits
+- `PAPER_ARTIFACT_DIR` - where finished chunked answers are saved as Markdown (default `~/agent-workspace`)
+- `PAPER_MIN_FREE_BYTES`, `PAPER_MEMORY_POLL_SECONDS` - memory guard: a section waits while free RAM is below the floor
+- `MAX_OLLAMA_PARALLEL` - generations allowed at once; chunked sections and chat share this single lane
 
 Do not commit `.env` or API keys.
 
