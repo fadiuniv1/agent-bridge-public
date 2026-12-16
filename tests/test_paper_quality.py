@@ -223,6 +223,27 @@ class PaperQualityTests(unittest.IsolatedAsyncioTestCase):
         server.PAPER_MIN_FREE_BYTES = 0
         self.assertEqual(await self._wait(job_id, {"completed"}), "completed")
 
+    async def test_cancel_running_job_marks_cancelled(self):
+        FakeAsyncClient.responses = [("Slow content first.", "stop"), ("Slow content second.", "stop")]
+        FakeAsyncClient.delay = 0.5
+        job_id = await self._create("Persona.\n1. FIRST\n- a\n2. SECOND\n- b\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self._db() as conn:
+                row = conn.execute("SELECT status FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row and row["status"] == "running":
+                break
+            await asyncio.sleep(0.02)
+        response = await self.client.delete(f"/api/paper/jobs/{job_id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["cancelled"])
+        with self._db() as conn:
+            row = conn.execute("SELECT status,error FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+        self.assertEqual(row["status"], "cancelled", row["error"])
+        types = [event["event_type"] for event in await self._events(job_id)]
+        self.assertIn("cancelled", types)
+        self.assertNotIn(job_id, server.PAPER_CANCEL_REQUESTS)
+
     async def test_paper_passes_share_one_ollama_lane(self):
         tracker = TrackingSemaphore()
         with patch.object(server, "OLLAMA_INFERENCE_SEMAPHORE", tracker):

@@ -4844,11 +4844,20 @@ async def _run_paper_job(job_id: str):
                      {"sections": len(results), "chars": len(answer)})
     except asyncio.CancelledError:
         now = datetime.now(timezone.utc).isoformat()
-        with _db() as conn:
-            conn.execute("UPDATE paper_jobs SET status='interrupted',error=?,updated_at=? WHERE job_id=? AND status='running'",
-                         ("Bridge stopped while writing; finished sections are saved and will resume.", now, job_id))
-            conn.commit()
-        _paper_event(job_id, "interrupted", "Bridge stopped; finished chunks are saved.")
+        if job_id in PAPER_CANCEL_REQUESTS:
+            # A user cancel also cancels the runner task; that is not a restart.
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='cancelled',error=?,updated_at=?,completed_at=? "
+                             "WHERE job_id=? AND status IN ('queued','running')",
+                             ("Cancelled by client.", now, now, job_id))
+                conn.commit()
+            _paper_event(job_id, "cancelled", "Long answer cancelled.")
+        else:
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='interrupted',error=?,updated_at=? WHERE job_id=? AND status='running'",
+                             ("Bridge stopped while writing; finished sections are saved and will resume.", now, job_id))
+                conn.commit()
+            _paper_event(job_id, "interrupted", "Bridge stopped; finished chunks are saved.")
         raise
     except Exception as exc:
         now = datetime.now(timezone.utc).isoformat()
