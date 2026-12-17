@@ -6752,15 +6752,20 @@ def _chat_request_event(request_id: str, event_type: str, message: str, data: Op
         try:
             with _db() as conn:
                 row = conn.execute(
-                    "SELECT status,model,backend,started_at,completed_at,error FROM chat_requests WHERE request_id=?",
+                    "SELECT status,backend,started_at,completed_at,error,payload_json FROM chat_requests WHERE request_id=?",
                     (request_id,)).fetchone()
             if row:
-                record.update({"status": row[0], "model": row[1], "backend": row[2],
-                               "started_at": row[3], "completed_at": row[4],
-                               "error": (str(row[5])[:300] if row[5] else None)})
-                if row[3] and row[4]:
+                model = ""
+                try:
+                    model = str(json.loads(row[5] or "{}").get("model") or "")
+                except Exception:
+                    pass
+                record.update({"status": row[0], "backend": row[1], "model": model,
+                               "started_at": row[2], "completed_at": row[3],
+                               "error": (str(row[4])[:300] if row[4] else None)})
+                if row[2] and row[3]:
                     try:
-                        record["ms"] = int((_parse_timestamp(row[4]) - _parse_timestamp(row[3])) * 1000)
+                        record["ms"] = int((_parse_timestamp(row[3]) - _parse_timestamp(row[2])) * 1000)
                     except Exception:
                         pass
         except Exception:
