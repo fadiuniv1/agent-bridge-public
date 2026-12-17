@@ -57,6 +57,8 @@ load_dotenv(os.path.expanduser("~/.agent-bridge/agent-bridge.env"))
 
 LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_LOG_FILE", "~/agent-bridge/agent_bridge.log"))
 DB_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_DB_FILE", "~/agent-bridge/sessions.db"))
+EVENT_LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_EVENT_LOG", "~/agent-bridge/events.jsonl"))
+EVENT_LOG_MAX_BYTES = 10 * 1024 * 1024
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 logging.basicConfig(
@@ -65,6 +67,36 @@ logging.basicConfig(
     handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler()]
 )
 logger = logging.getLogger("agent-bridge")
+
+
+def _event_log_append(record):
+    """Append one JSONL event record (size-capped x3). Never raises."""
+    try:
+        os.makedirs(os.path.dirname(EVENT_LOG_FILE), exist_ok=True)
+        try:
+            if os.path.getsize(EVENT_LOG_FILE) > EVENT_LOG_MAX_BYTES:
+                for i in (2, 1):
+                    old = EVENT_LOG_FILE + "." + str(i)
+                    if os.path.exists(old):
+                        os.replace(old, EVENT_LOG_FILE + "." + str(i + 1))
+                os.replace(EVENT_LOG_FILE, EVENT_LOG_FILE + ".1")
+        except OSError:
+            pass
+        with open(EVENT_LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _mem_available_bytes():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        return None
+    return None
 
 _URL_RE = re.compile(r"https?://[^\s\"']+")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
@@ -6712,6 +6744,30 @@ def _chat_request_event(request_id: str, event_type: str, message: str, data: Op
         )
         conn.commit()
     logger.info("Chat job %s | %s | %s", request_id, event_type, message[:240])
+    if event_type in ("started", "completed", "failed", "cancelled", "interrupted"):
+        record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "request_id": request_id, "event": event_type,
+                  "message": _redact_task_text(message)[:300],
+                  "ram_available": _mem_available_bytes()}
+        try:
+            with _db() as conn:
+                row = conn.execute(
+                    "SELECT status,model,backend,started_at,completed_at,error FROM chat_requests WHERE request_id=?",
+                    (request_id,)).fetchone()
+            if row:
+                record.update({"status": row[0], "model": row[1], "backend": row[2],
+                               "started_at": row[3], "completed_at": row[4],
+                               "error": (str(row[5])[:300] if row[5] else None)})
+                if row[3] and row[4]:
+                    try:
+                        record["ms"] = int((_parse_timestamp(row[4]) - _parse_timestamp(row[3])) * 1000)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if isinstance(data, dict) and data.get("done_reason"):
+            record["done_reason"] = str(data.get("done_reason"))[:40]
+        _event_log_append(record)
 
 
 def _emit_hermes_event(request_id: str, event_type: str, message: str, data: Optional[dict] = None, seq: Optional[int] = None):
