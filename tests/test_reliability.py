@@ -920,6 +920,31 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertEqual(destination.read_text(encoding="utf-8"), "y")
 
 
+    async def test_chat_job_with_model_error_is_persisted_as_failed(self):
+        failure = ("Ollama returned status 500: {\"error\":"
+                   "\"Jinja Exception: System message must be at the beginning.\"}")
+        payload = {
+            "session_id": "s-model-error",
+            "message": {"role": "assistant", "content": failure},
+            "assistant_text": failure,
+            "error": failure,
+            "software_tasks": [],
+        }
+        with patch.object(server, "agent_chat", new=AsyncMock(return_value=payload)):
+            response = await self.post(
+                "/api/chat/jobs",
+                json={"session_id": "s-model-error", "prompt": "Say hi"},
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        status = await self._wait_for_status(body["status_url"], TERMINAL_CHAT_STATUSES)
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("Ollama returned status 500", status["error"] or "")
+        events = await self.get(body["events_url"])
+        event_types = {e["event_type"] for e in events.json()["events"]}
+        self.assertIn("failed", event_types)
+        self.assertNotIn("completed", event_types)
+
 class TimestampParsingTests(unittest.TestCase):
     def test_parse_timestamp_mixed_formats(self):
         expected = datetime(2026, 11, 20, 19, 0, 0, tzinfo=timezone.utc).timestamp()

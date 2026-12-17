@@ -7229,14 +7229,17 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         )
         child_tasks = result.get("software_tasks") or []
         task_id = child_tasks[0].get("task_id", "") if child_tasks and isinstance(child_tasks[0], dict) else ""
-        status = "delegated" if task_id else "completed"
+        error_text = str(result.get("error") or "")[:2000]
+        status = "delegated" if task_id else ("failed" if error_text else "completed")
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status=?,response_json=?,task_id=?,error=?,updated_at=?,completed_at=? WHERE request_id=?",
-                         (status, json.dumps(result, ensure_ascii=False, default=str), task_id, str(result.get("error") or "")[:2000], now, now, request_id))
+                         (status, json.dumps(result, ensure_ascii=False, default=str), task_id, error_text, now, now, request_id))
             conn.commit()
         if task_id:
             _chat_request_event(request_id, "delegated", "Chat request delegated to a durable software task.", {"task_id": task_id})
+        elif status == "failed":
+            _chat_request_event(request_id, "failed", "Background chat request ended with an error.", {"error": error_text[:300]})
         else:
             _chat_request_event(request_id, "completed", "Background chat request completed.", {"execution_status": result.get("execution_status")})
     except asyncio.CancelledError:
