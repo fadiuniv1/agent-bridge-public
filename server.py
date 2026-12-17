@@ -6041,7 +6041,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         }
         if idempotency_key and chat_idempotency_fingerprint:
             with _db() as conn:
-                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, error=NULL, updated_at=? WHERE idempotency_key=?",
+                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, error='', updated_at=? WHERE idempotency_key=?",
                              (json.dumps(_chat_result, ensure_ascii=False, default=str), datetime.now(timezone.utc).isoformat(), idempotency_key))
         return _chat_result
 
