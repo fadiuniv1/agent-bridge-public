@@ -9285,6 +9285,15 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
         raise HTTPException(status_code=409, detail="The last tool operation may have been interrupted. Inspect the task workspace and events, then resume with a short reconciliation note.")
     if req.message.strip():
         _task_event(task_id, "client_input", req.message.strip(), {"detail": req.message.strip()})
+        checkpoint = task.get("checkpoint") or {}
+        # A reconciliation note authorizes a genuinely new attempt. Drop stale
+        # duplicate-read suppression and no-progress counters so the model can
+        # use the supplied direction instead of being stalled on its first call.
+        checkpoint["read_cache"] = {}
+        checkpoint["read_only_streak"] = 0
+        checkpoint["check_streak"] = 0
+        checkpoint["auto_continues"] = 0
+        _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str))
     if interrupted_job:
         _task_event(task_id, "recovery_notice", "Previous command ended before task recovery; inspect current files and command output before deciding whether to rerun it.", {"job_id": active_job["job_id"], "job_status": active_job["status"]})
     elif recovery_needed:

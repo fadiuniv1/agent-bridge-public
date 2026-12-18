@@ -679,6 +679,28 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
             resumed = await self.post(f"/api/tasks/{task_id}/resume", json={"message": ""})
             self.assertEqual(resumed.status_code, 200)
 
+    async def test_resume_clears_repeated_read_guard_when_reconciled(self):
+        with patch.object(server, "_run_software_task", new=AsyncMock()):
+            first = await self.post("/api/tasks", json=self._task_body(self.workspace), headers={"Idempotency-Key": "task-read-loop-resume"})
+            task_id = first.json()["task"]["task_id"]
+            signature = "repeated-read-signature"
+            with self._db() as conn:
+                conn.execute(
+                    "UPDATE software_tasks SET status='paused',phase='stalled',error='Repeated read',checkpoint_json=? WHERE task_id=?",
+                    (json.dumps({"read_cache": {signature: {"uses": 2, "result": "old state"}}, "read_only_streak": 4, "check_streak": 4}), task_id),
+                )
+                conn.commit()
+            server.SOFTWARE_TASK_RUNNERS.pop(task_id, None)
+            response = await self.post(
+                f"/api/tasks/{task_id}/resume",
+                json={"message": "Use saved inspection output; proceed with the next implementation action."},
+            )
+        self.assertEqual(response.status_code, 200)
+        checkpoint = server._task_row(task_id)["checkpoint"]
+        self.assertEqual(checkpoint["read_cache"], {})
+        self.assertEqual(checkpoint["read_only_streak"], 0)
+        self.assertEqual(checkpoint["check_streak"], 0)
+
     async def test_software_task_checkpoint_and_heartbeat_persist(self):
         def read_file_response():
             return _FakeOllamaResponse(tool_calls=[{"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}])
