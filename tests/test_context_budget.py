@@ -9,9 +9,15 @@ class ContextBudgetTests(unittest.TestCase):
     def test_effective_context_is_smaller_for_large_local_models(self):
         small = server._effective_num_ctx("qwen3.5:4b")
         wizard = server._effective_num_ctx("hf.co/TheBloke/Wizard-Vicuna-7B-Uncensored-GGUF:Q4_K_M")
+        gemma4 = server._effective_num_ctx("gemma4-agent:latest")
         self.assertLessEqual(wizard, 2048)
         self.assertLessEqual(small, 8192)
+        self.assertLessEqual(gemma4, 3072)
         self.assertLess(wizard, small)
+        with mock.patch.dict(server.TAGS_CACHE, {"value": {"models": [
+            {"name": "custom-agent:latest", "details": {"parameter_size": "7.5B"}}
+        ]}}):
+            self.assertLessEqual(server._effective_num_ctx("custom-agent:latest"), 3072)
 
     def test_completion_only_model_is_marked_tool_incapable(self):
         self.assertFalse(

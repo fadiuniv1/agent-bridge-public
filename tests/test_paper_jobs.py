@@ -185,6 +185,17 @@ class PaperJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled.json()["status"], "completed")
         self.assertNotIn(job_id, server.PAPER_CANCEL_REQUESTS)
 
+    async def test_completed_paper_job_records_session_history(self):
+        prompt = "Persona.\n1. ONLY\n- a\n"
+        FakeAsyncClient.texts = ["Only answer is complete."]
+        with patch.object(server, "PAPER_ARTIFACT_DIR", self._temp.name):
+            response = await self.client.post("/api/paper/jobs", json={"session_id": "paper-hist-s", "prompt": prompt})
+            job_id = response.json()["job_id"]
+            self.assertEqual(await self._wait(job_id, {"completed"}), "completed")
+        hist = server.get_session_history("paper-hist-s")
+        self.assertGreaterEqual(len(hist), 2)
+        self.assertTrue(any("Saved on the PC:" in m.get("content", "") for m in hist))
+
     async def test_idempotency_reuses_same_job(self):
         prompt = "Persona.\n1. ONLY\n- a\n"
         FakeAsyncClient.texts = ["Only answer is complete."]

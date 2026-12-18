@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 
-def _claims_work_without_tools(text: str, tool_results: list) -> bool:
+def _claims_work_without_tools(text: str, tool_results: list, user_prompt: str = "") -> bool:
     """Detect the model narrating success when no change tool actually ran."""
     if tool_results:
         return False
@@ -16,6 +16,10 @@ def _claims_work_without_tools(text: str, tool_results: list) -> bool:
         return True
     if re.search(r"(?m)^\s*-\s*`?(?:write_file|read_file|list_files|run_command|transfer_file|delete_file)\s*\(", t):
         return True
+    user_mentions_saved = bool(re.search(r"(?<![a-z0-9])saved\s+(?:on\s+the\s+pc|at)\b", str(user_prompt or ""), re.I))
+    claims_other_mutation = bool(re.search(r"\b(?:created|wrote|written|updated|added|generated)\b", t))
+    if user_mentions_saved and not claims_other_mutation:
+        return False
     patterns = (
         r"successfully\s+(?:created|wrote|written|saved|updated|added|generated)",
         r"has\s+been\s+(?:created|written|saved|updated|added|generated)",

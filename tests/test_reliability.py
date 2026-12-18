@@ -2272,3 +2272,102 @@ class DeleteSecurityTests(IsolatedDatabaseTestCase):
 
         self.assertEqual(response.status_code, 409, response.text)
         run_root.assert_not_called()
+
+
+class AgentContinuationAndPathToolsTests(IsolatedDatabaseTestCase):
+    def test_start_doing_it_is_action_and_continuation(self):
+        for prompt in ("start doing it", "do this", "execute this", "run it", "continue doing it"):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(server._requires_pc_action(prompt))
+                self.assertTrue(server._is_action_continuation(prompt))
+
+    def test_direct_mode_selects_read_tools_for_pc_path(self):
+        tools = server._select_tools_impl(
+            "this _Saved on the PC: /home/snow/agent-workspace/paper-you-are-operating-as-a-persistent-chunk--d4abdb61.md_",
+            "direct",
+        )
+        names = [t["function"]["name"] for t in tools]
+        self.assertIn("read_file", names)
+        self.assertIn("list_files", names)
+
+    def test_claims_work_ignores_echoed_user_saved_path(self):
+        user_prompt = "this _Saved on the PC: /home/snow/agent-workspace/paper-abc.md_"
+        reply = "The file `/home/snow/agent-workspace/paper-abc.md` has been saved on your PC. What would you like me to do with it?"
+        self.assertFalse(server._claims_work_without_tools(reply, [], user_prompt))
+        self.assertTrue(server._claims_work_without_tools("Successfully created /home/snow/out.txt.", [], user_prompt))
+
+    async def test_path_followup_after_start_doing_it_gets_tools_and_action_prompt(self):
+        sid = "followup-path-session"
+        server.reset_session_data(sid)
+        with server._db() as conn:
+            conn.execute(
+                "INSERT INTO session_turns(session_id,request_id,user_intent,tool_summary,answer,succeeded,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sid, "r0", "start doing it", "", "Please specify what you would like me to start doing.", 0, self._now()),
+            )
+            conn.commit()
+        payloads = []
+
+        async def fake_ollama(client, url, payload):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                return type("R", (), {
+                    "status_code": 200,
+                    "text": "{}",
+                    "json": lambda self: {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "/tmp/a.txt", "content": "ok"}}}],
+                        }
+                    },
+                })()
+            return type("R", (), {
+                "status_code": 200,
+                "text": "{}",
+                "json": lambda self: {"message": {"role": "assistant", "content": "Wrote /tmp/a.txt."}},
+            })()
+
+        req = server.ChatReq(
+            session_id=sid,
+            model="gemma4-agent:latest",
+            tool_mode="direct",
+            prompt="this _Saved on the PC: /home/snow/agent-workspace/p.md_",
+        )
+        with patch.object(server, "_available_ollama_model_names", return_value=["gemma4-agent:latest"]), \
+             patch.object(server, "_post_ollama_with_retry", side_effect=fake_ollama), \
+             patch.object(server, "write_file", return_value="Wrote 2 bytes to /tmp/a.txt"):
+            result = await server.agent_chat(req, idempotency_key=None)
+
+        self.assertGreaterEqual(len(payloads), 1)
+        tool_names = [t["function"]["name"] for t in payloads[0]["tools"]]
+        self.assertIn("read_file", tool_names)
+        self.assertIn("write_file", tool_names)
+        self.assertNotIn("Do not call tools for chat questions", payloads[0]["messages"][0]["content"])
+        self.assertEqual(result["execution_status"], "tools_invoked")
+
+    async def test_direct_mode_with_pc_path_does_not_forbid_tools(self):
+        sid = "direct-path-only"
+        server.reset_session_data(sid)
+        payloads = []
+
+        async def fake_ollama(client, url, payload):
+            payloads.append(payload)
+            return type("R", (), {
+                "status_code": 200,
+                "text": "{}",
+                "json": lambda self: {"message": {"role": "assistant", "content": "It is a markdown note."}},
+            })()
+
+        req = server.ChatReq(
+            session_id=sid,
+            model="gemma4-agent:latest",
+            tool_mode="direct",
+            prompt="what is in /home/snow/agent-workspace/p.md?",
+        )
+        with patch.object(server, "_available_ollama_model_names", return_value=["gemma4-agent:latest"]), \
+             patch.object(server, "_post_ollama_with_retry", side_effect=fake_ollama):
+            await server.agent_chat(req, idempotency_key=None)
+
+        tool_names = [t["function"]["name"] for t in payloads[0]["tools"]]
+        self.assertIn("read_file", tool_names)
+        self.assertNotIn("Do not call tools for chat questions", payloads[0]["messages"][0]["content"])

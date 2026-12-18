@@ -3070,6 +3070,15 @@ def _compact_tools(tools: list) -> list:
     return compacted
 
 
+_PC_PATH_RE = re.compile(
+    r"(?:^|[\s`'\"(_:])(?:/(?:home|tmp|etc|var|opt|usr|srv|root|mnt|media)/|~/|[A-Za-z]:/)[A-Za-z0-9_.\-/~]+"
+)
+
+
+def _has_pc_path(prompt: str) -> bool:
+    return bool(_PC_PATH_RE.search(str(prompt or "").replace("\\", "/")))
+
+
 def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     """Send only relevant schemas to Ollama to reduce prompt evaluation time."""
     if mode == "full":
@@ -3082,7 +3091,7 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         if not _requires_pc_action(prompt):
             text = prompt.lower()
             selected = []
-            if any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
+            if _has_pc_path(prompt) or any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
                 selected = ["read_file", "list_files", "get_system_status", "network_diagnostics"]
             if any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
                 selected += ["web_search", "research"]
@@ -3358,13 +3367,29 @@ UPLOAD_DIR_NAME = "uploads"
 
 
 def _model_size_billions(model: str) -> float:
-    match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", str(model or "").lower())
-    if not match:
-        return 0.0
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return 0.0
+    name = str(model or "").strip().lower()
+    match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", name)
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            pass
+    cached = TAGS_CACHE.get("value") if isinstance(TAGS_CACHE, dict) else None
+    for item in (cached or {}).get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        item_name = str(item.get("name") or item.get("model") or "").strip().lower()
+        if item_name == name or (":" not in name and item_name.split(":", 1)[0] == name):
+            param = str((item.get("details") or {}).get("parameter_size") or "").strip().lower()
+            m_param = re.search(r"(\d+(?:\.\d+)?)\s*b", param)
+            if m_param:
+                try:
+                    return float(m_param.group(1))
+                except ValueError:
+                    pass
+    if re.search(r"\bgemma4(?:-agent|:e4b)\b", name):
+        return 7.5
+    return 0.0
 
 
 def _effective_num_ctx(model: str) -> int:
@@ -4865,6 +4890,25 @@ async def _run_paper_job(job_id: str):
         artifact_path = _write_paper_artifact(job_id, str(row["title"] or ""), answer)
         if artifact_path:
             response["artifact_path"] = artifact_path
+        session_id = str(row["session_id"] or "").strip()
+        if session_id and answer:
+            orig_prompt = str(row["original_prompt"] or "")
+            save_message_to_db(session_id, "user", _clip_history_message(orig_prompt, HISTORY_USER_MESSAGE_CAP))
+            saved_note = f"\n\nSaved on the PC: {artifact_path}" if artifact_path else ""
+            assistant_hist = _clip_history_message(
+                answer, max(400, HISTORY_ASSISTANT_MESSAGE_CAP - len(saved_note))
+            ) + saved_note
+            save_message_to_db(session_id, "assistant", assistant_hist)
+            _update_session_state(
+                session_id,
+                orig_prompt,
+                {
+                    "assistant_text": (f"Saved on the PC: {artifact_path}\n" if artifact_path else "") + answer[:400],
+                    "execution_status": "not_needed",
+                    "tool_results": [],
+                },
+                request_id=job_id,
+            )
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute(
@@ -5061,7 +5105,13 @@ def add_agent_note(req: AgentNoteReq):
 
 def _requires_pc_action(prompt: str) -> bool:
     text = prompt.strip().lower()
-    if re.match(r"^(start|continue|finish)\s+(building|creating|making|implementing|coding)\b|^(build|create|make|finish)\s+it\b|^go ahead\b|^do it\b", text):
+    if re.match(
+        r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working|doing|executing|running)\b"
+        r"|^(build|create|make|finish|do|execute|run|implement)\s+(it|this|that)\b"
+        r"|^start\s+(it|this|now)\b|^go ahead\b"
+        r"|^(follow|execute|run|do)\s+(the\s+)?(file|instructions|steps|plan|script)\b",
+        text,
+    ):
         return True
     if re.match(r"^(how|what|why|when|where|who|explain|suggest|recommend|plan)\b", text):
         return False
@@ -5298,7 +5348,12 @@ def _chat_turn_budget(action_context: str) -> int:
 
 def _is_action_continuation(prompt: str) -> bool:
     text = prompt.strip().lower()
-    if re.match(r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working)\b|^(build|create|make|finish)\s+it\b|^go ahead\b|^do it\b", text):
+    if re.match(
+        r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working|doing|executing|running)\b"
+        r"|^(build|create|make|finish|do|execute|run|implement)\s+(it|this|that)\b"
+        r"|^start\s+(it|this|now)\b|^go ahead\b",
+        text,
+    ):
         return True
     # Short follow-ups referring to earlier work inherit the prior action intent.
     if re.match(r"^(write|create|make|add|finish|do|generate|put)\s+(the\s+)?(others?|them|rest|remaining|other\s+files?|missing\s+files?|files?)\b", text):
@@ -5678,10 +5733,18 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             " Continue the SAME task in the existing workspace using the files listed above. "
             "Do not create a duplicate project or a second website; edit the existing files."
         )
-    elif _is_action_continuation(user_prompt):
+    elif _is_action_continuation(user_prompt) or (
+        _has_pc_path(user_prompt) and re.match(r"^(?:this|that|it|here)\b", user_prompt.strip().lower())
+    ):
         prior_user_prompts = [str(item.get("content", "")) for item in history if item.get("role") == "user"]
         prior_intent = next((item for item in reversed(prior_user_prompts)
                              if not _is_action_continuation(item) and _requires_pc_action(item)), "")
+        if not prior_intent and _is_action_continuation(user_prompt):
+            prior_intent = next((item for item in reversed(prior_user_prompts)
+                                 if not _is_action_continuation(item) and len(item.strip()) > 30), "")
+        if not prior_intent and _has_pc_path(user_prompt):
+            prior_intent = next((item for item in reversed(prior_user_prompts)
+                                 if _is_action_continuation(item) or _requires_pc_action(item)), "")
         if prior_intent:
             action_context = prior_intent + "\n" + user_prompt
     with _db() as conn:
@@ -5731,10 +5794,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         request_tools = []
     if (req.tool_mode == "direct" and not action_required
             and not _is_website_build_request(action_context)):
-        system_prompt = (
-            "You are a concise assistant for the user's Ubuntu PC. Answer the user's "
-            "question briefly and accurately. Do not call tools for chat questions."
-        )
+        if request_tools:
+            system_prompt = (
+                "You are a concise assistant for the user's Ubuntu PC. "
+                "Use the provided tools when the user asks about or references PC files, "
+                "directories, system status, or web research; otherwise answer briefly."
+            )
+        else:
+            system_prompt = (
+                "You are a concise assistant for the user's Ubuntu PC. Answer the user's "
+                "question briefly and accurately. Do not call tools for chat questions."
+            )
     action_retry_used = False
     mutation_recovery_turns = 0
     cloud_fallback_used = False
@@ -6266,7 +6336,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         else "tools_invoked" if actions_taken
                         else "not_needed"
                     )
-                    if execution_status == "not_needed" and _claims_work_without_tools(final_content, tool_results):
+                    if execution_status == "not_needed" and _claims_work_without_tools(final_content, tool_results, user_prompt):
                         execution_status = "not_executed"
                     if execution_status == "not_executed":
                         notice = _localize_final_answer(
@@ -6444,7 +6514,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         else "tools_invoked" if actions_taken
         else "not_needed"
     )
-    if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results):
+    if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results, user_prompt):
         execution_status = "not_executed"
     explicit_tool_request = _is_explicit_tool_request(action_context or "")
     grounded_by_tool = bool(tool_results)
