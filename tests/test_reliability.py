@@ -1342,6 +1342,71 @@ class FastWebsiteRoutingTests(unittest.TestCase):
                + "Add a polished responsive interface and useful sample data. " * 20)
         self.assertTrue(server._should_predelegate_website(big))
 
+    def test_long_horizon_benchmark_is_predelegated_with_week_budget(self):
+        prompt = (
+            "Persistent chunk-resumable agent inside /home/agent-eval. Build a benchmark suite "
+            "across local Ollama models. Phase 1 inventory models and write suite.json. "
+            "Phase 2 create runner.py and record results.jsonl. Phase 3 run evaluations and "
+            "write summary.csv and MODEL_EVAL.md. Phase 4 update AGENT_STATE.md and "
+            "FINAL_REPORT.md. Work across multiple days and persist CHUNK_HANDOFF state. "
+            "Verify every generated artifact, record failures, resume after each checkpoint, "
+            "aggregate measurements, and produce a final ranked recommendation report."
+        )
+        self.assertTrue(server._is_long_horizon_request(prompt))
+        self.assertTrue(server._should_predelegate_long_task(prompt))
+        args = server._auto_queue_task_args(prompt, "req-long")
+        self.assertEqual(args["max_seconds"], min(604800, server.SOFTWARE_TASK_MAX_SECONDS))
+        self.assertIn("long multi-phase task", args["objective"])
+
+    def test_named_prompt_paths_ignore_prose_and_urls(self):
+        prompt = "Check mixed-script/RTL, tool/JSON, coding/debugging, and query /api/tags."
+        self.assertEqual(server._named_prompt_paths(prompt), [])
+
+    def test_named_prompt_paths_keep_workspace_and_drop_file_leaf(self):
+        prompt = "Write /home/agent-eval/artifacts/summary.csv and /home/agent-eval/AGENT_STATE.md."
+        paths = server._named_prompt_paths(prompt)
+        self.assertIn("/home/agent-eval/artifacts", paths)
+        self.assertIn("/home/agent-eval", paths)
+
+    def test_auto_queue_tracks_bare_benchmark_deliverable_names(self):
+        prompt = (
+            "Create MODEL_EVAL.md, results.jsonl, summary.csv, suite.json, runner.py, "
+            "AGENT_STATE.md, and FINAL_REPORT.md in /home/agent-eval."
+        )
+        workspace = "/home/agent-eval"
+        files = server._auto_queue_files(prompt, workspace)
+        for name in ("MODEL_EVAL.md", "results.jsonl", "summary.csv", "suite.json",
+                     "runner.py", "AGENT_STATE.md", "FINAL_REPORT.md"):
+            self.assertIn(os.path.join(workspace, name), files)
+
+    def test_small_context_task_prompt_preserves_all_deliverables(self):
+        deliverables = (
+            "MODEL_EVAL.md results.jsonl summary.csv suite.json runner.py "
+            "AGENT_STATE.md FINAL_REPORT.md"
+        )
+        objective = (
+            "Build a benchmark suite in /home/agent-eval. "
+            + "Run multiple models and persist all phase state. " * 140
+            + f"Create these required deliverables: {deliverables}. "
+            + "Persist CHUNK_HANDOFF and report BLOCKED if Ollama is unavailable."
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            task = {
+                "task_id": "t-context", "objective": objective, "workspace": workspace,
+                "worktree_path": None, "acceptance_criteria": [], "verify_commands": [],
+                "plan": ["Implement benchmark"], "agent_role": "auto", "steps_used": 1,
+                "max_steps": 240, "phase": "implementation", "checkpoint": {},
+            }
+            with patch.object(server, "_task_recent_events", return_value=[]), \
+                    patch.object(server, "_task_files_status", return_value=([], [])):
+                prompt = server._task_prompt(task, prompt_chars=1800)
+            tools = server._fit_tools_to_context(
+                server._task_tool_schemas(False), "gemma4-agent:latest", "system", [])
+            fitted = server._fit_task_prompt(prompt, "gemma4-agent:latest", "system", tools)
+        for name in deliverables.split():
+            self.assertIn(name, fitted)
+        self.assertIn("TASK_OBJECTIVE.md", fitted)
+
     def test_auto_queue_task_args_verify_running_app(self):
         with tempfile.TemporaryDirectory() as home:
             desktop = os.path.join(home, "Desktop")

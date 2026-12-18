@@ -184,6 +184,11 @@ async def request_body_size_limit(request: Request, call_next):
     return await call_next(request)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
+# Base URL and host:port derived from OLLAMA_URL. On this host Ollama listens
+# only on the Tailscale address, so child shell commands need OLLAMA_HOST and
+# the model must be told the real API base instead of localhost.
+OLLAMA_API_BASE = OLLAMA_URL.rsplit("/api/", 1)[0].rstrip("/")
+OLLAMA_HOST_ENV = os.getenv("OLLAMA_HOST", "").strip() or (urlparse(OLLAMA_URL).netloc or "127.0.0.1:11434")
 PAPER_SECTION_TIMEOUT_SECONDS = float(os.getenv("PAPER_SECTION_TIMEOUT_SECONDS", "1800"))
 PAPER_MAX_PASSES_PER_SECTION = max(1, min(int(os.getenv("PAPER_MAX_PASSES_PER_SECTION", "3")), 6))
 PAPER_SECTION_NUM_PREDICT = max(128, int(os.getenv("PAPER_SECTION_NUM_PREDICT", "900")))
@@ -200,6 +205,10 @@ TAGS_MIN_REFRESH_SECONDS = max(60, int(os.getenv("TAGS_MIN_REFRESH_SECONDS", "60
 TAGS_CACHE = {"value": None, "expires_at": 0.0, "last_attempt_at": 0.0}
 TAGS_LOCK = threading.Lock()
 HOME_DIR = os.getenv("HOME_DIR", pa.home_dir())
+# Writable default workspace for long multi-step work. Root-owned folders
+# (for example /home/agent-eval) need elevated writes, so models are steered
+# here unless the user names another writable directory.
+DEFAULT_WORKSPACE = os.getenv("AGENT_DEFAULT_WORKSPACE", "").strip() or os.path.join(HOME_DIR, "agent-workspace")
 
 # Compact, factual host context injected into every chat system prompt (~30 tokens).
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -215,8 +224,10 @@ PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
 MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
 # Enabled after the 2026-11-29 A/B; set to 0 to keep every tool result in full.
 TOOL_RESULT_COMPACTION_ENABLED = _env_flag("TOOL_RESULT_COMPACTION_ENABLED", True)
-# Durable/autonomous software delegation is experimental (issue #5); opt-in only.
-DURABLE_DELEGATION_ENABLED = _env_flag("DURABLE_DELEGATION_ENABLED", False)
+# Durable/autonomous software delegation: enabled by default so long multi-step
+# work can be handed to a persisted task instead of burning inline chat turns.
+# Set DURABLE_DELEGATION_ENABLED=0 to disable model-initiated task creation.
+DURABLE_DELEGATION_ENABLED = _env_flag("DURABLE_DELEGATION_ENABLED", True)
 # Narrow website no-op fallback stays enabled by default (issue #4).
 WEBSITE_AUTOQUEUE_ENABLED = _env_flag("WEBSITE_AUTOQUEUE_ENABLED", True)
 
@@ -224,7 +235,27 @@ HOST_CONTEXT = (
     f"Host facts: {pa.SYSTEM}, user {os.path.basename(HOME_DIR)}, "
     f"package manager {pa.package_manager()}, service manager "
     f"{pa.platform_info()['service_manager']}, Python venv at {HOME_DIR}/agent-bridge/venv. "
+    f"Ollama API base: {OLLAMA_API_BASE} (use this URL; localhost:11434 is not listening, "
+    f"and OLLAMA_HOST={OLLAMA_HOST_ENV} is exported to shell commands). "
+    f"Writable workspace: {DEFAULT_WORKSPACE} (or a folder under {HOME_DIR}/Desktop; "
+    "root-owned folders such as /home/agent-eval need as_root=true with confirm=true). "
 )
+
+
+def _child_process_env(extra: Optional[dict] = None) -> dict:
+    """Environment for shell commands and jobs: expose the real Ollama endpoint.
+
+    Ollama listens on the Tailscale address only, so bare `ollama`/`curl
+    localhost:11434` calls from model-run commands fail with EXIT 7. Exporting
+    OLLAMA_HOST (and OLLAMA_CONTEXT_LENGTH) makes those commands reach the API.
+    """
+    env = os.environ.copy()
+    if OLLAMA_HOST_ENV:
+        env.setdefault("OLLAMA_HOST", OLLAMA_HOST_ENV)
+    env.setdefault("OLLAMA_CONTEXT_LENGTH", str(OLLAMA_NUM_CTX))
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items() if v is not None})
+    return env
 
 # Compact working-style guide (inspired by the MIT-licensed ponytail prompt, rewritten
 # for this bridge). Loaded only for action jobs so plain chat stays cheap.
@@ -333,19 +364,55 @@ MAX_COMMAND_CHARS = max(1000, int(os.getenv("MAX_COMMAND_CHARS", "20000")))
 MAX_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
 MAX_SOFTWARE_TASKS = max(1, min(int(os.getenv("MAX_SOFTWARE_TASKS", "1")), 4))
 MAX_SOFTWARE_TASK_QUEUE = max(0, min(int(os.getenv("MAX_SOFTWARE_TASK_QUEUE", "2")), 12))
-SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 1000))
-SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "43200")), 86400))
+# Week-scale limits: a single prompt may run for up to seven days and thousands
+# of model steps. Both remain overridable through the environment; the time
+# ceiling can never exceed one week.
+SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "1000")), 5000))
+SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "604800")), 604800))
 SOFTWARE_TASK_HISTORY_DAYS = max(1, int(os.getenv("SOFTWARE_TASK_HISTORY_DAYS", "30")))
 # Explicit resume extensions may grow a task beyond its creation cap up to this
 # total. A task created at the cap must still be extendable, in bounded steps.
-SOFTWARE_TASK_RESUME_MAX_STEPS = 1000
+SOFTWARE_TASK_RESUME_MAX_STEPS = max(
+    SOFTWARE_TASK_MAX_STEPS, min(int(os.getenv("SOFTWARE_TASK_RESUME_MAX_STEPS", "5000")), 20000))
+# Steps added by one automatic or explicit budget extension.
+SOFTWARE_TASK_RESUME_STEP_INCREMENT = max(
+    1, min(int(os.getenv("SOFTWARE_TASK_RESUME_STEP_INCREMENT", "240")), 2000))
+# Seconds added by one automatic time-budget extension (default 6 hours).
+SOFTWARE_TASK_RESUME_SECONDS_INCREMENT = max(
+    300, min(int(os.getenv("SOFTWARE_TASK_RESUME_SECONDS_INCREMENT", "21600")), 604800))
 # Stored event payloads keep whole write_file arguments: at 6000 chars the tail
 # of every larger file was silently lost, making exact recovery impossible.
-SOFTWARE_TASK_EVENT_CHARS = 32768
+SOFTWARE_TASK_EVENT_CHARS = max(6000, int(os.getenv("SOFTWARE_TASK_EVENT_CHARS", "32768")))
 # Tasks paused by resource pressure / budget checks stay resumable for this
 # long before the sweeper marks them interrupted (was 15 minutes, which ate
 # unattended long-running tasks overnight).
-SOFTWARE_TASK_PAUSE_GRACE_SECONDS = 21600
+SOFTWARE_TASK_PAUSE_GRACE_SECONDS = max(
+    900, int(os.getenv("SOFTWARE_TASK_PAUSE_GRACE_SECONDS", "21600")))
+# Long single commands and background jobs. The defaults stay small for chat
+# responsiveness; a long task can raise them through the environment.
+RUN_COMMAND_MAX_TIMEOUT_SECONDS = max(1, int(os.getenv("RUN_COMMAND_MAX_TIMEOUT_SECONDS", "600")))
+COMMAND_JOB_MAX_TIMEOUT_SECONDS = max(
+    RUN_COMMAND_MAX_TIMEOUT_SECONDS, int(os.getenv("COMMAND_JOB_MAX_TIMEOUT_SECONDS", "3600")))
+# Per-turn model step budgets for inline chat work. Defaults are the values the
+# small-model chat path was tuned around; raise them for long inline jobs.
+CHAT_TURN_BUDGET_WEBSITE = max(1, int(os.getenv("CHAT_TURN_BUDGET_WEBSITE", "16")))
+CHAT_TURN_BUDGET_ACTION = max(1, int(os.getenv("CHAT_TURN_BUDGET_ACTION", "10")))
+CHAT_TURN_BUDGET_CHAT = max(1, int(os.getenv("CHAT_TURN_BUDGET_CHAT", "6")))
+# Long-task mode keeps working inline for many more turns when it cannot be
+# delegated (for example a model without tool support).
+CHAT_TURN_BUDGET_LONG = max(1, int(os.getenv("CHAT_TURN_BUDGET_LONG", "60")))
+# Tool output kept in the conversation before truncation.
+TOOL_EXCERPT_CHARS = max(200, int(os.getenv("TOOL_EXCERPT_CHARS", "2000")))
+# Per-request Ollama generation timeout (seconds). Long local generations on a
+# slow CPU host can take far longer than the default 10 minutes.
+OLLAMA_REQUEST_TIMEOUT_SECONDS = max(
+    30.0, float(os.getenv("OLLAMA_REQUEST_TIMEOUT_SECONDS", "1800")))
+# Durable task objectives longer than this are also saved to a workspace file
+# and referenced in the per-step prompt so the model window stays bounded.
+SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS = max(
+    1000, int(os.getenv("SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS", "4200")))
+# How many sections the oversized-prompt digest may summarize before truncating.
+MAX_DIGEST_CHUNKS = max(1, min(int(os.getenv("MAX_DIGEST_CHUNKS", "32")), 512))
 SERVER_STARTED_MONOTONIC = time.monotonic()
 
 # --- Initialize SQLite Session DB ---
@@ -1078,6 +1145,23 @@ def _confirm_grounded(user_text: str, args: dict) -> bool:
     return False
 
 
+def _user_grounding_text(prompt: str, session_state: Optional[dict] = None) -> str:
+    """User-authored text usable to ground elevation decisions.
+
+    A short follow-up such as "go on" or "continue" carries no target of its
+    own; the session's durable goal (the user's earlier request, stored
+    verbatim and truncated) is still user-authored text, so it may ground a
+    confirmation that the earlier request implied. Model output, tool results,
+    and on-disk file lists are deliberately excluded: those are attacker- or
+    model-controlled and must never authorize elevation.
+    """
+    text = str(prompt or "")
+    goal = str((session_state or {}).get("goal") or "").strip()
+    if goal and goal.lower() not in text.lower():
+        return text + "\n" + goal
+    return text
+
+
 def _command_runs_sudo_script(command: str, cwd: str = "") -> bool:
     """True when the command executes a script file that itself calls sudo.
 
@@ -1552,7 +1636,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
                 return {"exit_code": None, "stdout": "", "stderr": policy_error, "timed_out": False, "requires_confirmation": True}
             digest = hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()[:16]
             logger.warning("PRIVILEGED shell allowlisted command digest=%s cwd=%s", digest, os.path.abspath(cwd) if cwd else HOME_DIR)
-        timeout_seconds = max(1, min(int(timeout_seconds), 600))
+        timeout_seconds = max(1, min(int(timeout_seconds), RUN_COMMAND_MAX_TIMEOUT_SECONDS))
         working_dir = expand_path(cwd) if cwd else HOME_DIR
         if not os.path.isdir(working_dir):
             return {"exit_code": None, "stdout": "", "stderr": f"Working directory does not exist: {working_dir}", "timed_out": False}
@@ -1565,7 +1649,7 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
                 command = "sudo -n -- " + shlex.join(shlex.split(command))
         proc = subprocess.Popen(
             command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, **pa.shell_popen_kwargs(),
+            text=True, env=_child_process_env(), **pa.shell_popen_kwargs(),
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
@@ -1699,6 +1783,7 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
             cwd=working_dir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_child_process_env(),
             **pa.shell_popen_kwargs(),
         )
         JOB_PROCESSES[job_id] = proc
@@ -1708,7 +1793,7 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
             asyncio.create_task(_drain_job_stream(proc.stderr, job_id, "stderr", buffers, flush_state)),
         ]
         try:
-            exit_code = await asyncio.wait_for(proc.wait(), timeout=max(1, min(timeout_seconds, 3600)))
+            exit_code = await asyncio.wait_for(proc.wait(), timeout=max(1, min(timeout_seconds, COMMAND_JOB_MAX_TIMEOUT_SECONDS)))
             status = "completed" if exit_code == 0 else "failed"
         except asyncio.TimeoutError:
             status = "timed_out"
@@ -1765,7 +1850,7 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
     if as_root:
         logger.warning("PRIVILEGED command job kind=%s cwd=%s digest=%s", kind, cwd or HOME_DIR, request_hash[:16])
     job_id = str(uuid.uuid4())
-    timeout_seconds = max(1, min(int(timeout_seconds), 3600))
+    timeout_seconds = max(1, min(int(timeout_seconds), COMMAND_JOB_MAX_TIMEOUT_SECONDS))
     if as_root and not pa.is_root():
         if pa.IS_WINDOWS:
             command = pa.wrap_privileged_shell(command)
@@ -1839,7 +1924,7 @@ async def startup_ollama_http_client():
     global OLLAMA_HTTP_CLIENT
     if OLLAMA_HTTP_CLIENT is None:
         OLLAMA_HTTP_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(600.0, connect=10.0),
+            timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0),
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         )
 
@@ -1854,7 +1939,7 @@ async def ollama_http_client():
     if OLLAMA_HTTP_CLIENT is not None:
         yield OLLAMA_HTTP_CLIENT
     else:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0)) as client:
             yield client
 
 
@@ -2673,7 +2758,7 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Optional working directory"},
-                "timeout_seconds": {"type": "integer", "description": "Optional timeout from 1 to 600 seconds"},
+                "timeout_seconds": {"type": "integer", "description": f"Optional timeout from 1 to {RUN_COMMAND_MAX_TIMEOUT_SECONDS} seconds"},
                 "as_root": {"type": "boolean", "description": "Request a safe allowlisted administrative command through sudo -n; arbitrary root shells are blocked."}
             }, "required": ["command"]}
         }
@@ -2743,7 +2828,7 @@ TOOLS = [
             "description": "Start a long command as a cancellable persisted job; return its job_id immediately. Optional idempotency_key deduplicates retries. Root commands must be safe-allowlisted; use dedicated admin tools for other operations.",
             "parameters": {"type": "object", "properties": {
                 "command": {"type": "string"}, "cwd": {"type": "string"},
-                "timeout_seconds": {"type": "integer", "description": "Maximum 3600 seconds"},
+                "timeout_seconds": {"type": "integer", "description": f"Maximum {COMMAND_JOB_MAX_TIMEOUT_SECONDS} seconds"},
                 "as_root": {"type": "boolean"}, "idempotency_key": {"type": "string", "maxLength": 160}
             }, "required": ["command"]}
         }
@@ -2752,7 +2837,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "start_software_task",
-            "description": "Experimental: queue durable multi-step software work that may take minutes or hours. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder. Prefer inline chat/direct tools for small or uncertain changes.",
+            "description": "Queue durable multi-step software work that may take hours or days. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder. Use this for long or multi-step work instead of trying to finish it in one reply.",
             "parameters": {"type": "object", "properties": {
                 "objective": {"type": "string", "description": "Complete implementation request, including the requested deliverable and destination"},
                 "workspace": {"type": "string", "description": "Existing project/workspace directory, e.g. ~/Desktop"},
@@ -2761,8 +2846,8 @@ TOOLS = [
                 "model": {"type": "string"},
                 "agent_role": {"type": "string", "enum": ["auto", "system_administrator", "software_developer", "debugging_specialist", "research_specialist", "file_management_specialist", "diagnostics_specialist"]},
                 "use_worktree": {"type": "boolean"},
-                "max_steps": {"type": "integer", "minimum": 4, "maximum": 120},
-                "max_seconds": {"type": "integer", "minimum": 300, "maximum": 86400}
+                "max_steps": {"type": "integer", "minimum": 4, "maximum": SOFTWARE_TASK_MAX_STEPS},
+                "max_seconds": {"type": "integer", "minimum": 300, "maximum": SOFTWARE_TASK_MAX_SECONDS}
             }, "required": ["objective", "workspace", "acceptance_criteria", "verify_commands"]}
         }
     },
@@ -2840,6 +2925,65 @@ def select_tools(prompt: str, mode: str = "full") -> list:
     """Select tool schemas, optionally compacting prose to save input tokens."""
     tools = _select_tools_impl(prompt, mode)
     return _compact_tools(tools) if MINIMAL_TOOL_SCHEMAS_ENABLED else tools
+
+
+# Tool schemas compete with the prompt for the same small context window. A
+# 7.5B model capped at 3072 tokens cannot receive all 20 schemas (2339 tokens
+# compacted) plus a real prompt, so tools are added in priority order until
+# the schema budget is spent. Essential file/shell tools always come first;
+# delegation tools come next; niche desktop/package tools are dropped first.
+TOOL_CONTEXT_PRIORITY = (
+    "read_file", "write_file", "list_files", "run_command",
+    "start_software_task", "start_background_command",
+    "get_system_status", "web_search", "fetch_url", "research",
+    "manage_service", "network_diagnostics", "list_processes",
+    "transfer_file", "manage_packages", "manage_schedule",
+    "manage_process", "launch_application", "list_applications",
+    "desktop_control",
+)
+
+
+def _fit_tools_to_context(tools: list, model: str, system_prompt: str = "",
+                          history: list = None) -> list:
+    """Trim the tool list so prompt + schemas + answer fit the model window.
+
+    Dropping low-priority schemas is better than letting Ollama silently
+    truncate the system prompt or the user's request from the front. Every
+    kept schema stays complete, so the model never sees half a tool.
+    """
+    tools = list(tools or [])
+    if not tools:
+        return tools
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system_prompt)
+    used += sum(_estimate_tokens(str(message.get("content") or ""))
+                for message in (history or []))
+    # Leave room for the model's own answer and for the newest user turn.
+    reserve = min(1600, max(480, int(num_ctx * 0.42)))
+    schema_budget = max(120, int(num_ctx * 0.5) - min(used, int(num_ctx * 0.35)))
+    rank = {name: index for index, name in enumerate(TOOL_CONTEXT_PRIORITY)}
+    ordered = sorted(
+        tools,
+        key=lambda tool: rank.get(((tool.get("function") or {}).get("name") or ""), len(rank)),
+    )
+    kept, spent = [], 0
+    for tool in ordered:
+        cost = _estimate_tokens(json.dumps(tool, ensure_ascii=False))
+        if kept and spent + cost > schema_budget:
+            continue
+        kept.append(tool)
+        spent += cost
+        if spent >= schema_budget:
+            break
+    if len(kept) < len(tools):
+        logger.info(
+            "Context fit for %s (num_ctx=%d): kept %d/%d tool schemas (~%d tokens)",
+            model, num_ctx, len(kept), len(tools), spent,
+        )
+    # Preserve the original declaration order for the surviving tools.
+    order = {id(tool): index for index, tool in enumerate(tools)}
+    kept.sort(key=lambda tool: order.get(id(tool), 0))
+    return kept
 
 
 SOFTWARE_TASK_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {
@@ -2932,7 +3076,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "chat_execution": "Action requests, including clear follow-ups such as 'start building it', inherit the previous actionable user request and get one recovery turn if the model only narrates or performs read-only calls. Empty model responses also get one recovery turn and are never saved as blank assistant messages. Explicit website-build requests that still have no successfully queued durable task are automatically queued as a small educational full-stack demo in ~/Desktop/website, even if the model made partial setup changes. The fallback reuses an existing Express scaffold when present, otherwise it uses Python's standard library. Other requests that still omit a change tool return execution_status=not_executed and state no changes were made. Task creation retries only report an error when no task was successfully queued. The top-level software_tasks list contains task_id and status/events/diff URLs; task_queued means the task is still running, not complete.",
             "model_catalog": f"GET /api/tags caches Ollama results for {TAGS_CACHE_TTL_SECONDS} seconds by default. Refreshes, including ?refresh=true, are serialized and limited to one upstream lookup per {TAGS_MIN_REFRESH_SECONDS} seconds; stale cached results are returned during that interval or when Ollama is unavailable. If no stale catalog exists and Ollama is unreachable, models is empty and error explains why; Android should not poll more often than once per minute.",
             "long_tasks": f"POST /api/jobs returns a job; poll GET /api/jobs/{{job_id}}, cancel with DELETE /api/jobs/{{job_id}}. Up to {MAX_ACTIVE_JOBS} run at once with {MAX_QUEUED_JOBS} additional queued; excess requests return HTTP 429. Output is capped at {JOB_OUTPUT_MAX_CHARS} characters per stream and terminal records are pruned after {JOB_HISTORY_DAYS} days.",
-            "software_tasks": f"POST /api/tasks or chat tool start_software_task creates a durable multi-step software task; defaults to {MAX_SOFTWARE_TASKS} active task, 24 model steps (server cap {SOFTWARE_TASK_MAX_STEPS}) and 21600 seconds (server cap {SOFTWARE_TASK_MAX_SECONDS}). Task models must be local names from GET /api/tags; chat tasks fall back to the chat model if installed, then an installed catalog model, while direct requests with unknown model names return HTTP 400. Chat-created task workspaces may be created under ~/Desktop when requested. If the local planner repeats inspections or returns malformed plan JSON, a server-generated plan keeps implementation moving. Ollama errors are included in task failure details. Poll task/events, resume explicitly after restart, cancel, and inspect its diff; completion requires supplied checks to pass.",
+            "software_tasks": f"POST /api/tasks or chat tool start_software_task creates a durable multi-step software task; defaults to {MAX_SOFTWARE_TASKS} active task, 24 model steps (server cap {SOFTWARE_TASK_MAX_STEPS}) and 21600 seconds (server cap {SOFTWARE_TASK_MAX_SECONDS}). Task models must be local names from GET /api/tags; chat tasks fall back to the chat model if installed, then an installed catalog model, while direct requests with unknown model names return HTTP 400. Chat-created task workspaces may be created under ~/Desktop when requested. A prompt that names an unwritable directory (for example a root-owned /home/agent-eval) is remapped to a writable folder under {DEFAULT_WORKSPACE} and the objective text is rewritten to match. Long multi-phase prompts are predelegated straight to a durable task with a week-scale budget instead of being attempted inline. If the local planner repeats inspections or returns malformed plan JSON, a server-generated plan keeps implementation moving. Ollama errors are included in task failure details. Poll task/events, resume explicitly after restart, cancel, and inspect its diff; completion requires supplied checks to pass.",
             "resource_limits": f"Job output writes are batched at {JOB_OUTPUT_FLUSH_BYTES} bytes or {JOB_OUTPUT_FLUSH_SECONDS} seconds while output arrives. Generated screenshots are pruned at startup and before new captures after {CAPTURE_RETENTION_HOURS} hours, capped at {CAPTURE_MAX_FILES} files. Direct command timeouts terminate their isolated process groups.",
             "health": "GET /api/health reports server uptime, job counts/capacity, configured Ollama memory limits, available host RAM, and swap usage.",
             "uploads": f"POST /api/upload streams to a temporary file, atomically replaces the destination on success, and rejects files over {MAX_UPLOAD_BYTES} bytes.",
@@ -2969,7 +3113,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "cleanup": "DELETE /api/tasks/{task_id}/worktree?confirm=true removes only that task's isolated worktree; review/export the diff first.",
             "completion": "A task completes only after model completion plus all supplied verification commands and git diff --check pass. The model cannot guarantee correctness beyond the evidence in those checks.",
             "recovery": "Tasks, checkpoints, and events persist in SQLite. Restart resumes queued tasks and safe read-only interruptions; uncertain mutating tool or verification interruptions stay paused for review. Step/time exhaustion and repeated read loops pause with workspace preserved.",
-            "limits": f"One task runs at a time by default; queue capacity {MAX_SOFTWARE_TASK_QUEUE}. Default budget: 24 model steps and 6 hours total. Each child command remains limited to 1 hour and existing job capacity.",
+            "limits": f"One task runs at a time by default; queue capacity {MAX_SOFTWARE_TASK_QUEUE}. Default budget: 24 model steps and 6 hours total. Long multi-phase prompts are queued with up to {min(240, SOFTWARE_TASK_MAX_STEPS)} steps and {min(604800, SOFTWARE_TASK_MAX_SECONDS)} seconds (one week). Each child command remains limited to {COMMAND_JOB_MAX_TIMEOUT_SECONDS} seconds and existing job capacity. Step/time exhaustion pauses the task with its workspace preserved; the sweeper automatically extends the budget by {SOFTWARE_TASK_RESUME_STEP_INCREMENT} steps or {SOFTWARE_TASK_RESUME_SECONDS_INCREMENT} seconds and resumes it while requested files are still missing, up to {SOFTWARE_TASK_RESUME_MAX_STEPS} total steps.",
             "deployment": "Task runners and concurrency semaphores are process-local; run one Agent Bridge worker process unless shared distributed coordination is added.",
             "workspace": "Git worktrees are created from HEAD by default under ~/.cache/agent-bridge/worktrees/{task_id}; existing uncommitted changes stay safe in the original workspace and are not included in the task copy. Non-Git workspaces use direct mode. Worktrees are retained for review.",
             "request_example": {"objective": "Implement the requested feature in this project.", "workspace": "/home/user/project", "acceptance_criteria": ["The feature behaves as requested", "Existing functionality remains intact"], "verify_commands": ["./gradlew test"]},
@@ -3357,12 +3501,13 @@ def _tool_capable_fallback(available: list[str]) -> str:
 
 # --- Context budgeting and oversized-input handling ---
 
-MODEL_CONTEXT_CAP_SMALL = 8192
-MODEL_CONTEXT_CAP_7B = 3072
-MODEL_CONTEXT_CAP_WIZARD = 2048
+MODEL_CONTEXT_CAP_SMALL = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_SMALL", "8192")))
+# A 7.5B Q4 model with only 7 full-attention layers fits 3072 tokens in this
+# host's RAM budget. Raise the cap through the environment on a bigger host.
+MODEL_CONTEXT_CAP_7B = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_7B", "3072")))
+MODEL_CONTEXT_CAP_WIZARD = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_WIZARD", "2048")))
 DIGEST_CHUNK_CHARS = 8000
 DIGEST_OVERLAP_CHARS = 240
-MAX_DIGEST_CHUNKS = 32
 UPLOAD_DIR_NAME = "uploads"
 
 
@@ -5165,14 +5310,112 @@ def _auto_queue_workspace(prompt: str) -> str:
     return candidates[0] if candidates else os.path.join(desktop, "website")
 
 
+def _writable_dir(path: str) -> bool:
+    try:
+        return bool(path) and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+# Only paths that begin at a real filesystem root are treated as directory
+# candidates. The prompt text also contains prose like "tool/JSON",
+# "coding/debugging" and URL paths such as `/api/tags`; an unanchored
+# "/segment" match turned those into bogus workspaces (a prompt mentioning
+# "mixed-script/RTL" produced a workspace literally named /RTL).
+_PATH_ROOT_PREFIXES = (
+    "/home/", "/tmp/", "/var/", "/etc/", "/opt/", "/usr/", "/srv/", "/root/",
+    "/mnt/", "/media/", "/workspace/", "/workspaces/", "/data/", "/projects/",
+)
+_PATH_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/~])"
+    r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+|~/[A-Za-z0-9_.\-/~]+|"
+    r"~?/(?:home|tmp|var|etc|opt|usr|srv|root|mnt|media|"
+    r"workspace|workspaces|data|projects)(?:/[A-Za-z0-9_.\-/~]*)?)"
+)
+
+
+def _named_prompt_paths(prompt: str) -> list:
+    """Absolute filesystem directories named in the prompt.
+
+    Prose fragments and URL paths are ignored: a candidate must be anchored at
+    a word boundary and start at a plausible filesystem root.
+    """
+    named = []
+    text = (prompt or "").replace("\\", "/")
+    for match in _PATH_CANDIDATE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        probe = "/" + path[2:] if path.startswith("~/") else path
+        if os.path.splitext(path)[1]:
+            path = os.path.dirname(path)
+            probe = os.path.dirname(probe)
+        if not path or probe.rstrip("/") in _UNMAPPABLE_ROOTS:
+            continue
+        if not probe.startswith(_PATH_ROOT_PREFIXES) and not re.match(r"^[A-Za-z]:/", probe):
+            continue
+        if path.startswith("~/"):
+            path = os.path.join(HOME_DIR, path[2:])
+        if path not in named:
+            named.append(path)
+    return named
+
+
+# Top-level system directories are never remapped into the workspace: a prompt
+# that merely mentions /home or /etc should not turn into a new project folder.
+_UNMAPPABLE_ROOTS = {
+    "/", "/home", "/etc", "/usr", "/var", "/root", "/opt", "/bin", "/sbin",
+    "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/run", "/srv",
+    "/mnt", "/media", "/snap",
+}
+
+
+def _resolve_task_workspace(prompt: str) -> tuple[str, str]:
+    """Choose a writable durable-task workspace and return (workspace, prompt).
+
+    Desktop paths keep their historical behavior. A directory the user names
+    elsewhere is used when the bridge account can write there; a root-owned
+    (unwritable) directory is mapped to a writable folder under
+    DEFAULT_WORKSPACE and the request text is rewritten to match, so a
+    week-long task does not burn its step budget on permission errors.
+    """
+    text = str(prompt or "")
+    desktop_workspace = _auto_queue_workspace(text)
+    desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
+    if os.path.realpath(desktop_workspace) != os.path.realpath(os.path.join(desktop, "website")):
+        return desktop_workspace, text
+    named = sorted({path for path in _named_prompt_paths(text) if path.rstrip("/") not in _UNMAPPABLE_ROOTS},
+                   key=lambda path: (path.rstrip("/").count("/"), len(path)))
+    for path in named:
+        if _writable_dir(os.path.realpath(path)):
+            return os.path.realpath(path), text
+    for path in named:
+        parent = os.path.dirname(path.rstrip("/"))
+        if parent and _writable_dir(parent) and not os.path.exists(path):
+            try:
+                os.makedirs(path, exist_ok=True)
+            except OSError:
+                continue
+            return os.path.realpath(path), text
+    for path in named:
+        if os.path.isdir(path):
+            base = os.path.join(DEFAULT_WORKSPACE, os.path.basename(path.rstrip("/")) or "project")
+            try:
+                os.makedirs(base, exist_ok=True)
+            except OSError:
+                continue
+            if _writable_dir(base):
+                return os.path.realpath(base), text.replace(path, base)
+    return desktop_workspace, text
+
+
 _REQUESTED_FILE_EXTENSIONS = {
     ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".sh", ".md",
-    ".json", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
+    ".json", ".jsonl", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
 }
 # Workspace-relative paths such as opsec/secrets.py or static/app.js. The
 # lookbehind keeps the tail of an absolute path or a URL out of this pass.
 _RELATIVE_FILE_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-/])([A-Za-z_][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.\-]+)+)")
+_BARE_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./\-])([A-Za-z_][A-Za-z0-9_.\-]*\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_./\-])")
 
 
 def _auto_queue_files(prompt: str, workspace: str) -> list:
@@ -5210,6 +5453,13 @@ def _auto_queue_files(prompt: str, workspace: str) -> list:
         if any(part in ("", ".", "..") for part in path.split("/")):
             continue
         native = os.path.join(workspace, *path.split("/")) if base else path
+        if native not in files:
+            files.append(native)
+    for match in _BARE_FILE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        if os.path.splitext(path)[1].lower() not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        native = os.path.join(workspace, path) if base else path
         if native not in files:
             files.append(native)
     return files
@@ -5254,9 +5504,49 @@ def _should_predelegate_website(prompt: str) -> bool:
     return len(text) >= 500 and any(marker in text for marker in _LARGE_BUILD_MARKERS)
 
 
+def _is_long_horizon_request(prompt: str) -> bool:
+    """True for prompts that describe multi-day, chunked, multi-phase work.
+
+    A small local model cannot finish these in one inline chat turn: it would
+    burn its turn budget on the first phase and stop. They belong in a durable
+    task with a persisted workspace, checkpoint file, and week-scale budget.
+    """
+    text = (prompt or "").lower()
+    if len(text) < 400:
+        return False
+    if re.match(r"^\s*(how|what|why|when|where|who|explain|suggest|recommend)\b", text):
+        return False
+    signals = 0
+    if re.search(r"\bphase\s*[1-9]\b|\bstep\s*[1-9]\b", text):
+        signals += 1
+    if re.search(r"\b(chunks?|checkpoint\w*|resumable|handoff|state file|persist\w*)\b", text):
+        signals += 1
+    if re.search(r"\b(days?|weeks?|overnight|multi-day|long-running|autonomous)\b", text):
+        signals += 1
+    if re.search(r"\b(benchmark|evaluation suite|leaderboard|model eval|test suite)\b", text):
+        signals += 1
+    if len(re.findall(r"\b(run|build|write|create|verify|aggregate|record|measure|produce|generate)\b", text)) >= 4:
+        signals += 1
+    if len(re.findall(r"^\s*[-*\d]+[.)]?\s+\S", text, re.MULTILINE)) >= 4:
+        signals += 1
+    return signals >= 3
+
+
+def _should_predelegate_long_task(prompt: str) -> bool:
+    """Queue week-scale multi-phase prompts as one durable task up front."""
+    if not _is_long_horizon_request(prompt):
+        return False
+    return bool(_requires_pc_action(prompt) or _has_pc_path(prompt))
+
+
 def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
     """Task request built from the user's own workspace, files, and verification."""
-    workspace = _auto_queue_workspace(prompt)
+    workspace, prompt = _resolve_task_workspace(prompt)
+    try:
+        os.makedirs(workspace, exist_ok=True)
+    except OSError:
+        pass
+    long_horizon = _is_long_horizon_request(prompt)
     objective = (
         f"{prompt.strip()}\n\n"
         f"Work autonomously in the existing workspace {workspace}. "
@@ -5265,6 +5555,14 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
         "files exist and blocks rewrites of finished files while others are still missing. "
         "Do not ask the user questions; choose sensible defaults and keep going until the requested files are written."
     )
+    if long_horizon:
+        objective += (
+            "\n\nThis is a long multi-phase task. Work one bounded phase per model step, persist "
+            "progress to a state file inside the workspace (for example AGENT_STATE.md) before "
+            "finishing a step, and end each step with a short handoff note naming the next action. "
+            "The task is resumable across steps, restarts, and budget extensions, so never discard "
+            "prior progress and never repeat a step that the state file records as complete."
+        )
     if _asks_to_run_on_port(prompt):
         objective += (
             " Create run.sh that finds a free TCP port, starts the app detached with nohup, "
@@ -5276,6 +5574,10 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
         "The delivered site or program works as described when opened or run locally.",
         "No unrelated user files are overwritten or deleted.",
     ]
+    if long_horizon:
+        criteria.append(
+            "The workspace state file records completed work and the exact next action for a later step."
+        )
     if _asks_to_run_on_port(prompt):
         criteria.append("run.sh starts the app on a free port and its health check succeeds.")
     return {
@@ -5284,8 +5586,8 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
         "acceptance_criteria": criteria,
         "verify_commands": _auto_queue_verify_commands(prompt, workspace),
         "parent_task_id": f"chat-{request_id}",
-        "max_steps": 60,
-        "max_seconds": 21600,
+        "max_steps": min(240 if long_horizon else 60, SOFTWARE_TASK_MAX_STEPS),
+        "max_seconds": min(604800 if long_horizon else 21600, SOFTWARE_TASK_MAX_SECONDS),
     }
 
 
@@ -5340,10 +5642,10 @@ def _live_status_kind(prompt: str) -> str:
 def _chat_turn_budget(action_context: str) -> int:
     """Number of model turns allowed: website builds > actions > chat."""
     if _is_website_build_request(action_context):
-        return 16
+        return CHAT_TURN_BUDGET_WEBSITE
     if _requires_pc_action(action_context):
-        return 10
-    return 6
+        return CHAT_TURN_BUDGET_ACTION
+    return CHAT_TURN_BUDGET_CHAT
 
 
 def _is_action_continuation(prompt: str) -> bool:
@@ -5395,12 +5697,14 @@ def _clean_verify_detail(text: str, limit: int = 200) -> str:
     return ""
 
 
-def _safe_tool_excerpt(text: str, limit: int = 2000) -> str:
+def _safe_tool_excerpt(text: str, limit: Optional[int] = None) -> str:
     """Truncate tool output without cutting an HTML/XML tag in half.
 
     Ollama's chatml template parses conversation content as XML; a tag sliced
     mid-way (e.g. ``<div class="``) causes `500 XML syntax error: unexpected EOF`.
     """
+    if limit is None:
+        limit = TOOL_EXCERPT_CHARS
     value = str(text or "")
     if len(value) <= limit:
         return value
@@ -5875,8 +6179,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # A large multi-file build should not be attempted inline by a small model.
     # Queue one durable task immediately; the bridge then plans and executes it
     # in phases without asking the phone for anything else.
+    _predelegate_long = _should_predelegate_long_task(action_context)
     if (WEBSITE_AUTOQUEUE_ENABLED and not images
-            and _should_predelegate_website(action_context)
+            and (_should_predelegate_website(action_context) or _predelegate_long)
             and not _chat_software_tasks(tool_results)):
         task_args = _auto_queue_task_args(action_context, request_id)
         early_result = await start_chat_software_task(task_args, _internal=True)
@@ -5890,12 +6195,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         })
         if not (isinstance(early_result, dict) and early_result.get("error")):
             actions_taken.append("start_software_task(automatic large-build delegation)")
-            logger.info("Request %s | Large website build delegated immediately to a durable task", request_id)
-            queued_message = (
-                "I queued this as one background PC build. The agent will plan it in phases, "
-                "write every file itself, run the checks, and start the app on a free port. "
-                "No action is needed from you."
-            )
+            logger.info("Request %s | Large build/long-horizon prompt delegated immediately to a durable task", request_id)
+            if _predelegate_long:
+                queued_message = (
+                    "I queued this as one durable background task. It works in bounded phases, "
+                    "saves its state to the workspace after every phase, and keeps going until the "
+                    "requested deliverables exist and the checks pass. It is resumable across "
+                    "restarts and budget extensions, so no action is needed from you."
+                )
+            else:
+                queued_message = (
+                    "I queued this as one background PC build. The agent will plan it in phases, "
+                    "write every file itself, run the checks, and start the app on a free port. "
+                    "No action is needed from you."
+                )
             save_message_to_db(req.session_id, "assistant", queued_message)
             return {
                 "request_id": request_id,
@@ -5913,7 +6226,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 "model_route": "strong",
                 "model_used": req.model,
                 "requested_model": req.model,
-                "route_reason": "auto_delegated_large_build",
+                "route_reason": ("auto_delegated_long_horizon" if _predelegate_long
+                                 else "auto_delegated_large_build"),
                 "cloud_fallback_used": False,
                 "software_tasks": _chat_software_tasks(tool_results),
                 "grounded_by_tool": True,
@@ -6150,6 +6464,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # Keep the recent conversation comfortably inside the model window; the
     # prompt budget below subtracts the surviving history from the user turn.
     history = _fit_history(history, max(1200, int(_effective_num_ctx(active_model) * 2.5)))
+    request_tools = _fit_tools_to_context(request_tools, active_model, system_prompt, history)
     logger.info("Request %s | Model routing: %s (fast_path=%s, action_required=%s)",
                 request_id, active_model, is_fast_path, action_required)
 
@@ -6420,9 +6735,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         messages.append(_rejected_msg)
                         continue
                     # Model-supplied confirm/as_root is self-attestation;
-                    # honor it only when grounded in the user's own prompt.
+                    # honor it only when grounded in the user's own prompt
+                    # (or the user-authored goal a short follow-up continues).
+                    _grounding_text = _user_grounding_text(user_prompt, session_state)
                     for _flag in ("confirm", "as_root"):
-                        if args.get(_flag) and not _confirm_grounded(user_prompt, args):
+                        if args.get(_flag) and not _confirm_grounded(_grounding_text, args):
                             logger.warning("Request %s | Ignored ungrounded %s=true from model tool %s", request_id, _flag, fn)
                             args[_flag] = False
 
@@ -6940,7 +7257,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         },
     }
     emit, flush = _make_token_emitter(request_id)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0)) as client:
         try:
             message, stats, error = await _post_ollama_stream(client, ollama_payload, emit)
         finally:
@@ -7695,34 +8012,46 @@ def _sweep_stale_records():
 def _auto_resume_budget_task() -> bool:
     """Extend and resume one budget-exhausted task still missing files.
 
-    Small models need several 120-step budgets for a huge build; chaining
+    Small models need several step budgets for a huge build; chaining
     successor tasks by hand (or losing the task when the pause sweeper
-    expires it) was the norm. Automatic bounded extension (at most 120
-    steps per resume, never past SOFTWARE_TASK_RESUME_MAX_STEPS total)
-    keeps one durable task grinding until its requested files exist or
-    the hard ceiling is reached.
+    expires it) was the norm. Automatic bounded extension (at most
+    SOFTWARE_TASK_RESUME_STEP_INCREMENT steps per resume, never past
+    SOFTWARE_TASK_RESUME_MAX_STEPS total) keeps one durable task grinding
+    until its requested files exist or the hard ceiling is reached.
     """
     if SOFTWARE_TASK_RUNNERS or _resource_pressure():
         return False
     with _db() as conn:
         rows = conn.execute(
-            "SELECT task_id FROM software_tasks WHERE status='paused' AND phase='budget_exhausted' ORDER BY updated_at"
+            "SELECT task_id FROM software_tasks WHERE status='paused' "
+            "AND phase IN ('budget_exhausted', 'time_budget_exhausted') ORDER BY updated_at"
         ).fetchall()
     for row in rows or []:
         task_id = row[0]
         task = _task_row(task_id)
         if not task or task_id in SOFTWARE_TASK_RUNNERS:
             continue
-        if int(task.get("max_steps") or 0) >= SOFTWARE_TASK_RESUME_MAX_STEPS:
-            continue
         _, missing = _task_files_status(task)
         if not missing:
             continue
-        next_steps = min(int(task["max_steps"]) + 120, SOFTWARE_TASK_RESUME_MAX_STEPS)
-        _task_event(task_id, "budget_extended", f"Auto-extending step budget {task['max_steps']} -> {next_steps} with {len(missing)} requested file(s) still missing; resuming automatically.", {"max_steps": next_steps})
-        _task_update(task_id, max_steps=next_steps, status="queued", phase="queued", error="")
+        updates = {}
+        if int(task.get("max_steps") or 0) < SOFTWARE_TASK_RESUME_MAX_STEPS:
+            updates["max_steps"] = min(
+                int(task["max_steps"]) + SOFTWARE_TASK_RESUME_STEP_INCREMENT,
+                SOFTWARE_TASK_RESUME_MAX_STEPS)
+        age = (datetime.now(timezone.utc)
+               - datetime.fromisoformat(str(task["created_at"]).replace("Z", "+00:00"))).total_seconds()
+        if task.get("phase") == "time_budget_exhausted" or age >= int(task["max_seconds"]):
+            next_seconds = max(int(task["max_seconds"]), int(age)) + SOFTWARE_TASK_RESUME_SECONDS_INCREMENT
+            if next_seconds > SOFTWARE_TASK_MAX_SECONDS:
+                continue
+            updates["max_seconds"] = next_seconds
+        if not updates:
+            continue
+        _task_event(task_id, "budget_extended", f"Auto-extending budget for task with {len(missing)} requested file(s) still missing; resuming automatically.", updates)
+        _task_update(task_id, **updates, status="queued", phase="queued", error="")
         SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
-        logger.info("Auto-extended and resumed budget-exhausted software task %s to %s steps", task_id, next_steps)
+        logger.info("Auto-extended and resumed budget-exhausted software task %s with %s", task_id, updates)
         return True
     return False
 
@@ -7794,15 +8123,15 @@ class SoftwareTaskReq(BaseModel):
     model: str = "qwen3.5:4b"
     agent_role: str = "auto"
     use_worktree: bool = True
-    max_steps: int = Field(default=24, ge=4, le=120)
-    max_seconds: int = Field(default=21600, ge=300, le=86400)
+    max_steps: int = Field(default=24, ge=4, le=SOFTWARE_TASK_MAX_STEPS)
+    max_seconds: int = Field(default=21600, ge=300, le=SOFTWARE_TASK_MAX_SECONDS)
     parent_task_id: str = Field(default="", max_length=160)
 
 
 class SoftwareTaskResumeReq(BaseModel):
     message: str = Field(default="", max_length=4000)
-    additional_steps: int = Field(default=0, ge=0, le=120)
-    additional_seconds: int = Field(default=0, ge=0, le=86400)
+    additional_steps: int = Field(default=0, ge=0, le=SOFTWARE_TASK_RESUME_MAX_STEPS)
+    additional_seconds: int = Field(default=0, ge=0, le=SOFTWARE_TASK_MAX_SECONDS)
 
 
 def _task_row(task_id: str) -> Optional[dict]:
@@ -8039,7 +8368,121 @@ def _rescue_verification_due(task: dict, cwd: str = "") -> bool:
     return bool(existing) and not missing
 
 
-def _task_prompt(task: dict) -> str:
+def _task_tool_schemas(planning: bool) -> list:
+    """Tool schemas for a task step, compacted to fit a small context window.
+
+    The uncompacted software-task schemas are ~2000 tokens; on a 3072-token
+    model that leaves almost nothing for the prompt and the answer, so the
+    model silently truncates the objective. Compact prose keeps the same
+    parameter structure at roughly a third of the size.
+    """
+    tools = SOFTWARE_TASK_PLAN_TOOLS if planning else SOFTWARE_TASK_TOOLS
+    return _compact_tools(tools) if MINIMAL_TOOL_SCHEMAS_ENABLED else tools
+
+
+def _fit_task_prompt(prompt: str, model: str, system: str, tools: list) -> str:
+    """Keep one task step inside the model's effective context window.
+
+    Long-task state and events can grow past a small model's window. The
+    prompt is trimmed head+tail with an explicit marker rather than silently
+    overflowing, because Ollama truncates from the front without telling the
+    model that content was lost.
+    """
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system) + _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    reserve = min(1400, max(384, int(num_ctx * 0.30)))
+    available = max(256, num_ctx - used - reserve)
+    budget_chars = max(1200, int(available * 3.2))
+    if len(prompt) <= budget_chars:
+        return prompt
+    head = int(budget_chars * 0.62)
+    tail = max(200, budget_chars - head - 120)
+    return (
+        prompt[:head].rstrip()
+        + "\n[... middle of the task brief omitted to fit the model window; "
+          "read TASK_OBJECTIVE.md or the task state file in the workspace for full detail ...]\n"
+        + prompt[-tail:].lstrip()
+    )
+
+
+def _task_objective_deliverables(objective: str, limit: int = 24) -> list:
+    """File names named anywhere in the full objective, in first-seen order.
+
+    When the objective must be shortened for a small context window, the model
+    still needs to know every deliverable it is responsible for. Names are
+    recovered from backticked tokens, absolute paths, and workspace-relative
+    paths, then reduced to basenames to stay compact.
+    """
+    text = str(objective or "")
+    names = []
+    candidates = re.findall(r"`([^`\n]{1,120})`", text)
+    candidates += re.findall(r"[A-Za-z0-9_./~\-]+\.[A-Za-z0-9]{1,8}", text)
+    for candidate in candidates:
+        value = candidate.strip().strip(".,;:()")
+        if not value or "/" in value.strip("/") and value.endswith("/"):
+            continue
+        base = os.path.basename(value.rstrip("/"))
+        if not base or "." not in base:
+            continue
+        extension = os.path.splitext(base)[1].lower()
+        if extension not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        if base not in names:
+            names.append(base)
+        if len(names) >= limit:
+            break
+    return names
+
+
+def _task_objective_inline(task: dict, budget_chars: Optional[int] = None) -> str:
+    """Objective text for the per-step prompt, bounded to the model window.
+
+    A week-scale prompt can be far larger than a 3072-token local context.
+    The complete objective is persisted in the task workspace so the model can
+    re-read it with read_file, while the per-step prompt keeps the opening, a
+    compact list of every deliverable named in the full text, and a pointer to
+    the saved file.
+    """
+    objective = str(task.get("objective") or "")
+    limit = SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS if budget_chars is None else max(400, int(budget_chars))
+    if len(objective) <= limit:
+        return objective
+    workspace = str(task.get("worktree_path") or task.get("workspace") or "")
+    deliverables = _task_objective_deliverables(objective)
+    deliverable_line = ("\nDeliverables named in the full objective: " + ", ".join(deliverables)
+                        if deliverables else "")
+    if not workspace:
+        return objective[:limit] + deliverable_line + "\n[objective truncated]"
+    target = os.path.join(workspace, "TASK_OBJECTIVE.md")
+    try:
+        os.makedirs(workspace, exist_ok=True)
+        current = ""
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8", errors="replace") as handle:
+                current = handle.read()
+        if current != objective:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(objective)
+    except OSError:
+        return objective[:limit] + deliverable_line + "\n[objective truncated]"
+    return (
+        objective[:limit].rstrip()
+        + deliverable_line
+        + f"\n[Full objective saved at {target}. Read that file with read_file before relying on details "
+          "beyond this excerpt.]"
+    )
+
+
+def _task_prompt_char_budget(model: str, system: str, tools: list) -> int:
+    """Characters of task prompt that still fit beside the schemas and answer."""
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system) + _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    reserve = min(1200, max(400, int(num_ctx * 0.26)))
+    available = max(320, num_ctx - used - reserve)
+    return max(1600, int(available * 3.2))
+
+
+def _task_prompt(task: dict, prompt_chars: Optional[int] = None) -> str:
     events = _task_recent_events(task["task_id"], 10)
     trail = []
     for event in events:
@@ -8051,7 +8494,6 @@ def _task_prompt(task: dict) -> str:
             trail.append(f"{event['event_type']}: {event['message']}\n{detail[:350]}")
         else:
             trail.append(f"{event['event_type']}: {event['message']}")
-    history = "\n\n".join(trail)[-4000:] or "No work has been recorded yet. Inspect the project first."
     checkpoint = task.get("checkpoint") or {}
     read_only_streak = int(checkpoint.get("read_only_streak", 0) or 0)
     existing_files, missing_files = _task_files_status(task)
@@ -8070,49 +8512,79 @@ def _task_prompt(task: dict) -> str:
         )
     else:
         checklist = ""
-    return (
+    header = (
         f"SOFTWARE TASK {task['task_id']}\n"
-        f"Objective: {task['objective']}\n"
         f"Workspace: {task['worktree_path'] or task['workspace']}\n"
         f"Acceptance criteria: {json.dumps(task['acceptance_criteria'], ensure_ascii=False)}\n"
         f"Required verification commands (the server runs these independently before completion): {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
         f"Persisted implementation plan: {task.get('plan') or '(not created yet)'}\n"
         f"Assigned agent role: {task.get('agent_role', 'auto')}\n"
         f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n"
-        f"{checklist}\n"
-        f"Recent durable task events:\n{history}\n\n"
+    )
+    instructions = (
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
         "Write each requested file completely. Keep each write_file content under about 8000 characters so the response is not truncated mid-file. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
         "Keep edits focused, preserve unrelated changes, and check every command result. Do not claim completion until acceptance criteria are met. "
         "When finished, make one final response beginning exactly `TASK_STATUS: COMPLETE` and summarize changes and evidence. "
         "If blocked, begin `TASK_STATUS: BLOCKED` and state the precise missing input. If more work remains, use tools; do not answer with a progress-only message."
-    ) + (
-        "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
-        "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
-        "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
-        if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0 else ""
-    ) + (
-        f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
-        "without writing a new file. Do not list, read, or run ls/mkdir again. "
-        + (
-            f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
-            "with its COMPLETE content in one call. After that, call write_file for each "
-            "remaining missing file in checklist order, one per call. Only then run the "
-            "verification commands."
-            if missing_files else (
-                "All requested files already exist. Your VERY NEXT tool call MUST be "
-                "run_command running the verification commands (for example "
-                f"python3 -m py_compile {existing_files[0]}, then bash "
-                f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
-                if existing_files else
-                "Your VERY NEXT tool call MUST be write_file creating the first requested "
-                "file with its COMPLETE content in one call. After that, call write_file "
-                "for each remaining requested file, one per call. Only then run the "
+    )
+    if prompt_chars is not None and prompt_chars < 4200:
+        # A small window cannot hold the long-form instructions and the work
+        # brief at once; keep the operative rules and drop the prose.
+        instructions = (
+            "Use tools now. Do not repeat a read/list whose result you already have. "
+            "Write each requested file completely with write_file (under ~6000 characters per call; "
+            "split larger files with run_command heredocs). Verify with a command, then finish with "
+            "`TASK_STATUS: COMPLETE` or `TASK_STATUS: BLOCKED` plus the missing input."
+        )
+    suffixes = ""
+    if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0:
+        suffixes += (
+            "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
+            "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
+            "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
+        )
+    if read_only_streak >= 2:
+        suffixes += (
+            f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
+            "without writing a new file. Do not list, read, or run ls/mkdir again. "
+            + (
+                f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
+                "with its COMPLETE content in one call. After that, call write_file for each "
+                "remaining missing file in checklist order, one per call. Only then run the "
                 "verification commands."
+                if missing_files else (
+                    "All requested files already exist. Your VERY NEXT tool call MUST be "
+                    "run_command running the verification commands (for example "
+                    f"python3 -m py_compile {existing_files[0]}, then bash "
+                    f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
+                    if existing_files else
+                    "Your VERY NEXT tool call MUST be write_file creating the first requested "
+                    "file with its COMPLETE content in one call. After that, call write_file "
+                    "for each remaining requested file, one per call. Only then run the "
+                    "verification commands."
+                )
             )
         )
-        if read_only_streak >= 2 else ""
+    fixed = header + checklist + instructions + suffixes
+    if prompt_chars is None:
+        history_cap, objective_cap = 4000, SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS
+    else:
+        # Allocate what is left after the fixed sections: a fifth for recent
+        # events, the rest for the objective and its deliverable list.
+        slack = max(600, prompt_chars - len(fixed) - 200)
+        history_cap = min(4000, max(260, int(slack * 0.20)))
+        objective_cap = min(SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS,
+                            max(420, slack - history_cap))
+    history = "\n\n".join(trail)[-history_cap:] or "No work has been recorded yet. Inspect the project first."
+    return (
+        header
+        + f"Objective: {_task_objective_inline(task, objective_cap)}\n"
+        + f"{checklist}\n"
+        + f"Recent durable task events:\n{history}\n\n"
+        + instructions
+        + suffixes
     )
 
 
@@ -8193,7 +8665,7 @@ async def _wait_for_task_job(task_id: str, job: dict) -> dict:
         raise
 
 
-async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: int = 3600, as_root: bool = False) -> dict:
+async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: int = COMMAND_JOB_MAX_TIMEOUT_SECONDS, as_root: bool = False) -> dict:
     task = _task_row(task_id)
     if task:
         created = datetime.fromisoformat(task["created_at"].replace("Z", "+00:00"))
@@ -8229,7 +8701,8 @@ async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str,
     root = confine_root or cwd
     if name in {"run_command", "start_background_command"}:
         command = args.get("command", "")
-        timeout = max(1, min(int(args.get("timeout_seconds", 3600)), 3600))
+        timeout = max(1, min(int(args.get("timeout_seconds", COMMAND_JOB_MAX_TIMEOUT_SECONDS)),
+                             COMMAND_JOB_MAX_TIMEOUT_SECONDS))
         requested_cwd = args.get("cwd", "") or cwd
         tool_cwd = os.path.abspath(os.path.join(cwd, requested_cwd)) if requested_cwd and not os.path.isabs(requested_cwd) else expand_path(requested_cwd)
         if root and not _within_root(tool_cwd, root):
@@ -8312,7 +8785,7 @@ async def _verify_software_task(task: dict, cwd: str) -> dict:
     for command in task["verify_commands"]:
         command = _effective_verification_command(command)
         _task_event(task["task_id"], "verification_command_started", f"Starting verification command: {command[:300]}")
-        result = await _task_run_job(task["task_id"], command, cwd, 3600)
+        result = await _task_run_job(task["task_id"], command, cwd, COMMAND_JOB_MAX_TIMEOUT_SECONDS)
         checks.append({"name": command, **result})
         _task_event(task["task_id"], "verification_command_result", f"Verification command finished with status={result.get('status', 'completed')} exit_code={result.get('exit_code')}.", {"detail": f"STDERR tail:\n{str(result.get('stderr', ''))[-1200:]}"})
     return {"passed": bool(checks) and all(check.get("exit_code") == 0 and not check.get("timed_out") and check.get("status", "completed") == "completed" for check in checks), "checks": checks}
@@ -8402,6 +8875,10 @@ async def _run_software_task(task_id: str):
                         return
                     task = _task_row(task_id) or task
                 planning = not task.get("plan")
+                step_system = f"You are the {role.replace('_', ' ')} agent. {role_guidance} Use tools for inspection and edits, keep RAM and context usage modest, verify each change, and be explicit about uncertainty. Never claim a command passed unless its result shows success. Never repeat an identical successful read/list call; use its persisted result and move to implementation."
+                step_tools = _task_tool_schemas(planning)
+                step_tools = _fit_tools_to_context(step_tools, task["model"], step_system, [])
+                prompt_chars = _task_prompt_char_budget(task["model"], step_system, step_tools)
                 if planning:
                     prior_events = _task_recent_events(task_id, 40)
                     completed_inspections = sum(event.get("event_type") == "tool_result" for event in prior_events)
@@ -8410,17 +8887,18 @@ async def _run_software_task(task_id: str):
                         _task_update(task_id, plan=json.dumps(plan, ensure_ascii=False), phase="implementation", steps_used=step)
                         _task_event(task_id, "plan_fallback", "Planner used its inspection turns without producing a plan; continuing with a server-generated plan.", {"detail": json.dumps(plan, ensure_ascii=False)})
                         continue
-                    prior_history = "\n".join(f"{event['event_type']}: {event['message']} {json.loads(event['data_json'] or '{}').get('detail', '')}" for event in prior_events)[-6000:]
+                    prior_history = "\n".join(f"{event['event_type']}: {event['message']} {json.loads(event['data_json'] or '{}').get('detail', '')}" for event in prior_events)[-min(6000, prompt_chars // 2):]
                     prompt = (
                         f"Prepare a short, persisted implementation plan for this software task. Do not modify files or execute commands yet.\n"
-                        f"Objective: {task['objective']}\nWorkspace: {task['worktree_path'] or task['workspace']}\n"
+                        f"Objective: {_task_objective_inline(task, max(700, int(prompt_chars * 0.6)))}\nWorkspace: {task['worktree_path'] or task['workspace']}\n"
                         f"Acceptance criteria: {json.dumps(task['acceptance_criteria'], ensure_ascii=False)}\n"
                         f"Required verification: {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
                         f"Recent task events and any user clarification: {prior_history or '(none)'}\n"
                         "Use read_file/list_files only to inspect relevant project structure and instructions. Then return exactly `TASK_PLAN_JSON:` followed by a JSON array of 2 to 12 concise implementation steps, with no tools in that final response."
                     )
                 else:
-                    prompt = _task_prompt(task)
+                    prompt = _task_prompt(task, prompt_chars=prompt_chars)
+                prompt = _fit_task_prompt(prompt, task["model"], step_system, step_tools)
                 _task_update(task_id, phase="planning" if planning else "model", steps_used=step,
                              heartbeat_at=datetime.now(timezone.utc).isoformat(), agent_role=role)
                 async with OLLAMA_INFERENCE_SEMAPHORE:
@@ -8430,15 +8908,15 @@ async def _run_software_task(task_id: str):
                         response = await _post_ollama_with_retry(client, OLLAMA_URL, {
                             "model": task["model"],
                             "messages": [
-                                {"role": "system", "content": f"You are the {role.replace('_', ' ')} agent. {role_guidance} Use tools for inspection and edits, keep RAM and context usage modest, verify each change, and be explicit about uncertainty. Never claim a command passed unless its result shows success. Never repeat an identical successful read/list call; use its persisted result and move to implementation."},
+                                {"role": "system", "content": step_system},
                                 {"role": "user", "content": prompt},
                             ],
-                            "tools": SOFTWARE_TASK_PLAN_TOOLS if planning else SOFTWARE_TASK_TOOLS,
+                            "tools": step_tools,
                             "stream": False,
                             "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                             "keep_alive": OLLAMA_KEEP_ALIVE,
                             "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": SOFTWARE_TASK_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
-                        }, timeout=min(1200.0, remaining_seconds))
+                        }, timeout=min(OLLAMA_REQUEST_TIMEOUT_SECONDS, remaining_seconds))
                 if response.is_error:
                     error_body = response.text[:1000].strip()
                     raise RuntimeError(
@@ -8790,7 +9268,7 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
         next_steps = task["max_steps"] + req.additional_steps
         resume_cap = max(SOFTWARE_TASK_MAX_STEPS, SOFTWARE_TASK_RESUME_MAX_STEPS)
         if next_steps > resume_cap:
-            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most 120.")
+            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most {SOFTWARE_TASK_RESUME_STEP_INCREMENT}.")
         updates["max_steps"] = next_steps
     if req.additional_seconds:
         next_seconds = max(task["max_seconds"], int(age_seconds)) + req.additional_seconds
