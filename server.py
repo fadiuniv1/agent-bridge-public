@@ -8521,6 +8521,9 @@ def _task_prompt(task: dict, prompt_chars: Optional[int] = None) -> str:
         f"Assigned agent role: {task.get('agent_role', 'auto')}\n"
         f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n"
     )
+    resume_instruction = str(checkpoint.get("resume_instruction") or "").strip()
+    if resume_instruction:
+        header += f"Latest client resume instruction (persistent until next resume): {resume_instruction}\n"
     instructions = (
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
@@ -9286,6 +9289,7 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
     if req.message.strip():
         _task_event(task_id, "client_input", req.message.strip(), {"detail": req.message.strip()})
         checkpoint = task.get("checkpoint") or {}
+        checkpoint["resume_instruction"] = req.message.strip()[:4000]
         # A reconciliation note authorizes a genuinely new attempt. Drop stale
         # duplicate-read suppression and no-progress counters so the model can
         # use the supplied direction instead of being stalled on its first call.

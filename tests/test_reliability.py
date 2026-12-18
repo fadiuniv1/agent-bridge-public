@@ -700,6 +700,7 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertEqual(checkpoint["read_cache"], {})
         self.assertEqual(checkpoint["read_only_streak"], 0)
         self.assertEqual(checkpoint["check_streak"], 0)
+        self.assertEqual(checkpoint["resume_instruction"], "Use saved inspection output; proceed with the next implementation action.")
 
     async def test_software_task_checkpoint_and_heartbeat_persist(self):
         def read_file_response():
@@ -1499,6 +1500,27 @@ class FastWebsiteRoutingTests(unittest.TestCase):
         with patch.object(server, "_task_recent_events", return_value=[]):
             prompt = server._task_prompt(task)
         self.assertNotIn("STOP INSPECTING", prompt)
+
+    def test_task_prompt_keeps_latest_resume_instruction_persistent(self):
+        instruction = "Run Ollama inventory now; do not reread AGENT_STATE.md."
+        task = {
+            "task_id": "t-resume-instruction",
+            "objective": "Build benchmark deliverables.",
+            "workspace": "/tmp/agent-eval",
+            "worktree_path": None,
+            "acceptance_criteria": [],
+            "verify_commands": [],
+            "agent_role": "auto",
+            "plan": ["Inspect state first", "Inventory models"],
+            "steps_used": 14,
+            "max_steps": 240,
+            "phase": "implementation",
+            "checkpoint": {"resume_instruction": instruction},
+        }
+        with patch.object(server, "_task_recent_events", return_value=[]):
+            prompt = server._task_prompt(task)
+        self.assertIn(instruction, prompt)
+        self.assertLess(prompt.index(instruction), prompt.index("Objective:"))
 
     def test_task_files_status_uses_disk_not_model_memory(self):
         with tempfile.TemporaryDirectory() as workspace:
