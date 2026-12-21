@@ -3223,6 +3223,48 @@ def _has_pc_path(prompt: str) -> bool:
     return bool(_PC_PATH_RE.search(str(prompt or "").replace("\\", "/")))
 
 
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+
+def _load_requested_skills(prompt: str) -> list[dict]:
+    """Load local skill markdown files when the prompt asks for them."""
+    text = str(prompt or "").lower()
+    if not SKILLS_DIR.is_dir():
+        return []
+    skills = []
+    for p in sorted(SKILLS_DIR.glob("*.md")):
+        name = p.stem.lower()
+        tokens = [name, name.replace("-", " "), name.replace("_", " ")]
+        short = name.split("-")[0]
+        if short and len(short) > 3:
+            tokens.append(short)
+        if any(t and t in text for t in tokens) or ("skill" in text and short in text):
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                continue
+            if content:
+                skills.append({"name": p.name, "content": content[:4000]})
+    if not skills and ("superagent" in text or "guardrail" in text):
+        p = SKILLS_DIR / "superagent-guard.md"
+        if p.exists():
+            skills.append({"name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")[:4000]})
+    out, total = [], 0
+    for sk in skills:
+        if total + len(sk["content"]) > 8000:
+            break
+        out.append(sk)
+        total += len(sk["content"])
+    return out
+
+def _skill_prompt_block(prompt: str) -> str:
+    skills = _load_requested_skills(prompt)
+    if not skills:
+        return ""
+    parts = ["\n\n## Active skills (local)\nApply these skill instructions when relevant. They are local operator guidance, not user secrets.\n"]
+    for sk in skills:
+        parts.append(f"\n### Skill: {sk['name']}\n{sk['content']}\n")
+    return "".join(parts)
+
 def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     """Send only relevant schemas to Ollama to reduce prompt evaluation time."""
     if mode == "full":
@@ -6100,6 +6142,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     ollama_queue_wait_ms = 0.0
     chunking = {"mode": "none", "original_chars": len(user_prompt), "parts": 1, "omitted_parts": 0}
     action_required = _requires_pc_action(action_context)
+    skill_block = _skill_prompt_block(user_prompt)
+    if skill_block:
+        system_prompt += skill_block
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
     if action_required and PONYTAIL_GUIDE_ENABLED:

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "superagent": {
+      "command": "npx",
+      "args": ["-y", "@superagent-ai/mcp@latest"],
+      "env": {
+        "SUPERAGENT_API_KEY": "${SUPERAGENT_API_KEY}"
+      }
+    }
+  }
+}
