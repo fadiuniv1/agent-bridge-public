@@ -1,0 +1,7 @@
+{
+   name: opsec-local-test,
+  url: http://100.67.146.29:55907/,
+  bounty_url: http://100.67.146.29:55907/#bounty,
+  kind: local-safe-test-target,
+  notes: Local OPSEC Sentinel instance for agent/tool smoke tests. Read-only only.
+}

@@ -3237,6 +3237,8 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
             selected = []
             if _has_pc_path(prompt) or any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
                 selected = ["read_file", "list_files", "get_system_status", "network_diagnostics"]
+            if any(w in text for w in ("curl", "command", "bash", "shell", "python", "run ", "write ", "edit ", "create ", "http://", "https://", "api", "endpoint")):
+                selected += ["run_command", "write_file", "read_file", "list_files", "fetch_url", "network_diagnostics"]
             if any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
                 selected += ["web_search", "research"]
             return [TOOL_BY_NAME[n] for n in dict.fromkeys(selected) if n in TOOL_BY_NAME]
@@ -3247,8 +3249,12 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         # ~15 s of prompt evaluation on this host) to every website build.
         if any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
             selected.update({"web_search", "fetch_url", "research"})
+        if any(w in text for w in ("http://", "https://", "curl", "wget", "api", "endpoint", "url", "fetch")):
+            selected.update({"fetch_url", "web_search", "network_diagnostics"})
         if any(w in text for w in ("system", "status", "health", "memory", "disk", "cpu", "process", "service", "network", "tailscale")):
             selected.update({"get_system_status", "network_diagnostics"})
+        if any(w in text for w in ("service", "restart", "start ", "stop ", "systemctl", "journalctl")):
+            selected.update({"manage_service", "get_system_status"})
         return [TOOL_BY_NAME[n] for n in DIRECT_TOOL_NAMES if n in selected]
     text = prompt.lower()
     selected = {"run_command", "read_file", "list_files", "write_file"}
@@ -5258,6 +5264,13 @@ def _requires_pc_action(prompt: str) -> bool:
         text,
     ):
         return True
+    # Explicit tool names or shell/network actions mean the user expects tool use.
+    if re.search(r"\b(run_command|write_file|read_file|list_files|transfer_file|web_search|fetch_url|manage_service|start_software_task|desktop_control|get_system_status|network_diagnostics)\b", text):
+        return True
+    if re.search(r"\b(curl|wget|bash|sh|python3?|node|npm|pip|git|docker|systemctl|journalctl|grep|sed|awk)\b", text):
+        return True
+    if re.search(r"https?://", text) and re.search(r"\b(check|test|probe|fetch|call|hit|get|post|curl|open|read|verify|monitor)\b", text):
+        return True
     if re.match(r"^(how|what|why|when|where|who|explain|suggest|recommend|plan)\b", text):
         return False
     if re.match(r"^(write|make)\s+(me\s+)?a\s+plan\b", text):
@@ -5266,16 +5279,16 @@ def _requires_pc_action(prompt: str) -> bool:
         r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrades?|replace|add|append|"
         r"prepend|set|put|generate|produce|rename|overwrite|configure|include|improve|enhance|refactor|"
         r"wire|integrate|design|style|install|uninstall|delete|remove|launch|execute|run|download|"
-        r"upload|move|copy|save|write)\b", text)
+        r"upload|move|copy|save|write|test|check|verify|inspect|monitor|probe|scan)\b", text)
     if not action:
         return False
     target = re.search(
         r"\b(files?|folders?|director(?:y|ies)|websites?|web\s*sites?|sites?|apps?|applications?|"
         r"projects?|code|scripts?|software|desktop|computer|ubuntu|services?|packages?|system|pages?|"
         r"buttons?|logins?|forms?|json|css|html|javascript|styles?|themes?|menus?|nav|routes?|routing|"
-        r"ui|layout|api|backend|database|readme|docs?|documentation|markdown)\b|/[a-zA-Z0-9_.-]+|\b[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,6}\b",
+        r"ui|layout|api|backend|database|readme|docs?|documentation|markdown|commands?|curl|url|https?|endpoints?|reports?|logs?)\b|/[a-zA-Z0-9_.-]+|\b[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,6}\b",
         text)
-    return bool(target or action.group(0) in {"fix", "install", "uninstall", "delete", "remove", "launch", "execute", "run"})
+    return bool(target or action.group(0) in {"fix", "install", "uninstall", "delete", "remove", "launch", "execute", "run", "test", "check", "verify", "inspect", "monitor", "probe", "scan"})
 
 
 def _is_website_build_request(prompt: str) -> bool:
