@@ -278,6 +278,22 @@ def _action_footer(execution_status: str, tool_results: list) -> str:
     return f"Skipped: {skipped} · Risk: {risk}"
 
 
+def _normalize_ollama_messages(messages: list) -> list:
+    system_parts = []
+    out = []
+    for m in messages:
+        role = str((m or {}).get("role") or "")
+        if role == "system":
+            content = str((m or {}).get("content") or "").strip()
+            if content:
+                system_parts.append(content)
+            continue
+        out.append(m)
+    if system_parts:
+        return [{"role": "system", "content": "\n\n".join(system_parts)}] + out
+    return out
+
+
 def _compact_tool_history(messages: list, keep_recent: int = 2, limit: int = 200) -> list:
     """Return a shallow copy with only the newest tool results kept in full.
 
@@ -6570,7 +6586,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 queued_at = time.monotonic()
                 ollama_payload = {
                     "model": active_model,
-                    "messages": _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages,
+                    "messages": _normalize_ollama_messages(_compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages),
                     "tools": [] if force_text_turn else request_tools,
                     "stream": bool(stream_request_id),
                     "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
@@ -6705,7 +6721,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
                     execution_status = (
-                        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results)
+                        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results) and not actions_taken
                         else "task_failed" if task_start_error
                         else "task_queued" if software_tasks
                         else "tools_invoked" if actions_taken
@@ -7304,7 +7320,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
     history = _fit_history(history_input, history_budget)
-    ollama_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]
+    ollama_messages = _normalize_ollama_messages(([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last])
     ollama_payload = {
         "model": model,
         "messages": ollama_messages,
