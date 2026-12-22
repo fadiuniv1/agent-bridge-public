@@ -354,6 +354,7 @@ MAX_OLLAMA_PARALLEL = max(1, min(int(os.getenv("MAX_OLLAMA_PARALLEL", "1")), 4))
 MAX_ACTIVE_JOBS = max(1, min(int(os.getenv("MAX_ACTIVE_JOBS", "2")), 16))
 MAX_QUEUED_JOBS = max(0, min(int(os.getenv("MAX_QUEUED_JOBS", "6")), 100))
 MAX_PENDING_CHAT_REQUESTS = max(1, min(int(os.getenv("MAX_PENDING_CHAT_REQUESTS", "4")), 32))
+MAX_CONCURRENT_CHAT_JOBS = max(1, min(int(os.getenv("MAX_CONCURRENT_CHAT_JOBS", "1")), 8))
 JOB_OUTPUT_MAX_CHARS = max(10000, int(os.getenv("JOB_OUTPUT_MAX_CHARS", "200000")))
 JOB_OUTPUT_FLUSH_BYTES = max(4096, int(os.getenv("JOB_OUTPUT_FLUSH_BYTES", "32768")))
 JOB_OUTPUT_FLUSH_SECONDS = max(0.2, float(os.getenv("JOB_OUTPUT_FLUSH_SECONDS", "0.75")))
@@ -752,6 +753,7 @@ SOFTWARE_TASK_RUNNERS: Dict[str, asyncio.Task] = {}
 SOFTWARE_TASK_CANCEL_REQUESTS = set()
 SOFTWARE_TASK_PAUSE_REQUESTS = set()
 CHAT_REQUEST_RUNNERS: Dict[str, asyncio.Task] = {}
+CHAT_RUN_SLOTS = asyncio.Semaphore(MAX_CONCURRENT_CHAT_JOBS)
 HERMES_STOP_REQUESTS: set = set()
 PAPER_JOB_RUNNERS: Dict[str, asyncio.Task] = {}
 PAPER_CANCEL_REQUESTS: set = set()
@@ -7522,6 +7524,8 @@ async def _resume_hermes_chat_job(request_id: str, payload: dict, run_id: str, l
         _chat_request_event(request_id, "failed", str(exc))
         logger.exception("Resumed Hermes chat job %s failed", request_id)
     finally:
+        if slot_acquired:
+            CHAT_RUN_SLOTS.release()
         CHAT_REQUEST_RUNNERS.pop(request_id, None)
         HERMES_STOP_REQUESTS.discard(request_id)
 
@@ -7562,7 +7566,10 @@ async def _recover_hermes_chat(request_id: str, run_id: str) -> None:
 
 async def _run_chat_request(request_id: str, stable_task_key: str):
     payload: dict = {}
+    slot_acquired = False
     try:
+        await CHAT_RUN_SLOTS.acquire()
+        slot_acquired = True
         with _db() as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT payload_json,status FROM chat_requests WHERE request_id=?", (request_id,)).fetchone()
@@ -7709,6 +7716,8 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         _chat_request_event(request_id, "failed", str(exc))
         logger.exception("Chat job %s failed", request_id)
     finally:
+        if slot_acquired:
+            CHAT_RUN_SLOTS.release()
         CHAT_REQUEST_RUNNERS.pop(request_id, None)
 
 
