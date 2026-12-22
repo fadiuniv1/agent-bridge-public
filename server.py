@@ -5314,6 +5314,13 @@ def add_agent_note(req: AgentNoteReq):
     return {"status": "stored", "note_id": note_id, "source": source, "category": category}
 
 
+def _is_read_only_action_request(prompt: str) -> bool:
+    text = prompt.strip().lower()
+    if re.search(r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrade|replace|add|append|prepend|set|put|generate|produce|rename|overwrite|configure|install|uninstall|delete|remove|move|copy|save|write|download|upload|launch|execute|run)\b", text):
+        return False
+    return bool(re.search(r"\b(read|open|show|cat|list|find|search|grep|tail|head|inspect|check|verify|monitor|probe|scan|get|fetch)\b", text))
+
+
 def _requires_pc_action(prompt: str) -> bool:
     text = prompt.strip().lower()
     if re.match(
@@ -5339,7 +5346,8 @@ def _requires_pc_action(prompt: str) -> bool:
         r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrades?|replace|add|append|"
         r"prepend|set|put|generate|produce|rename|overwrite|configure|include|improve|enhance|refactor|"
         r"wire|integrate|design|style|install|uninstall|delete|remove|launch|execute|run|download|"
-        r"upload|move|copy|save|write|test|check|verify|inspect|monitor|probe|scan)\b", text)
+        r"upload|move|copy|save|write|read|open|show|cat|list|find|search|grep|tail|head|"
+        r"test|check|verify|inspect|monitor|probe|scan)\b", text)
     if not action:
         return False
     target = re.search(
@@ -6699,7 +6707,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    if action_required and not _has_mutating_tool_attempt(tool_results):
+                    if action_required and not _has_mutating_tool_attempt(tool_results) and not _is_read_only_action_request(action_context):
                         max_mutation_recovery = 0 if _is_website_build_request(action_context) else 1
                         if mutation_recovery_turns < max_mutation_recovery:
                             mutation_recovery_turns += 1
