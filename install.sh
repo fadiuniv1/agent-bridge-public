@@ -11,18 +11,43 @@
 #   INSTALL_OLLAMA=1   install Ollama if missing (default 1)
 #   PULL_MODEL=...     optional model to pull after install (default: none)
 #   INSTALL_SUDOERS=1  opt in to passwordless sudo for the service user (default 0)
+#   INSTALL_COMPANIONS=1 optionally enable sibling Convert Hub Docker/systemd services
+#   COMPANION_DIR=...   Convert Hub checkout (default ../convert-hub)
 set -euo pipefail
 # Keep the generated .env, venv and systemd drop-ins private to this user.
 umask 077
 
-INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_URL="${REPO_URL:-https://github.com/fadiuniv1/agent-bridge-public.git}"
+CONVERT_HUB_REPO="${CONVERT_HUB_REPO:-}"
+INSTALL_DIR="${INSTALL_DIR:-$SCRIPT_DIR}"
+# One-click bootstrap: if run outside a clone, clone repo then re-run installer.
+if [[ ! -f "$INSTALL_DIR/server.py" ]]; then
+  command -v git >/dev/null || { echo "git is required for bootstrap install" >&2; exit 1; }
+  BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-$HOME/agent-bridge}"
+  if [[ ! -d "$BOOTSTRAP_DIR/.git" ]]; then
+    echo "[*] Cloning Agent Bridge to $BOOTSTRAP_DIR"
+    git clone "$REPO_URL" "$BOOTSTRAP_DIR"
+  else
+    echo "[*] Using existing Agent Bridge clone at $BOOTSTRAP_DIR"
+    git -C "$BOOTSTRAP_DIR" pull --ff-only || true
+  fi
+  INSTALL_DIR="$BOOTSTRAP_DIR"
+  if [[ -n "$CONVERT_HUB_REPO" && ! -d "${COMPANION_DIR:-$HOME/convert-hub}/.git" ]]; then
+    echo "[*] Cloning Convert Hub to ${COMPANION_DIR:-$HOME/convert-hub}"
+    git clone "$CONVERT_HUB_REPO" "${COMPANION_DIR:-$HOME/convert-hub}"
+  fi
+  exec bash "$INSTALL_DIR/install.sh"
+fi
 PORT="${PORT:-8081}"
 BIND_IP="${BIND_IP:-}"
 INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
 PULL_MODEL="${PULL_MODEL:-}"
 SERVICE_NAME="${SERVICE_NAME:-agent-bridge}"
 INSTALL_SUDOERS="${INSTALL_SUDOERS:-0}"
-USER_NAME="${USER:-snow}"
+INSTALL_COMPANIONS="${INSTALL_COMPANIONS:-0}"
+COMPANION_DIR="${COMPANION_DIR:-$(dirname "$INSTALL_DIR")/convert-hub}"
+USER_NAME="${USER:-$(id -un)}"
 
 say() { printf '\n\033[36m[*]\033[0m %s\n' "$*"; }
 warn() { printf '\n\033[33m[!]\033[0m %s\n' "$*"; }
@@ -31,6 +56,8 @@ fail() { printf '\n\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 [[ "$(uname -s)" == "Linux" ]] || fail "This installer targets Ubuntu/Linux."
 command -v sudo >/dev/null || fail "sudo is required."
 [[ -f "$INSTALL_DIR/server.py" ]] || fail "server.py not found next to install.sh."
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || fail "PORT must be an integer from 1 to 65535."
+[[ "$INSTALL_COMPANIONS" == "0" || "$INSTALL_COMPANIONS" == "1" ]] || fail "INSTALL_COMPANIONS must be 0 or 1."
 
 # 1. Locate bind address
 if [[ -z "$BIND_IP" ]] && command -v tailscale >/dev/null 2>&1; then
@@ -49,7 +76,7 @@ sudo apt-get install -y -qq python3 python3-venv python3-pip sqlite3 curl ca-cer
 
 # 3. Python environment
 say "Creating Python virtual environment"
-python3 -m venv "$INSTALL_DIR/venv"
+[[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
 "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
 "$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
 
@@ -77,6 +104,10 @@ if [[ "$INSTALL_OLLAMA" == "1" ]] && ! command -v ollama >/dev/null 2>&1; then
 else
   warn "Ollama not installed (set INSTALL_OLLAMA=1) or already present."
 fi
+if command -v ollama >/dev/null 2>&1 && systemctl list-unit-files ollama.service >/dev/null 2>&1; then
+  sudo systemctl enable ollama.service
+  sudo systemctl start ollama.service
+fi
 if [[ -n "$PULL_MODEL" ]] && command -v ollama >/dev/null 2>&1; then
   say "Pulling model $PULL_MODEL (this can take several minutes)"
   ollama pull "$PULL_MODEL" || warn "Model pull failed; run 'ollama pull $PULL_MODEL' later."
@@ -95,8 +126,8 @@ say "Installing systemd service"
 sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" >/dev/null <<EOF
 [Unit]
 Description=Remote AI Agent Bridge FastAPI Service ($SERVICE_NAME)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
 
 [Service]
 Type=simple
@@ -126,6 +157,55 @@ fi
 sudo systemctl daemon-reload
 sudo systemctl enable --now "${SERVICE_NAME}.service"
 
+# Optional sibling Command Center and Docker Compose stack. Never clone or overwrite it implicitly.
+if [[ "$INSTALL_COMPANIONS" == "1" ]]; then
+  [[ -f "$COMPANION_DIR/docker-compose.yml" ]] || fail "Companion checkout not found: $COMPANION_DIR/docker-compose.yml"
+  [[ -f "$COMPANION_DIR/portal.py" ]] || fail "Companion portal not found: $COMPANION_DIR/portal.py"
+  command -v docker >/dev/null || fail "Docker is required for companion setup. Install Docker Engine and Compose plugin first."
+  docker compose version >/dev/null 2>&1 || fail "Docker Compose plugin unavailable."
+  sudo systemctl enable docker.service
+  sudo install -m 0644 /dev/null /etc/systemd/system/convert-stack.service
+  sudo tee /etc/systemd/system/convert-stack.service >/dev/null <<STACK_EOF
+[Unit]
+Description=Convert Hub container stack
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=$COMPANION_DIR
+ExecStart=/usr/bin/docker compose -f $COMPANION_DIR/docker-compose.yml up -d
+ExecStop=/usr/bin/docker compose -f $COMPANION_DIR/docker-compose.yml down
+
+[Install]
+WantedBy=multi-user.target
+STACK_EOF
+  sudo tee /etc/systemd/system/convert-hub.service >/dev/null <<PORTAL_EOF
+[Unit]
+Description=Convert Hub portal
+Requires=convert-stack.service
+After=convert-stack.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$USER_NAME
+WorkingDirectory=$COMPANION_DIR
+ExecStart=/usr/bin/python3 $COMPANION_DIR/portal.py --bind $BIND_IP --port 8888
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+PORTAL_EOF
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now convert-stack.service convert-hub.service
+else
+  say "Companion setup skipped; set INSTALL_COMPANIONS=1 and COMPANION_DIR=... to opt in."
+fi
+
 # 8. Tests + health
 say "Running unit tests"
 "$INSTALL_DIR/venv/bin/python" -m py_compile server.py watchdog.py
@@ -138,7 +218,10 @@ for i in $(seq 1 30); do
   fi
   sleep 1
 done
-curl -fsS "http://${BIND_IP}:${PORT}/api/version" || fail "Service did not become healthy; check: sudo journalctl -u $SERVICE_NAME -n 100"
+curl -fsS --max-time 5 "http://${BIND_IP}:${PORT}/api/version" || fail "Service did not become healthy; check: sudo journalctl -u $SERVICE_NAME -n 100"
+if [[ "$INSTALL_COMPANIONS" == "1" ]]; then
+  curl -fsS --max-time 5 "http://${BIND_IP}:8888/api/health" >/dev/null || fail "Command Center health failed; check: sudo journalctl -u convert-hub -n 100"
+fi
 
 printf '\n\033[32m[ok]\033[0m Agent Bridge installed and enabled at boot.\n'
 echo "  Health:   http://${BIND_IP}:${PORT}/api/health"

@@ -11,7 +11,21 @@
 #   PULL_MODEL=...         optional model to pull after install
 set -euo pipefail
 
-INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_URL="${REPO_URL:-https://github.com/fadiuniv1/agent-bridge-public.git}"
+INSTALL_DIR="${INSTALL_DIR:-$SCRIPT_DIR}"
+if [[ ! -f "$INSTALL_DIR/server.py" ]]; then
+  command -v git >/dev/null || { echo "git is required for bootstrap install" >&2; exit 1; }
+  BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-$HOME/agent-bridge}"
+  if [[ ! -d "$BOOTSTRAP_DIR/.git" ]]; then
+    echo "[*] Cloning Agent Bridge to $BOOTSTRAP_DIR"
+    git clone "$REPO_URL" "$BOOTSTRAP_DIR"
+  else
+    echo "[*] Using existing Agent Bridge clone at $BOOTSTRAP_DIR"
+    git -C "$BOOTSTRAP_DIR" pull --ff-only || true
+  fi
+  INSTALL_DIR="$BOOTSTRAP_DIR"
+fi
 PORT="${PORT:-8081}"
 BIND_IP="${BIND_IP:-}"
 INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
@@ -28,12 +42,14 @@ command -v brew >/dev/null || fail "Homebrew is required (https://brew.sh)."
 [[ -f "$INSTALL_DIR/server.py" ]] || fail "server.py not found next to install-mac.sh."
 
 say "Installing Agent Bridge for macOS"
-mkdir -p "$BRIDGE_DIR"
+mkdir -p "$BRIDGE_DIR" "$HOME/Library/LaunchAgents"
 
 if ! command -v python3 >/dev/null; then
   say "Installing Python via Homebrew"
   brew install python
 fi
+
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || fail "PORT must be an integer from 1 to 65535."
 
 if [[ -z "$BIND_IP" ]] && command -v tailscale >/dev/null 2>&1; then
   BIND_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
@@ -53,15 +69,17 @@ if [[ "$INSTALL_OLLAMA" == "1" ]] && ! command -v ollama >/dev/null; then
 fi
 
 ENV_FILE="$BRIDGE_DIR/agent-bridge.env"
-(
-  umask 077
-  {
-    echo "AGENT_BRIDGE_HOST=$BIND_IP"
-    echo "AGENT_BRIDGE_PORT=$PORT"
-    echo "HOME_DIR=$HOME"
-    [[ -n "${BRIDGE_API_TOKEN:-}" ]] && echo "BRIDGE_API_TOKEN=$BRIDGE_API_TOKEN"
-  } > "$ENV_FILE"
-)
+if [[ ! -f "$ENV_FILE" ]]; then
+  (
+    umask 077
+    {
+      echo "AGENT_BRIDGE_HOST=$BIND_IP"
+      echo "AGENT_BRIDGE_PORT=$PORT"
+      echo "HOME_DIR=$HOME"
+      [[ -n "${BRIDGE_API_TOKEN:-}" ]] && echo "BRIDGE_API_TOKEN=$BRIDGE_API_TOKEN"
+    } > "$ENV_FILE"
+  )
+fi
 chmod 600 "$ENV_FILE"
 
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
@@ -88,6 +106,15 @@ PLIST_EOF
 
 launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-say "Installed and launched launchd job ${LABEL}."
-say "Bridge URL: http://${BIND_IP}:${PORT}"
+say "Waiting for bounded health check"
+healthy=0
+for i in $(seq 1 30); do
+  if curl -fsS --max-time 3 "http://${BIND_IP}:${PORT}/api/health" >/dev/null 2>&1; then
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+[[ "$healthy" == "1" ]] || fail "Bridge health check failed; inspect $LOG and launchctl print gui/$(id -u)/${LABEL}."
+say "Installed and healthy at http://${BIND_IP}:${PORT} (starts at user login)."
 [[ -n "$PULL_MODEL" ]] && ollama pull "$PULL_MODEL"
