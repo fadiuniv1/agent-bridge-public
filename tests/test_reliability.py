@@ -1129,6 +1129,23 @@ class ActionClassificationTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 self.assertFalse(server._requires_pc_action(prompt))
 
+    def test_live_status_reads_are_not_actions(self):
+        for prompt in (
+            "show recent server logs",
+            "show recent jobs status",
+            "check current system CPU and memory status",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(server._requires_pc_action(prompt))
+
+    def test_mixed_status_and_mutation_stays_action(self):
+        for prompt in (
+            "show recent server logs and fix the crash",
+            "check system status and restart agent-bridge",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(server._requires_pc_action(prompt))
+
     def test_edit_prompt_routes_strong_model(self):
         prompt = "Change /home/snow/a.txt to contain: updated"
         model, fast = server.select_chat_model(

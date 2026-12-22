@@ -5338,6 +5338,14 @@ def _requires_pc_action(prompt: str) -> bool:
         return True
     if re.search(r"https?://", text) and re.search(r"\b(check|test|probe|fetch|call|hit|get|post|curl|open|read|verify|monitor)\b", text):
         return True
+    # Deterministic live-status queries (e.g. "show recent server logs") are
+    # answered by grounded host tools, not model-driven PC action turns. Keep
+    # mixed prompts that ask for mutations classified as actions.
+    if _is_live_system_status_request(text) and not re.search(
+        r"\b(fix|create|build|write|edit|modify|change|update|delete|remove|install|restart|save|generate)\b",
+        text,
+    ):
+        return False
     if re.match(r"^(how|what|why|when|where|who|explain|suggest|recommend|plan)\b", text):
         return False
     if re.match(r"^(write|make)\s+(me\s+)?a\s+plan\b", text):
