@@ -2030,6 +2030,22 @@ class StatsClassificationTests(IsolatedDatabaseTestCase):
         self.assertEqual(bucket["no_change"], 0)
 
 
+
+
+class HermesRecoveryCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_hermes_chat_job_cleans_up_without_slot_permit(self):
+        import server as srv
+
+        request_id = "hermes-recovery-cleanup-test"
+        srv.CHAT_REQUEST_RUNNERS[request_id] = asyncio.current_task()
+        srv.HERMES_STOP_REQUESTS.add(request_id)
+        outcome = {"status": "completed", "response": "ok"}
+        with patch.object(srv.hb, "resume_chat_job", new_callable=AsyncMock, return_value=outcome), \
+                patch.object(srv, "_finalize_hermes_chat") as finalize:
+            await srv._resume_hermes_chat_job(request_id, {"session_id": "s1"}, "run-1", 1)
+        finalize.assert_called_once_with(request_id, {"session_id": "s1"}, outcome)
+        self.assertNotIn(request_id, srv.CHAT_REQUEST_RUNNERS)
+        self.assertNotIn(request_id, srv.HERMES_STOP_REQUESTS)
 if __name__ == "__main__":
     unittest.main()
 

@@ -7556,11 +7556,10 @@ async def _resume_hermes_chat_job(request_id: str, payload: dict, run_id: str, l
         _chat_request_event(request_id, "failed", str(exc))
         logger.exception("Resumed Hermes chat job %s failed", request_id)
     finally:
-        if slot_acquired:
-            CHAT_RUN_SLOTS.release()
+        # Recovery tasks do not hold a CHAT_RUN_SLOTS permit; only clean up
+        # the runner bookkeeping owned by this task.
         CHAT_REQUEST_RUNNERS.pop(request_id, None)
         HERMES_STOP_REQUESTS.discard(request_id)
-
 
 async def _recover_hermes_chat(request_id: str, run_id: str) -> None:
     """Restart recovery for one running Hermes-backed chat job."""
