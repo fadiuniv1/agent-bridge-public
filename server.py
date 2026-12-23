@@ -2101,6 +2101,54 @@ class BingResultsParser(HTMLParser):
             self.current = None
 
 
+class BraveResultsParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self.current = None
+        self.capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "div" and "snippet" in classes and "data-pos" in attrs:
+            self.current = {"title": "", "url": "", "snippet": ""}
+        elif self.current and tag == "a" and attrs.get("href", "").startswith("http") and not self.current["url"]:
+            href = attrs["href"]
+            if "search.brave.com" not in href:
+                self.current["url"] = href
+                self.capture = "title"
+        elif self.current and tag == "div" and any(c in ("snippet-description", "content") for c in classes):
+            self.capture = "snippet"
+
+    def handle_data(self, data):
+        if self.current and self.capture:
+            self.current[self.capture] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.capture == "title":
+            self.capture = None
+        elif tag == "div" and self.capture == "snippet":
+            self.capture = None
+            if self.current and self.current["title"] and self.current["url"]:
+                self.results.append({
+                    "title": self.current["title"].strip(),
+                    "url": self.current["url"].strip(),
+                    "snippet": self.current["snippet"].strip(),
+                })
+                self.current = None
+
+    def close(self):
+        super().close()
+        if self.current and self.current["title"] and self.current["url"]:
+            self.results.append({
+                "title": self.current["title"].strip(),
+                "url": self.current["url"].strip(),
+                "snippet": self.current["snippet"].strip(),
+            })
+            self.current = None
+
+
 def _unwrap_search_url(raw_url: str) -> str:
     try:
         parsed = urlparse(raw_url)
@@ -2137,8 +2185,9 @@ def search_web_results(query: str, max_results: int = 5) -> dict:
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"}
     failures = []
     providers = [
-        ("DuckDuckGo", "https://html.duckduckgo.com/html/", SearchResultsParser),
         ("Bing", "https://www.bing.com/search", BingResultsParser),
+        ("Brave", "https://search.brave.com/search", BraveResultsParser),
+        ("DuckDuckGo", "https://html.duckduckgo.com/html/", SearchResultsParser),
     ]
     for provider, endpoint, parser_type in providers:
         try:
