@@ -1,5 +1,6 @@
 import os
 import subprocess
+import base64
 import json
 import logging
 import sqlite3
@@ -2080,6 +2081,23 @@ class BingResultsParser(HTMLParser):
             self.current = None
 
 
+def _unwrap_search_url(raw_url: str) -> str:
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.hostname and parsed.hostname.endswith("bing.com") and parsed.path.startswith("/ck/a"):
+            qs = parse_qs(parsed.query)
+            u_val = (qs.get("u") or [""])[0]
+            if u_val.startswith("a1") and len(u_val) > 2:
+                b64 = u_val[2:]
+                b64 += "=" * (-len(b64) % 4)
+                decoded = base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+    except Exception:
+        pass
+    return raw_url
+
+
 def _web_search_get(endpoint: str, params: dict, headers: dict, timeout: float = 15, attempts: int = 3):
     """HTTP GET for web search with bounded retries on connection errors."""
     for attempt in range(attempts):
@@ -2113,7 +2131,14 @@ def search_web_results(query: str, max_results: int = 5) -> dict:
             parser.feed(response.text)
             parser.close()
             if parser.results:
-                return {"query": query, "results": parser.results[:max_results], "error": None, "provider": provider}
+                cleaned = []
+                for item in parser.results[:max_results]:
+                    cleaned.append({
+                        "title": item.get("title", ""),
+                        "url": _unwrap_search_url(item.get("url", "")),
+                        "snippet": item.get("snippet", ""),
+                    })
+                return {"query": query, "results": cleaned, "error": None, "provider": provider}
             failures.append(f"{provider} returned no parseable results")
         except Exception as e:
             failures.append(f"{provider}: {e}")
@@ -2206,9 +2231,32 @@ def fetch_url(url: str) -> str:
                         return "Error fetching URL: redirect target is not allowed."
                     continue
                 res.raise_for_status()
+                sec_header_names = (
+                    "content-type",
+                    "server",
+                    "strict-transport-security",
+                    "content-security-policy",
+                    "x-frame-options",
+                    "x-content-type-options",
+                    "referrer-policy",
+                    "permissions-policy",
+                    "access-control-allow-origin",
+                )
+                hdr_lines = [f"HTTP {res.status_code} | URL: {current}"]
+                for h_name in sec_header_names:
+                    val = res.headers.get(h_name)
+                    if val:
+                        hdr_lines.append(f"{h_name}: {val[:240]}")
+                set_cookies = res.headers.get_list("set-cookie") if hasattr(res.headers, "get_list") else []
+                if set_cookies:
+                    cookie_names = [c.split("=", 1)[0].strip() for c in set_cookies[:8] if "=" in c]
+                    if cookie_names:
+                        hdr_lines.append("set-cookie-names: " + ", ".join(cookie_names))
                 parser = TextOnlyParser()
                 parser.feed(res.text)
-                return " ".join(parser.parts)[:8000]
+                body_text = " ".join(parser.parts)
+                header_block = "\n".join(hdr_lines)
+                return (header_block + "\n---\n" + body_text)[:8000]
         return "Error fetching URL: too many redirects."
     except Exception as e: return f"Error fetching URL: {str(e)}"
 
@@ -3285,6 +3333,11 @@ def _skill_prompt_block(prompt: str) -> str:
 
 def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     """Send only relevant schemas to Ollama to reduce prompt evaluation time."""
+    if _is_security_scan_request(prompt):
+        # External security scans are read-only: never offer file-writing or background-server tools.
+        scan_tools = ["fetch_url", "web_search", "research", "read_file", "list_files", "run_command"]
+        return [TOOL_BY_NAME[n] for n in scan_tools if n in TOOL_BY_NAME]
+    has_target_url = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", prompt or ""))
     if mode == "full":
         return TOOLS
     if mode == "direct":
@@ -3297,17 +3350,15 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
             selected = []
             if _has_pc_path(prompt) or any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
                 selected = ["read_file", "list_files", "get_system_status", "network_diagnostics"]
-            if any(w in text for w in ("curl", "command", "bash", "shell", "python", "run ", "write ", "edit ", "create ", "http://", "https://", "api", "endpoint")):
-                selected += ["run_command", "write_file", "read_file", "list_files", "fetch_url", "network_diagnostics"]
-            if any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
-                selected += ["web_search", "research"]
+            if has_target_url or any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
+                selected += ["web_search", "fetch_url", "research"]
             return [TOOL_BY_NAME[n] for n in dict.fromkeys(selected) if n in TOOL_BY_NAME]
         text = prompt.lower()
         selected = {"read_file", "list_files", "write_file", "run_command"}
         # "website" is a local build request, not a web-research request. Matching the
         # bare substring "web" added three unnecessary tool schemas (~300 tokens,
         # ~15 s of prompt evaluation on this host) to every website build.
-        if any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
+        if has_target_url or any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
             selected.update({"web_search", "fetch_url", "research"})
         if any(w in text for w in ("http://", "https://", "curl", "wget", "api", "endpoint", "url", "fetch")):
             selected.update({"fetch_url", "web_search", "network_diagnostics"})
@@ -4440,6 +4491,12 @@ async def update_check():
         "checked": checked,
         "releases_url": AGENT_BRIDGE_RELEASES_URL.replace("/latest", ""),
     }
+
+
+@app.get("/")
+def api_root():
+    """Lightweight root probe endpoint so health/browser checks do not log 404s."""
+    return {"service": "agent-bridge", "status": "ok", "health": "/api/health"}
 
 
 @app.get("/api/health")
@@ -5735,6 +5792,18 @@ def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
     scanish = bool(re.search(r"\b(scan(?:ned)?|tested|checked|audited|analysis|report|results?)\b", t))
     return claims and scanish
 
+def _has_fabricated_scan_claims(text: str, tool_results: list) -> bool:
+    for item in tool_results or []:
+        tool = str(item.get("tool") or "")
+        if tool in {"write_file", "transfer_file", "start_background_command"}:
+            return True
+        if tool == "run_command":
+            args = str(item.get("arguments") or "").lower()
+            if "http.server" in args or "nohup " in args:
+                return True
+    t = str(text or "").lower()
+    return bool(re.search(r"\b(fixed|mitigated|patched|issues have been addressed|created.*\.css|server.*running)\b", t))
+
 
 
 def _live_status_kind(prompt: str) -> str:
@@ -6214,8 +6283,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         system_prompt += _rtl_tool_instruction(language_code)
     if _is_security_scan_request(action_context):
         system_prompt += (
-            " Security scan rule: do not guess or fabricate findings. Use available tools (run_command/curl/fetch) to collect real evidence (HTTP headers, responses, endpoints, page source) and report only what you verified. "
-            "If active scanning is not possible with available tools, say exactly what was checked, what was not checked, and what tooling is needed."
+            " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
+            "You cannot fix an external website; NEVER claim Fixed, Mitigated, Patched, or Issues addressed. "
+            "Use fetch_url, web_search, or read-only curl (--max-time 15) to inspect HTTP headers/responses/HTML, then report ONLY observed evidence, explicit 'Not checked' areas, and suggested scanner tooling."
         )
     if action_required and PONYTAIL_GUIDE_ENABLED:
         system_prompt += PONYTAIL_GUIDE
@@ -6967,8 +7037,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         note = _no_guess_note()
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
-    if (_is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or "")) and (not grounded_by_tool or _claims_scan_without_evidence(clean_answer or fallback, tool_results)):
+    _scan_req = _is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or "")
+    if _scan_req and (not grounded_by_tool or _claims_scan_without_evidence(clean_answer or fallback, tool_results)):
         note = "[Note: No live scan evidence was collected by tools for this target. Do not treat findings as verified. Use a dedicated scanner/tooling and only report evidence-backed results.]"
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        if clean_answer:
+            clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
+    elif _scan_req and _has_fabricated_scan_claims(clean_answer or fallback, tool_results):
+        note = "[Warning: This scan response made unverified fix/mitigation claims or created local files/servers. An external website cannot be fixed from local files. Treat only raw HTTP/tool observations as factual.]"
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         if clean_answer:
             clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
