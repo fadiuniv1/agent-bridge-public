@@ -4449,6 +4449,8 @@ def api_health():
         counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
         task_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM software_tasks GROUP BY status")}
         chat_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM chat_requests GROUP BY status")}
+    chat_counts.setdefault("running", 0)
+    chat_counts.setdefault("queued", 0)
         stale_tasks = conn.execute("SELECT COUNT(*) FROM software_tasks WHERE status='running' AND heartbeat_at!='' AND julianday(heartbeat_at) < julianday('now','-5 minutes')").fetchone()[0]
     return {
         "status": "ok",
