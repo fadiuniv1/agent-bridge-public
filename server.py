@@ -5790,10 +5790,21 @@ def _is_explicit_tool_request(prompt: str) -> bool:
 def _no_guess_note() -> str:
     return "[Note: No tools were run for this answer, so live system data was not verified.]"
 
+def _extract_target_urls(prompt: str) -> list[str]:
+    text = prompt or ""
+    urls = [u.rstrip('.,;)"<>\'') for u in re.findall(r'https?://\S+', text, flags=re.IGNORECASE)]
+    if urls:
+        return list(dict.fromkeys(urls))
+    domains = re.findall(r"\b([a-zA-Z0-9-]+\.(?:com|net|org|io|dev|app|ai|co|uk|de|fr|il|info|biz|me|xyz|edu|gov)(?:\.[a-zA-Z]{2,})?)\b", text, flags=re.IGNORECASE)
+    return list(dict.fromkeys([f"https://{d}" for d in domains]))
+
+
 def _is_security_scan_request(prompt: str) -> bool:
     text = (prompt or "").lower()
-    has_target = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", text))
-    asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security review|bug(?:s)?|exploit)\b", text))
+    if _is_website_build_request(text):
+        return False
+    has_target = bool(_extract_target_urls(text))
+    asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|check|inspect|test|analy[sz]e|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security|bug(?:s)?|exploit|headers?|webpage|website|site|page)\b", text))
     return has_target and asks_scan
 
 def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
@@ -6301,6 +6312,25 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         system_prompt += skill_block
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
+    if _is_security_scan_request(action_context):
+        target_urls = _extract_target_urls(action_context)[:2]
+        for t_url in target_urls:
+            try:
+                fetched_body = await asyncio.to_thread(fetch_url, t_url)
+                actions_taken.append(f"fetch_url({t_url})")
+                tool_results.append({
+                    "tool": "fetch_url",
+                    "arguments": {"url": t_url},
+                    "output": fetched_body,
+                    "ok": not str(fetched_body).startswith("Fetch error"),
+                })
+                system_prompt += (
+                    f"\n\nLive internet fetch_url({t_url}) result already retrieved for you:\n"
+                    f"{str(fetched_body)[:3500]}\n"
+                    "Base your analysis strictly on this live HTTP response and headers (and any additional fetch_url/web_search calls you make)."
+                )
+            except Exception as exc:
+                logger.warning("Pre-fetch failed for %s: %s", t_url, exc)
     if _is_security_scan_request(action_context):
         system_prompt += (
             " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
