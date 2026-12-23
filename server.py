@@ -4080,9 +4080,9 @@ def api_health():
         counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
         task_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM software_tasks GROUP BY status")}
         chat_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM chat_requests GROUP BY status")}
+        stale_tasks = conn.execute("SELECT COUNT(*) FROM software_tasks WHERE status='running' AND heartbeat_at!='' AND julianday(heartbeat_at) < julianday('now','-5 minutes')").fetchone()[0]
     chat_counts.setdefault("running", 0)
     chat_counts.setdefault("queued", 0)
-        stale_tasks = conn.execute("SELECT COUNT(*) FROM software_tasks WHERE status='running' AND heartbeat_at!='' AND julianday(heartbeat_at) < julianday('now','-5 minutes')").fetchone()[0]
     return {
         "status": "ok",
         "uptime_seconds": round(time.monotonic() - SERVER_STARTED_MONOTONIC, 1),
@@ -4488,6 +4488,9 @@ def _requires_pc_action(prompt: str) -> bool:
         return False
     if re.match(r"^(write|make)\s+(me\s+)?a\s+plan\b", text):
         return False
+    # Security scan/audit requests with a concrete target should use tools (curl/fetch) and produce evidence.
+    if re.search(r"\b(scan|audit|pentest|pen test|check|test)\b", text) and re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", text) and re.search(r"\b(xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|vulnerabilit(?:y|ies)|security|bug(?:s)?|exploit|headers?|ports?)\b", text):
+        return True
     action = re.search(
         r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrades?|replace|add|append|"
         r"prepend|set|put|generate|produce|rename|overwrite|configure|include|improve|enhance|refactor|"
@@ -4687,6 +4690,29 @@ def _is_explicit_tool_request(prompt: str) -> bool:
 
 def _no_guess_note() -> str:
     return "[Note: No tools were run for this answer, so live system data was not verified.]"
+
+def _is_security_scan_request(prompt: str) -> bool:
+    text = (prompt or "").lower()
+    has_target = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", text))
+    asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security review|bug(?:s)?|exploit)\b", text))
+    return has_target and asks_scan
+
+def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
+    # If evidence-gathering tools ran, don't flag.
+    for item in tool_results or []:
+        tool = str(item.get("tool") or "")
+        if tool in {"fetch_url", "web_search", "run_command", "start_background_command", "research"}:
+            return False
+        blob = (str(item.get("output") or "") + " " + str(item.get("arguments") or "")).lower()
+        if "http://" in blob or "https://" in blob or "curl " in blob:
+            return False
+    t = str(text or "").lower()
+    if not t:
+        return False
+    claims = bool(re.search(r"\b(found|detected|vulnerable|vulnerability|exploit|xss|sqli|sql injection|csrf|ssrf|rce|lfi|open redirect|exposed|leaked|injection|misconfigur)\b", t))
+    scanish = bool(re.search(r"\b(scan(?:ned)?|tested|checked|audited|analysis|report|results?)\b", t))
+    return claims and scanish
+
 
 
 def _live_status_kind(prompt: str) -> str:
@@ -5080,8 +5106,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     history = get_session_history(req.session_id, limit=24 if provisional_action else 12)
     action_context = user_prompt
     referential = bool(re.search(
-        r"\b(it|here|this|same|that|website|site|project|app)\b", user_prompt.lower()))
-    if session_state["last_success"] and (_is_action_continuation(user_prompt) or referential):
+        r"\b(it|this|that|same|here|above)\b", user_prompt.lower()))
+    has_explicit_url = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:/[^\s]*)?", user_prompt))
+    # A new URL/domain usually means a new task; only explicit continuation phrases override that.
+    continuation = _is_action_continuation(user_prompt) or (referential and not has_explicit_url)
+    if session_state["last_success"] and continuation:
         success = session_state["last_success"]
         goal = str(success.get("goal") or "").strip()
         if goal:
@@ -5138,6 +5167,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     action_required = _requires_pc_action(action_context)
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
+    if _is_security_scan_request(action_context):
+        system_prompt += (
+            " Security scan rule: do not guess or fabricate findings. Use available tools (run_command/curl/fetch) to collect real evidence (HTTP headers, responses, endpoints, page source) and report only what you verified. "
+            "If active scanning is not possible with available tools, say exactly what was checked, what was not checked, and what tooling is needed."
+        )
     if action_required and PONYTAIL_GUIDE_ENABLED:
         system_prompt += PONYTAIL_GUIDE
     if (_is_cloud_model(req.model) and not action_required
@@ -5863,15 +5897,27 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         note = _no_guess_note()
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
+    if (_is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or "")) and (not grounded_by_tool or _claims_scan_without_evidence(clean_answer or fallback, tool_results)):
+        note = "[Note: No live scan evidence was collected by tools for this target. Do not treat findings as verified. Use a dedicated scanner/tooling and only report evidence-backed results.]"
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        if clean_answer:
+            clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
     if execution_status == "not_executed":
         bare_text = chat_error or ""
         question = _clean_noop_answer(bare_text)
-        fallback = _localize_final_answer(
-            "No PC changes were made: the model did not invoke a change tool.",
-            reply_language,
-        )
-        if question:
-            fallback += "\n\n" + question
+        if _is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or ""):
+            fallback = _localize_final_answer(
+                "I could not complete an evidence-backed scan because the model did not run any inspection tools. No findings were verified.",
+                reply_language,
+            )
+            fallback += "\n\n[Note: No live scan evidence was collected. Do not treat this as a security assessment. A real scan needs tool-based checks (HTTP headers/body, endpoints, auth/cookie behavior) or a dedicated scanner.]"
+        else:
+            fallback = _localize_final_answer(
+                "No PC changes were made: the model did not invoke a change tool.",
+                reply_language,
+            )
+            if question:
+                fallback += "\n\n" + question
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
