@@ -203,6 +203,26 @@ def _action_footer(execution_status: str, tool_results: list) -> str:
     return f"Skipped: {skipped} · Risk: {risk}"
 
 
+def _sanitize_ollama_messages(msgs: list) -> list:
+    """Ensure Ollama chat templates only see system messages at index 0."""
+    if not msgs:
+        return msgs
+    sys_parts = []
+    other = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "system":
+            c = str(m.get("content") or "").strip()
+            if c:
+                sys_parts.append(c)
+        else:
+            other.append(m)
+    if not sys_parts:
+        return other
+    return [{"role": "system", "content": "\n\n".join(sys_parts)}] + other
+
+
 def _compact_tool_history(messages: list, keep_recent: int = 2, limit: int = 200) -> list:
     """Return a shallow copy with only the newest tool results kept in full.
 
@@ -5647,7 +5667,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 queued_at = time.monotonic()
                 ollama_payload = {
                     "model": active_model,
-                    "messages": _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages,
+                    "messages": _sanitize_ollama_messages(_compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages),
                     "tools": [] if force_text_turn else request_tools,
                     "stream": bool(stream_request_id),
                     "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
@@ -5760,7 +5780,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    if action_required and not _has_mutating_tool_attempt(tool_results):
+                    is_readonly_scan = _is_security_scan_request(action_context)
+                    if action_required and not is_readonly_scan and not _has_mutating_tool_attempt(tool_results):
                         max_mutation_recovery = 0 if _is_website_build_request(action_context) else 1
                         if mutation_recovery_turns < max_mutation_recovery:
                             mutation_recovery_turns += 1
@@ -5782,7 +5803,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
                     execution_status = (
-                        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results)
+                        "not_executed" if (action_required and not is_readonly_scan and not _has_mutating_tool_attempt(tool_results))
+                        else "not_executed" if (is_readonly_scan and not tool_results)
                         else "task_failed" if task_start_error
                         else "task_queued" if software_tasks
                         else "tools_invoked" if actions_taken
@@ -5955,7 +5977,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
-        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results)
+        "not_executed" if (action_required and not _is_security_scan_request(action_context) and not _has_mutating_tool_attempt(tool_results))
         else "task_failed" if task_start_error
         else "task_queued" if software_tasks
         else "tools_invoked" if actions_taken
