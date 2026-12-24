@@ -4928,46 +4928,65 @@ def reset_session_endpoint(session_id: str):
 
 
 @app.post("/api/conversations/clear")
-def clear_all_conversations(confirm: bool = False, include_active: bool = False):
-    """Clear past server-side conversation history. Requires confirm=true."""
-    if not confirm:
-        raise HTTPException(status_code=409, detail="Set confirm=true to clear all past server-side conversations.")
+def clear_all_conversations(confirm: bool = False, include_active: bool = False, dry_run: bool = False):
+    """Clear past server-side conversation history. Requires confirm=true unless dry_run=true."""
+    if not confirm and not dry_run:
+        raise HTTPException(status_code=409, detail="Set confirm=true to clear all past server-side conversations (or dry_run=true to preview counts).")
     with _db() as conn:
         active = conn.execute(
             "SELECT COUNT(*) FROM chat_requests WHERE status IN ('queued','running')"
         ).fetchone()[0]
-        if active and not include_active:
+        if active and not include_active and not dry_run:
             raise HTTPException(
                 status_code=409,
                 detail=f"{active} chat request(s) are still queued/running. Stop them first, or pass include_active=true.",
             )
         # Conversation/session history (past chats).
         msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        session_state_count = conn.execute("SELECT COUNT(*) FROM session_state").fetchone()[0]
+        session_turns_count = conn.execute("SELECT COUNT(*) FROM session_turns").fetchone()[0]
+        session_turns_archive_count = conn.execute("SELECT COUNT(*) FROM session_turns_archive").fetchone()[0]
+        session_summaries_count = conn.execute("SELECT COUNT(*) FROM session_summaries").fetchone()[0]
+        # Request/event history: keep active queued/running rows unless explicitly included.
+        if include_active:
+            req_count = conn.execute("SELECT COUNT(*) FROM chat_requests").fetchone()[0]
+            evt_count = conn.execute("SELECT COUNT(*) FROM chat_request_events").fetchone()[0]
+        else:
+            req_count = conn.execute(
+                "SELECT COUNT(*) FROM chat_requests WHERE status NOT IN ('queued','running')"
+            ).fetchone()[0]
+            evt_count = conn.execute(
+                "SELECT COUNT(*) FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests WHERE status NOT IN ('queued','running'))"
+            ).fetchone()[0]
+        result = {
+            "cleared": False if dry_run else True,
+            "dry_run": dry_run,
+            "messages_deleted": int(msg_count),
+            "session_state_deleted": int(session_state_count),
+            "session_turns_deleted": int(session_turns_count),
+            "session_turns_archive_deleted": int(session_turns_archive_count),
+            "session_summaries_deleted": int(session_summaries_count),
+            "chat_requests_deleted": int(req_count),
+            "chat_request_events_deleted": int(evt_count),
+            "active_requests_preserved": 0 if include_active else int(active),
+        }
+        if dry_run:
+            return result
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM session_state")
         conn.execute("DELETE FROM session_turns")
         conn.execute("DELETE FROM session_turns_archive")
         conn.execute("DELETE FROM session_summaries")
-        # Request/event history: keep active queued/running rows unless explicitly included.
         if include_active:
-            req_count = conn.execute("SELECT COUNT(*) FROM chat_requests").fetchone()[0]
             conn.execute("DELETE FROM chat_request_events")
             conn.execute("DELETE FROM chat_requests")
         else:
-            req_count = conn.execute(
-                "SELECT COUNT(*) FROM chat_requests WHERE status NOT IN ('queued','running')"
-            ).fetchone()[0]
             conn.execute(
                 "DELETE FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests WHERE status NOT IN ('queued','running'))"
             )
             conn.execute("DELETE FROM chat_requests WHERE status NOT IN ('queued','running')")
         conn.commit()
-    return {
-        "cleared": True,
-        "messages_deleted": int(msg_count),
-        "chat_requests_deleted": int(req_count),
-        "active_requests_preserved": 0 if include_active else int(active),
-    }
+    return result
 
 
 _YOLO_SESSION = None
