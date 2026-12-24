@@ -4907,6 +4907,168 @@ def reset_session_endpoint(session_id: str):
     clear_session_history(session_id)
     return {"session_id": session_id, "status": "cleared"}
 
+
+@app.post("/api/conversations/clear")
+def clear_all_conversations(confirm: bool = False, include_active: bool = False):
+    """Clear past server-side conversation history. Requires confirm=true."""
+    if not confirm:
+        raise HTTPException(status_code=409, detail="Set confirm=true to clear all past server-side conversations.")
+    with _db() as conn:
+        active = conn.execute(
+            "SELECT COUNT(*) FROM chat_requests WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+        if active and not include_active:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{active} chat request(s) are still queued/running. Stop them first, or pass include_active=true.",
+            )
+        # Conversation/session history (past chats).
+        msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM session_state")
+        conn.execute("DELETE FROM session_turns")
+        conn.execute("DELETE FROM session_turns_archive")
+        conn.execute("DELETE FROM session_summaries")
+        # Request/event history: keep active queued/running rows unless explicitly included.
+        if include_active:
+            req_count = conn.execute("SELECT COUNT(*) FROM chat_requests").fetchone()[0]
+            conn.execute("DELETE FROM chat_request_events")
+            conn.execute("DELETE FROM chat_requests")
+        else:
+            req_count = conn.execute(
+                "SELECT COUNT(*) FROM chat_requests WHERE status NOT IN ('queued','running')"
+            ).fetchone()[0]
+            conn.execute(
+                "DELETE FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests WHERE status NOT IN ('queued','running'))"
+            )
+            conn.execute("DELETE FROM chat_requests WHERE status NOT IN ('queued','running')")
+        conn.commit()
+    return {
+        "cleared": True,
+        "messages_deleted": int(msg_count),
+        "chat_requests_deleted": int(req_count),
+        "active_requests_preserved": 0 if include_active else int(active),
+    }
+
+
+_YOLO_SESSION = None
+_YOLO_NAMES = ["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"]
+YOLO_MODEL_PATH = os.environ.get("YOLO_MODEL_PATH", "/home/snow/.local/share/models/yolov8n.onnx")
+
+
+def _get_yolo_session():
+    global _YOLO_SESSION
+    if _YOLO_SESSION is not None:
+        return _YOLO_SESSION
+    if not os.path.exists(YOLO_MODEL_PATH):
+        raise HTTPException(status_code=503, detail=f"YOLO model not found at {YOLO_MODEL_PATH}. Download a YOLOv8n ONNX model to enable detection.")
+    try:
+        import onnxruntime as ort
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"onnxruntime unavailable: {exc}")
+    _YOLO_SESSION = ort.InferenceSession(YOLO_MODEL_PATH, providers=["CPUExecutionProvider"])
+    return _YOLO_SESSION
+
+
+class VisionDetectReq(BaseModel):
+    image: Optional[str] = None
+    images: Optional[List[str]] = Field(default=None, max_length=4)
+    confidence: float = 0.35
+    max_detections: int = 20
+
+
+@app.post("/api/vision/detect")
+def vision_detect(req: VisionDetectReq):
+    """Run lightweight YOLO object detection on base64 image(s). Optional/local evidence; no external calls."""
+    import base64 as _b64
+    import io as _io
+    imgs = []
+    if req.image:
+        imgs.append(req.image)
+    if req.images:
+        imgs.extend([i for i in req.images if isinstance(i, str) and i])
+    if not imgs:
+        raise HTTPException(status_code=400, detail="Provide image or images (base64).")
+    if len(imgs) > 4:
+        raise HTTPException(status_code=400, detail="At most 4 images.")
+    if sum(len(i) for i in imgs) > 16 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
+    sess = _get_yolo_session()
+    inp = sess.get_inputs()[0]
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Image detection dependencies unavailable: {exc}")
+    results = []
+    for idx, b64img in enumerate(imgs[:4]):
+        try:
+            raw = _b64.b64decode(b64img, validate=False)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Image {idx} is not valid base64.")
+        try:
+            im = Image.open(_io.BytesIO(raw)).convert("RGB")
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Image {idx} could not be decoded.")
+        orig_w, orig_h = im.size
+        arr = np.asarray(im.resize((640, 640))).astype(np.float32) / 255.0
+        arr = np.transpose(arr, (2, 0, 1))[None, ...]
+        out = sess.run(None, {inp.name: arr})[0]
+        pred = np.squeeze(out)
+        if pred.ndim == 2 and pred.shape[0] == 84:
+            pred = pred.T
+        boxes = pred[:, :4]
+        scores = pred[:, 4:]
+        cls_ids = np.argmax(scores, axis=1)
+        confs = scores[np.arange(scores.shape[0]), cls_ids]
+        keep = confs >= float(req.confidence)
+        boxes, cls_ids, confs = boxes[keep], cls_ids[keep], confs[keep]
+        dets = []
+        for (cx, cy, w, h), cid, conf in zip(boxes, cls_ids, confs):
+            x1 = max(0.0, float(cx - w / 2)); y1 = max(0.0, float(cy - h / 2))
+            x2 = min(640.0, float(cx + w / 2)); y2 = min(640.0, float(cy + h / 2))
+            dets.append({
+                "label": _YOLO_NAMES[int(cid)] if int(cid) < len(_YOLO_NAMES) else str(int(cid)),
+                "confidence": round(float(conf), 4),
+                "box_xyxy_px": [round(x1 * orig_w / 640, 1), round(y1 * orig_h / 640, 1), round(x2 * orig_w / 640, 1), round(y2 * orig_h / 640, 1)],
+            })
+        dets.sort(key=lambda d: d["confidence"], reverse=True)
+        final = []
+        def _iou(a, b):
+            ax1, ay1, ax2, ay2 = a; bx1, by1, bx2, by2 = b
+            inter = max(0, min(ax2, bx2) - max(ax1, bx1)) * max(0, min(ay2, by2) - max(ay1, by1))
+            aa = max(0, ax2 - ax1) * max(0, ay2 - ay1); bb = max(0, bx2 - bx1) * max(0, by2 - by1)
+            return inter / (aa + bb - inter + 1e-9)
+        for d in dets:
+            if all(_iou(d["box_xyxy_px"], f["box_xyxy_px"]) < 0.45 for f in final):
+                final.append(d)
+            if len(final) >= max(1, min(int(req.max_detections), 100)):
+                break
+        results.append({"image_index": idx, "width": orig_w, "height": orig_h, "detections": final, "count": len(final)})
+    return {"model": os.path.basename(YOLO_MODEL_PATH), "results": results}
+
+
+def _yolo_evidence_text(images: list, max_images: int = 2) -> str:
+    if not images or not os.path.exists(YOLO_MODEL_PATH):
+        return ""
+    try:
+        req = VisionDetectReq(images=[i for i in images if isinstance(i, str) and i][:max_images], confidence=0.35, max_detections=12)
+        res = vision_detect(req)
+        lines = []
+        for r in res.get("results", []):
+            dets = r.get("detections", [])
+            if not dets:
+                lines.append(f"image {r.get('image_index')}: no confident COCO objects detected")
+            else:
+                items = ", ".join(f"{d['label']} {d['confidence']:.2f}" for d in dets[:12])
+                lines.append(f"image {r.get('image_index')}: {items}")
+        if not lines:
+            return ""
+        return "Local YOLOv8n detection evidence (optional, may miss objects; use image understanding too): " + " | ".join(lines)
+    except Exception as exc:
+        logger.warning("YOLO evidence skipped: %s", exc)
+        return ""
+
 @app.get("/api/logs")
 def get_server_logs(lines: int = Query(50, ge=1, le=500)):
     try:
@@ -5405,6 +5567,7 @@ class PureChatReq(BaseModel):
     system_prompt: str = Field(default="", max_length=100_000)
     messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
     prompt: Optional[str] = Field(default=None, max_length=1_000_000)
+    images: Optional[List[str]] = Field(default=None, max_length=10)
 
 
 class AgentNoteReq(BaseModel):
@@ -5855,6 +6018,19 @@ def _is_security_scan_request(prompt: str) -> bool:
     has_target = bool(_extract_target_urls(text))
     asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|check|inspect|test|analy[sz]e|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security|bug(?:s)?|exploit|headers?|webpage|website|site|page)\b", text))
     return has_target and asks_scan
+
+def _is_simple_prefetch_scan_prompt(prompt: str) -> bool:
+    """True for HTTP header checks that a live page pre-fetch already answers."""
+    text = (prompt or "").lower()
+    if not re.search(r"\b(headers?|http response|http status)\b", text):
+        return False
+    return not bool(re.search(
+        r"\b(robots|sitemap|ssl|tls|certificate|cert|port|ports|crawl|subdomains?|"
+        r"vulnerab\w*|exploit\w*|xss|sqli|sql injection|cve-\d+|endpoints?|routes?|"
+        r"all pages|links?|scripts?|js files?|redirects?)\b",
+        text,
+    ))
+
 
 def _is_readonly_scan_command(command: str) -> bool:
     """Return True only for clearly read-only inspection commands during external scans."""
@@ -6360,6 +6536,10 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     user_message = {"role": "user", "content": user_prompt}
     if images:
         user_message["images"] = images
+        yolo_note = await asyncio.to_thread(_yolo_evidence_text, images)
+        if yolo_note:
+            actions_taken.append("yolo_detect(local)")
+            system_prompt += "\n\n" + yolo_note
     request_tools = select_tools(action_context, req.tool_mode)
     if req.allowed_tools:
         allowed_names = set(req.allowed_tools)
@@ -6381,32 +6561,71 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         system_prompt += skill_block
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
+    scan_prefetched_urls = []
+    scan_live_evidence = []
+    scan_fast_candidate = (
+        _is_security_scan_request(action_context)
+        and _is_simple_prefetch_scan_prompt(action_context)
+    )
     if _is_security_scan_request(action_context):
         target_urls = _extract_target_urls(action_context)[:2]
         for t_url in target_urls:
             try:
                 fetched_body = await asyncio.to_thread(fetch_url, t_url)
                 actions_taken.append(f"fetch_url({t_url})")
+                fetch_ok = not str(fetched_body).startswith("Fetch error")
+                if fetch_ok:
+                    scan_prefetched_urls.append(t_url)
                 tool_results.append({
                     "tool": "fetch_url",
                     "arguments": {"url": t_url},
                     "output": fetched_body,
-                    "ok": not str(fetched_body).startswith("Fetch error"),
+                    "ok": fetch_ok,
                 })
+                fetched_text = str(fetched_body)
+                evidence_excerpt = (
+                    fetched_text.split("\n---\n", 1)[0][:1800]
+                    if scan_fast_candidate else fetched_text[:3500]
+                )
+                scan_live_evidence.append(
+                    f"Live internet fetch_url({t_url}) result retrieved moments ago:\n{evidence_excerpt}"
+                )
                 system_prompt += (
-                    f"\n\nLive internet fetch_url({t_url}) result already retrieved for you:\n"
-                    f"{str(fetched_body)[:3500]}\n"
+                    f"\n\n{scan_live_evidence[-1]}\n"
                     "Base your analysis strictly on this live HTTP response and headers (and any additional fetch_url/web_search calls you make)."
                 )
             except Exception as exc:
                 logger.warning("Pre-fetch failed for %s: %s", t_url, exc)
-    if _is_security_scan_request(action_context):
-        system_prompt += (
-            " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
-            "You cannot fix an external website; NEVER claim Fixed, Mitigated, Patched, or Issues addressed. "
-            "Use fetch_url, web_search, or read-only curl (--max-time 15) to inspect HTTP headers/responses/HTML, then report ONLY observed evidence, explicit 'Not checked' areas, and suggested scanner tooling."
+    scan_prefetch_fast_answer = bool(scan_prefetched_urls) and scan_fast_candidate
+    if scan_prefetch_fast_answer:
+        # The live fetch already returned the headers. Drop tool schemas and the
+        # generic agent boilerplate so the local CPU model summarizes only the
+        # observed headers in one short turn instead of spending minutes on a
+        # second turn and a ~2k-token prompt.
+        request_tools = []
+        system_prompt = (
+            "You are a concise security header analyst for the user's Ubuntu PC. "
+            "READ-ONLY inspection only: never claim the site was changed, fixed, or patched, "
+            "and do not create files or start servers. Report ONLY the observed live HTTP status "
+            "and headers below. List each important security header (Content-Security-Policy, "
+            "X-Content-Type-Options, X-Frame-Options, Strict-Transport-Security, Referrer-Policy, "
+            "Permissions-Policy) as Present (with the observed value) or Missing. Mark anything not "
+            "shown in the evidence as 'Not checked'. Keep the answer under 180 words. Do not call tools.\n\n"
+            + "\n\n".join(scan_live_evidence)[:4000]
         )
-    if action_required and PONYTAIL_GUIDE_ENABLED:
+    if _is_security_scan_request(action_context):
+        if scan_prefetch_fast_answer:
+            system_prompt += (
+                "\n\nSummarize the live evidence above now. Do not call tools and never claim "
+                "the remote site was fixed or changed."
+            )
+        else:
+            system_prompt += (
+                " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
+                "You cannot fix an external website; NEVER claim Fixed, Mitigated, Patched, or Issues addressed. "
+                "Use fetch_url, web_search, or read-only curl (--max-time 15) to inspect HTTP headers/responses/HTML, then report ONLY observed evidence, explicit 'Not checked' areas, and suggested scanner tooling."
+            )
+    if action_required and PONYTAIL_GUIDE_ENABLED and not scan_prefetch_fast_answer:
         system_prompt += PONYTAIL_GUIDE
     if (_is_cloud_model(req.model) and not action_required
             and not _is_website_build_request(action_context)):
@@ -6834,7 +7053,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     "keep_alive": OLLAMA_KEEP_ALIVE,
                     "options": {
                         "num_ctx": _effective_num_ctx(active_model),
-                        "num_predict": OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT,
+                        "num_predict": (420 if scan_prefetch_fast_answer else 768 if _is_security_scan_request(action_context) else OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT),
                         "temperature": OLLAMA_TEMPERATURE
                     }
                 }
@@ -7599,6 +7818,13 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         last = {**last, "content": condensed}
         if meta.get("mode") not in (None, "none"):
             _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
+    images = [img for img in (payload.get("images") or []) if isinstance(img, str) and img]
+    if images:
+        last = {**last, "images": images}
+        yolo_note = await asyncio.to_thread(_yolo_evidence_text, images)
+        if yolo_note:
+            system_prompt = (system_prompt + "\n\n" + yolo_note).strip()
+            _chat_request_event(request_id, "progress", "Local YOLO image evidence prepared.")
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
     history = _fit_history(history_input, history_budget)
     ollama_messages = _normalize_ollama_messages(([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last])
@@ -8092,6 +8318,11 @@ async def enqueue_pure_chat_request(req: PureChatReq, idempotency_key: Optional[
             if isinstance(item, dict) and item.get("role") == "user":
                 prompt = str(item.get("content") or "").strip()
                 break
+    images = req.images or []
+    if len(images) > 4 or any(not isinstance(image, str) for image in images):
+        raise HTTPException(status_code=400, detail="images must contain at most four base64 strings.")
+    if sum(len(image) for image in images) > 16 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
     payload = {
         "session_id": req.session_id,
         "model": req.model,
@@ -8100,7 +8331,7 @@ async def enqueue_pure_chat_request(req: PureChatReq, idempotency_key: Optional[
         "prompt": prompt or "Hello",
         "system_prompt": req.system_prompt,
         "messages": req.messages,
-        "images": None,
+        "images": images or None,
         "allowed_tools": None,
         "plan_approved": False,
         "language": "",
