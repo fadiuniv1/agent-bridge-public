@@ -5856,6 +5856,26 @@ def _is_security_scan_request(prompt: str) -> bool:
     asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|check|inspect|test|analy[sz]e|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security|bug(?:s)?|exploit|headers?|webpage|website|site|page)\b", text))
     return has_target and asks_scan
 
+def _is_readonly_scan_command(command: str) -> bool:
+    """Return True only for clearly read-only inspection commands during external scans."""
+    cmd = str(command or "")
+    if not cmd.strip():
+        return False
+    mutating = re.search(
+        r"(^|[^0-9])>{1,2}\s*[^&\s]"
+        r"|\btee\b|\bcat\s*<<|\s<<|\bsed\s+-i\b|\brm\s|\bmv\s|\bcp\s|\bmkdir\s|\btouch\s"
+        r"|\bchmod\s|\bchown\s|\btruncate\s|\bdd\s|\bsudo\s|\bpython[0-9.]*\s+-c\b"
+        r"|\bperl\s+-e\b|\bnohup\b|\bhttp\.server\b"
+        r"|\bsystemctl\s+(start|stop|restart|enable|disable)\b"
+        r"|\bdocker\s+(run|exec|rm|stop|start|restart)\b"
+        r"|\b(curl|wget)\b[^|;&]*\s(-o|--output|-O|--remote-name|-d|--data|--data-raw|--data-binary|-F|-X\s*POST|-XPOST)\b"
+        r"|\bgit\s+(commit|push|reset|checkout|apply|clean)\b",
+        cmd,
+        flags=re.IGNORECASE,
+    )
+    return not bool(mutating)
+
+
 def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
     # If evidence-gathering tools ran, don't flag.
     for item in tool_results or []:
@@ -7037,6 +7057,22 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             _rejected_msg["tool_call_id"] = tc["id"]
                         messages.append(_rejected_msg)
                         continue
+                    # External security scans are strictly read-only: block file writes,
+                    # background servers, and non-read-only shell commands at dispatch.
+                    if (_is_security_scan_request(action_context or "")
+                            or _is_security_scan_request(user_prompt or "")):
+                        _scan_blocked = fn in {"write_file", "transfer_file", "start_background_command", "start_software_task"}
+                        if fn == "run_command" and not _is_readonly_scan_command(str(args.get("command") or "")):
+                            _scan_blocked = True
+                        if _scan_blocked:
+                            logger.warning("Request %s | Blocked mutating tool %s during external security scan", request_id, fn)
+                            _rejected = {"error": "Blocked: external security scans are read-only. Do not create files, write local HTML reports, or start servers; use fetch_url/web_search/read-only curl only."}
+                            tool_results.append({"tool": fn, "arguments": args, "output": json.dumps(_rejected), "data": _rejected, "blocked_by_scan_guard": True})
+                            _rejected_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(json.dumps(_rejected))}
+                            if tc.get("id"):
+                                _rejected_msg["tool_call_id"] = tc["id"]
+                            messages.append(_rejected_msg)
+                            continue
                     # Model-supplied confirm/as_root is self-attestation;
                     # honor it only when grounded in the user's own prompt
                     # (or the user-authored goal a short follow-up continues).
