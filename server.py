@@ -6598,6 +6598,10 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             f"{user_prompt}\n\nReply entirely in {reply_language}. Every word of your answer "
             f"must be in {reply_language}; do not use English."
         )
+    actions_taken = []
+    tool_results = []
+    chat_error = None
+    ollama_queue_wait_ms = 0.0
     user_message = {"role": "user", "content": user_prompt}
     if images:
         user_message["images"] = images
@@ -6615,10 +6619,6 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Session %s | tool_mode=%s | tool_count=%d | history_messages=%d",
                 req.session_id, req.tool_mode, len(request_tools), len(history))
     save_message_to_db(req.session_id, "user", user_prompt)
-    actions_taken = []
-    tool_results = []
-    chat_error = None
-    ollama_queue_wait_ms = 0.0
     chunking = {"mode": "none", "original_chars": len(user_prompt), "parts": 1, "omitted_parts": 0}
     action_required = _requires_pc_action(action_context)
     skill_block = _skill_prompt_block(user_prompt)
