@@ -2909,6 +2909,22 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "detect_objects",
+            "description": "Run local YOLOv8n object detection on an image file path or image URL. Returns detected COCO labels, confidence, and bounding boxes. Read-only/local model; no external AI call.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Local image file path on the server"},
+                    "url": {"type": "string", "description": "HTTP(S) image URL to fetch and detect"},
+                    "confidence": {"type": "number", "description": "Minimum confidence 0-1 (default 0.35)"},
+                    "max_detections": {"type": "integer", "description": "Maximum detections to return (default 20)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_search",
             "description": "Search the public web for current facts, recent information, or sources; return titles, URLs, and snippets.",
             "parameters": {
@@ -3288,6 +3304,7 @@ COMPACT_TOOL_DESCRIPTIONS = {
     "list_files": "List files in an absolute directory; skips virtual mounts and caps output.",
     "run_command": "Run a Bash command as the logged-in user. Privileged use is allowlisted via manage_packages/manage_service.",
     "fetch_url": "Fetch bounded web page or API documentation content.",
+    "detect_objects": "Run local YOLOv8n object detection on an image path or URL (read-only, local).",
     "web_search": "Search the web; return titles, URLs and snippets.",
     "get_system_status": "Get uptime, memory, and root disk usage.",
     "list_processes": "List the top 25 processes by CPU usage.",
@@ -3430,7 +3447,7 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         if has_target_url or any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
             selected.update({"web_search", "fetch_url", "research"})
         if any(w in text for w in ("http://", "https://", "curl", "wget", "api", "endpoint", "url", "fetch")):
-            selected.update({"fetch_url", "web_search", "network_diagnostics"})
+            selected.update({"fetch_url", "web_search", "network_diagnostics", "detect_objects"})
         if any(w in text for w in ("system", "status", "health", "memory", "disk", "cpu", "process", "service", "network", "tailscale")):
             selected.update({"get_system_status", "network_diagnostics"})
         if any(w in text for w in ("service", "restart", "start ", "stop ", "systemctl", "journalctl")):
@@ -3442,6 +3459,7 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         selected.update({"web_search", "fetch_url"})
     if any(word in text for word in ("url", "website", "webpage", "article", "documentation", "docs")):
         selected.add("fetch_url")
+        selected.add("detect_objects")
     if any(word in text for word in ("copy", "move", "rename", "transfer file", "transfer folder")):
         selected.add("transfer_file")
     if any(word in text for word in ("system", "status", "health", "memory", "disk", "cpu", "process", "service", ".service", "daemon", "restart", "stop service", "start service", "nginx", "ollama", "agent-bridge")):
@@ -3472,6 +3490,7 @@ DISPATCH = {
     "list_files": lambda args: list_files(args.get("subdir", ""), args.get("as_root", False)),
     "run_command": lambda args: run_command(args.get("command", ""), args.get("timeout_seconds", 120), args.get("cwd", ""), args.get("as_root", False)),
     "fetch_url": lambda args: fetch_url(args.get("url", "")),
+    "detect_objects": lambda args: detect_objects_tool(args),
     "web_search": lambda args: web_search(args.get("query", ""), args.get("max_results", 5)),
     "get_system_status": lambda args: system_status_tool(),
     "list_processes": lambda args: list_processes(),
@@ -5069,6 +5088,33 @@ def _yolo_evidence_text(images: list, max_images: int = 2) -> str:
         logger.warning("YOLO evidence skipped: %s", exc)
         return ""
 
+
+def detect_objects_tool(args: dict) -> dict:
+    path = str(args.get("path") or "").strip()
+    url = str(args.get("url") or "").strip()
+    confidence = float(args.get("confidence", 0.35) or 0.35)
+    max_detections = int(args.get("max_detections", 20) or 20)
+    if not path and not url:
+        return {"error": "Provide 'path' (local image file) or 'url' (image URL)."}
+    try:
+        if path:
+            p = expand_path(path)
+            if not os.path.exists(p) or not os.path.isfile(p):
+                return {"error": f"Image file not found: {p}"}
+            with open(p, "rb") as f:
+                raw = f.read()
+        else:
+            r = requests.get(url, timeout=15, headers=HEADERS, stream=True)
+            r.raise_for_status()
+            raw = r.content[:10 * 1024 * 1024]
+        import base64 as _b64
+        b64 = _b64.b64encode(raw).decode("ascii")
+        return vision_detect(VisionDetectReq(image=b64, confidence=confidence, max_detections=max_detections))
+    except HTTPException as exc:
+        return {"error": exc.detail}
+    except Exception as exc:
+        return {"error": f"detect_objects failed: {exc}"}
+
 @app.get("/api/logs")
 def get_server_logs(lines: int = Query(50, ge=1, le=500)):
     try:
@@ -6056,7 +6102,7 @@ def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
     # If evidence-gathering tools ran, don't flag.
     for item in tool_results or []:
         tool = str(item.get("tool") or "")
-        if tool in {"fetch_url", "web_search", "run_command", "start_background_command", "research"}:
+        if tool in {"fetch_url", "web_search", "run_command", "start_background_command", "research", "detect_objects"}:
             return False
         blob = (str(item.get("output") or "") + " " + str(item.get("arguments") or "")).lower()
         if "http://" in blob or "https://" in blob or "curl " in blob:
@@ -8516,7 +8562,7 @@ async def recover_persisted_work():
         logger.warning("Deferred %d queued chat requests beyond the capacity limit on startup.", len(queued_chats) - MAX_PENDING_CHAT_REQUESTS)
     for row in resumable:
         unresolved = _task_unresolved_tool_name(row["task_id"]) if _task_has_unresolved_tool(row["task_id"]) else ""
-        safe_retry = not unresolved or unresolved in {"read_file", "list_files", "get_system_status", "list_processes", "web_search", "fetch_url"}
+        safe_retry = not unresolved or unresolved in {"read_file", "list_files", "get_system_status", "list_processes", "web_search", "fetch_url", "detect_objects"}
         if safe_retry and int(row["steps_used"]) < int(row["max_steps"]):
             _task_event(row["task_id"], "recovered", "Automatically resumed after restart; the last operation was read-only or fully recorded.", {"unresolved_tool": unresolved})
             _task_update(row["task_id"], status="queued", phase="queued", error="")
