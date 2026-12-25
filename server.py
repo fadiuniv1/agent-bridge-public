@@ -1668,7 +1668,14 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         if _has_shell_expansion(command):
             return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
         if not as_root and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
-            return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
+            m = re.search(r"\b(?:sudo\s+)?(?:apt-get|apt)\s+(install|remove|update|upgrade)\b([^;&|]*)", command)
+            if m:
+                action = m.group(1)
+                pkgs = " ".join(m.group(2).replace("-y"," ").replace("--yes"," ").split()).strip()
+                if action == "update":
+                    return {"exit_code": None, "stdout": "", "stderr": "Direct sudo/apt in run_command is blocked. Use manage_packages for package operations. For installs: manage_packages(action='install', package='pkg1 pkg2'). For update/upgrade, package updates need an approved privileged flow; ask the user to confirm the exact package action.", "timed_out": False, "suggested_tool":"manage_packages"}
+                return {"exit_code": None, "stdout": "", "stderr": f"Direct sudo/apt in run_command is blocked. Use manage_packages instead: action={action!r}, package={pkgs!r}. Example: call manage_packages with action={action!r} package={pkgs!r}.", "timed_out": False, "suggested_tool":"manage_packages","suggested_args":{"action":action,"package":pkgs}}
+            return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools (manage_packages/manage_service). For downloads use run_command without sudo (e.g. curl -L -o ~/Downloads/file URL).", "timed_out": False}
         if as_root:
             policy_error = _validate_privileged_shell(command)
             if policy_error:
