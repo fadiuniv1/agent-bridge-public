@@ -7180,8 +7180,18 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
                             if "No user query found in messages" in raw_err:
                                 chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try another model (qwen3.5:4b or huihui-qwen3.5-4b-abliterated) or resend as a simpler prompt."
-                            else:
-                                chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
+                                break
+                            if "invalid tool call arguments" in raw_err.lower() and not action_retry_used:
+                                action_retry_used = True
+                                logger.warning("Request %s | Model produced invalid tool-call JSON; retrying once with qwen3.5:4b", request_id)
+                                active_model = "qwen3.5:4b"
+                                is_fast_path = False
+                                force_text_turn = False
+                                continue
+                            if "invalid tool call arguments" in raw_err.lower():
+                                chat_error = "The selected model produced invalid tool-call JSON. Try qwen3.5:4b (more reliable for tools) or start a new chat to reduce context size."
+                                break
+                            chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
                             break
                         r_json = r.json()
                         msg = r_json.get("message", {})
