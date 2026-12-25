@@ -7113,6 +7113,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     token_totals = {"prompt": 0, "eval": 0}
 
     recent_tool_sigs = []
+    template_retry_used = False
+    invalid_tool_retry_used = False
     async with ollama_http_client() as client:
         for turn in range(max_turns):
             try:
@@ -7168,7 +7170,33 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                 active_model = "qwen3.5:4b"
                                 is_fast_path = False
                                 continue
-                            chat_error = stream_error
+                            raw_err = str(stream_error or "")[:1000]
+                            logger.error("Ollama stream error: %s", raw_err)
+                            lowered_err = raw_err.lower()
+                            if "No user query found in messages" in raw_err and not template_retry_used:
+                                template_retry_used = True
+                                logger.warning("Request %s | Template rejected tool messages (stream); retrying as plain-text summary", request_id)
+                                ev = [f"{item.get('tool','tool')}: {_safe_tool_excerpt(str(item.get('output',''))[:1200])}" for item in tool_results[-3:]]
+                                evidence = "\n\n".join(ev) if ev else "No tool evidence captured."
+                                messages[:] = _sanitize_ollama_messages([
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt + "\n\nTool evidence already collected:\n" + evidence + "\n\nWrite a short factual answer using only this evidence. Do not call tools."}
+                                ])
+                                force_text_turn = True
+                                continue
+                            if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
+                                invalid_tool_retry_used = True
+                                logger.warning("Request %s | Model produced invalid tool-call JSON (stream); retrying once with qwen3.5:4b", request_id)
+                                active_model = "qwen3.5:4b"
+                                is_fast_path = False
+                                force_text_turn = False
+                                continue
+                            if "No user query found in messages" in raw_err:
+                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
+                            elif "invalid tool call arguments" in lowered_err:
+                                chat_error = "The selected model produced invalid tool-call JSON. Try qwen3.5:4b (more reliable for tools) or start a new chat to reduce context size."
+                            else:
+                                chat_error = f"Ollama error: {raw_err[:300]}"
                             logger.error(chat_error)
                             break
                         r_json = dict(stream_stats)
@@ -7179,8 +7207,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             raw_err = (r.text or "")[:1000]
                             logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
                             if "No user query found in messages" in raw_err:
-                                if not action_retry_used:
-                                    action_retry_used = True
+                                if not template_retry_used:
+                                    template_retry_used = True
                                     logger.warning("Request %s | Template rejected tool messages; retrying as plain-text summary", request_id)
                                     # Flatten tool evidence into a plain user message to avoid template tool-role issues.
                                     ev = []
@@ -7195,8 +7223,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                     continue
                                 chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
                                 break
-                            if "invalid tool call arguments" in raw_err.lower() and not action_retry_used:
-                                action_retry_used = True
+                            if "invalid tool call arguments" in raw_err.lower() and not invalid_tool_retry_used:
+                                invalid_tool_retry_used = True
                                 logger.warning("Request %s | Model produced invalid tool-call JSON; retrying once with qwen3.5:4b", request_id)
                                 active_model = "qwen3.5:4b"
                                 is_fast_path = False
