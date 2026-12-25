@@ -7105,6 +7105,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     messages = [{"role": "system", "content": system_prompt}] + history + [user_message]
     token_totals = {"prompt": 0, "eval": 0}
 
+    recent_tool_sigs = []
     async with ollama_http_client() as client:
         for turn in range(max_turns):
             try:
@@ -7168,8 +7169,12 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     else:
                         r = await _post_ollama_with_retry(client, OLLAMA_URL, ollama_payload)
                         if r.status_code != 200:
-                            chat_error = f"Ollama returned status {r.status_code}: {r.text[:1000]}"
-                            logger.error(chat_error)
+                            raw_err = (r.text or "")[:1000]
+                            logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
+                            if "No user query found in messages" in raw_err:
+                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try another model (qwen3.5:4b or huihui-qwen3.5-4b-abliterated) or resend as a simpler prompt."
+                            else:
+                                chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
                             break
                         r_json = r.json()
                         msg = r_json.get("message", {})
@@ -7317,6 +7322,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             pass
                     return _chat_result
 
+                repeated_loop_break = False
                 for tc in tool_calls:
                     fn = tc["function"]["name"]
                     raw_args = tc["function"].get("arguments", {})
@@ -7325,6 +7331,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         args = {}
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
+                    _sig = (fn, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
+                    recent_tool_sigs.append(_sig)
+                    if recent_tool_sigs.count(_sig) >= 3:
+                        logger.warning("Request %s | Repeated identical tool call detected (%s); stopping loop", request_id, fn)
+                        actions_taken.append(f"loop_guard_stopped({fn})")
+                        repeated_loop_break = True
+                        break
 
                     # Server-side allow-list: never execute a tool the
                     # model was not offered for this request (schemas only
@@ -7417,6 +7430,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         chat_error = result["error"]
                         break
 
+                if repeated_loop_break:
+                    chat_error = None
+                    # force the model to summarize with evidence collected so far
+                    messages.append({"role":"user","content":"You repeated the same tool call multiple times. Stop calling tools now. Write a short factual summary using only the evidence already collected. If evidence is incomplete, say what is missing."})
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
                 if chat_error:
                     break
 
@@ -7429,8 +7449,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     if max_turns_reached:
         action_lines = "\n".join(f"- {a}" for a in actions_taken) or "- (no tools were run)"
-        fallback = ("I completed the steps below but the model reached its turn limit before writing a final summary:\n"
-                    + action_lines + "\n\nThe changes are already on the PC. Ask me to summarize or continue.")
+        evidence = ""
+        if tool_results:
+            ev_lines = []
+            for item in tool_results[-3:]:
+                ev_lines.append(f"### {item.get('tool','tool')}\n```text\n{_safe_tool_excerpt(str(item.get('output',''))[:1200])}\n```")
+            evidence = "\n\nCollected evidence (last results):\n" + "\n".join(ev_lines)
+        fallback = ("I stopped before a final summary because the model hit its turn limit.\n"
+                    + "Actions taken:\n" + action_lines + evidence + "\n\nAsk me to summarize these findings.")
         clean_answer = fallback
         chat_error = None
     else:
