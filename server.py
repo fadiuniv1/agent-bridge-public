@@ -5736,6 +5736,14 @@ def _requires_pc_action(prompt: str) -> bool:
 def _is_website_build_request(prompt: str) -> bool:
     """Identify explicit website builds so a weak model cannot silently stop after inspection."""
     text = prompt.strip().lower()
+    # A request to check/audit an existing external site for vulnerabilities is a
+    # read-only security check, not a request to build or edit a website, even when
+    # it contains words like "fix", "update" or "website".
+    if _extract_target_urls(text) and re.search(
+        r"\b(scan|audit|pentest|pen test|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|exploit|exploits|security)\b",
+        text,
+    ):
+        return False
     asks_to_build = re.search(
         r"\b(make|create|build|implement|write|enhance|improve|update|upgrade|redesign|add|fix)\b", text)
     asks_for_site = re.search(r"\b(website|web\s*site|full[- ]stack|web\s*app)\b", text)
@@ -5949,6 +5957,8 @@ _LARGE_BUILD_MARKERS = (
 
 def _should_predelegate_website(prompt: str) -> bool:
     """Large multi-file builds are queued before a small model can fumble them."""
+    if _is_security_scan_request(prompt):
+        return False
     if not _is_website_build_request(prompt):
         return False
     text = (prompt or "").lower()
@@ -5989,6 +5999,8 @@ def _is_long_horizon_request(prompt: str) -> bool:
 
 def _should_predelegate_long_task(prompt: str) -> bool:
     """Queue week-scale multi-phase prompts as one durable task up front."""
+    if _is_security_scan_request(prompt):
+        return False
     if not _is_long_horizon_request(prompt):
         return False
     return bool(_requires_pc_action(prompt) or _has_pc_path(prompt))
@@ -6002,8 +6014,8 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
     except OSError:
         pass
     long_horizon = _is_long_horizon_request(prompt)
-    objective = (
-        f"{prompt.strip()}\n\n"
+    base_prompt = (prompt or "").strip()
+    instructions = (
         f"Work autonomously in the existing workspace {workspace}. "
         "Use write_file for every requested file with its complete content, in the order listed. "
         "Do not re-read or rewrite a file you just wrote; the server checks on disk which requested "
@@ -6011,7 +6023,7 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
         "Do not ask the user questions; choose sensible defaults and keep going until the requested files are written."
     )
     if long_horizon:
-        objective += (
+        instructions += (
             "\n\nThis is a long multi-phase task. Work one bounded phase per model step, persist "
             "progress to a state file inside the workspace (for example AGENT_STATE.md) before "
             "finishing a step, and end each step with a short handoff note naming the next action. "
@@ -6019,11 +6031,25 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
             "prior progress and never repeat a step that the state file records as complete."
         )
     if _asks_to_run_on_port(prompt):
-        objective += (
+        instructions += (
             " Create run.sh that finds a free TCP port, starts the app detached with nohup, "
             "writes the chosen URL to PORT.txt, waits for the health endpoint, and exits 0 only after "
             "curl succeeds. Keep the app running after this task finishes."
         )
+    # SoftwareTaskReq caps objective at 12000 chars. Very long prompts (for example
+    # pasted page text) must not make the whole task request invalid; keep the
+    # prompt head/tail plus the full execution instructions within the budget.
+    max_objective = 11800
+    room = max(200, max_objective - len(instructions) - 60)
+    if len(base_prompt) > room:
+        head = room // 2
+        tail_keep = room - head
+        base_prompt = (
+            base_prompt[:head].rstrip()
+            + "\n\n[... middle of long prompt truncated ...]\n\n"
+            + base_prompt[-tail_keep:].lstrip()
+        )
+    objective = (base_prompt + "\n\n" + instructions).strip()[:12000]
     criteria = [
         "Every file named in the objective exists in the workspace with the requested content.",
         "The delivered site or program works as described when opened or run locally.",
