@@ -7179,7 +7179,21 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             raw_err = (r.text or "")[:1000]
                             logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
                             if "No user query found in messages" in raw_err:
-                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try another model (qwen3.5:4b or huihui-qwen3.5-4b-abliterated) or resend as a simpler prompt."
+                                if not action_retry_used:
+                                    action_retry_used = True
+                                    logger.warning("Request %s | Template rejected tool messages; retrying as plain-text summary", request_id)
+                                    # Flatten tool evidence into a plain user message to avoid template tool-role issues.
+                                    ev = []
+                                    for item in tool_results[-3:]:
+                                        ev.append(f"{item.get('tool','tool')}: {_safe_tool_excerpt(str(item.get('output',''))[:1200])}")
+                                    evidence = "\n\n".join(ev) if ev else "No tool evidence captured."
+                                    messages[:] = _sanitize_ollama_messages([
+                                        {"role": "system", "content": system_prompt},
+                                        {"role": "user", "content": user_prompt + "\n\nTool evidence already collected:\n" + evidence + "\n\nWrite a short factual answer using only this evidence. Do not call tools."}
+                                    ])
+                                    force_text_turn = True
+                                    continue
+                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
                                 break
                             if "invalid tool call arguments" in raw_err.lower() and not action_retry_used:
                                 action_retry_used = True
