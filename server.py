@@ -972,12 +972,32 @@ def _update_session_state(session_id: str, user_prompt: str, result: dict, reque
         conn.commit()
 
 
+_INFRA_FAILURE_RE = re.compile(
+    r"(?:ollama (?:error|returned status|stream (?:error|failed))|"
+    r"request \(\d+ tokens\) exceeds|exceeds the available context size|"
+    r"no user query found in messages|invalid tool call arguments|"
+    r"the selected model (?:could not handle|produced invalid)|"
+    r"cloud (?:request failed|model returned)|reached max tool iterations|"
+    r"cancelled while running|while executing callexpression|"
+    r"no pc changes were made: the model did not invoke|"
+    r"i could not complete an evidence-backed scan)",
+    re.IGNORECASE,
+)
+
+
+def _is_infra_failure_text(text: str) -> bool:
+    """True when a stored answer is a model/server failure, not useful work."""
+    head = str(text or "").strip()[:1200]
+    return bool(head and _INFRA_FAILURE_RE.search(head))
+
+
 def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000) -> list:
     """Compact history from structured turn records, anchored by durable session state."""
+    # Oversample so dropped failure/duplicate rows do not eat the real history window.
     with _db() as conn:
         turn_rows = conn.execute(
             "SELECT user_intent, tool_summary, answer, succeeded FROM session_turns "
-            "WHERE session_id=? ORDER BY turn_id DESC LIMIT ?", (session_id, limit)
+            "WHERE session_id=? ORDER BY turn_id DESC LIMIT ?", (session_id, max(limit * 3, 36))
         ).fetchall()
     state = get_session_state(session_id)
     history = []
@@ -1000,11 +1020,21 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
 
     if turn_rows:
         pairs = []
+        seen_intents = set()
         for intent, tools, answer, succeeded in turn_rows:
             intent = str(intent or "").strip()[:800]
             answer = str(answer or "").strip()
             if not intent:
                 continue
+            # Never replay model/infrastructure failures as conversation history:
+            # they are not facts, bloat the context, and can re-trigger the same
+            # template/context errors on the next request.
+            if not succeeded and _is_infra_failure_text(answer):
+                continue
+            normalized = re.sub(r"\s+", " ", intent.lower())
+            if normalized in seen_intents:
+                continue
+            seen_intents.add(normalized)
             if succeeded:
                 answer_text = answer or "Completed the requested work."
             else:
@@ -1012,6 +1042,8 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
             if tools:
                 answer_text += "\n(tools: " + str(tools)[:180] + ")"
             pairs.append((intent, answer_text))
+            if len(pairs) >= max(1, limit):
+                break
         turns_history = []
         used = 0
         for user_text, assistant_text in reversed(pairs):
@@ -1038,6 +1070,9 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
         if role not in ("user", "assistant") or not content or not content.strip():
             continue
         content = content.strip()
+        if role == "assistant" and _is_infra_failure_text(content):
+            pending_user = None
+            continue
         if len(content) > 3000:
             content = content[:3000] + "\n[older message shortened]"
         if role == "user":
@@ -3717,7 +3752,21 @@ MODEL_CONTEXT_CAP_SMALL = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_SMALL", "81
 # A 7.5B Q4 model with only 7 full-attention layers fits 3072 tokens in this
 # host's RAM budget. Raise the cap through the environment on a bigger host.
 MODEL_CONTEXT_CAP_7B = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_7B", "3072")))
+# Qwen3.5-9B / Qwythos9B use GQA with only 4 KV heads and work with the q8_0
+# quantized KV cache enabled on this host (~5.1 GB RSS at 8192 tokens measured).
+MODEL_CONTEXT_CAP_7B_EFFICIENT = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_7B_EFFICIENT", "8192")))
 MODEL_CONTEXT_CAP_WIZARD = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_WIZARD", "2048")))
+_EFFICIENT_KV_MODEL_RE = re.compile(
+    r"(?:qwen3[._-]?5|qwen35)[-_ ]?9b|qwythos[-_ ]?9b|qwythos9b|qwen3[._]?8[-_ ]?9b",
+    re.IGNORECASE,
+)
+
+
+def _uses_efficient_kv_cache(model: str) -> bool:
+    """Models whose GQA KV cache stays small even at an 8192-token window."""
+    return bool(_EFFICIENT_KV_MODEL_RE.search(str(model or "")))
+
+
 DIGEST_CHUNK_CHARS = 8000
 DIGEST_OVERLAP_CHARS = 240
 UPLOAD_DIR_NAME = "uploads"
@@ -3762,7 +3811,7 @@ def _effective_num_ctx(model: str) -> int:
     if "wizard" in name and "vicuna" in name:
         cap = MODEL_CONTEXT_CAP_WIZARD
     elif _model_size_billions(name) >= 6.0:
-        cap = MODEL_CONTEXT_CAP_7B
+        cap = MODEL_CONTEXT_CAP_7B_EFFICIENT if _uses_efficient_kv_cache(name) else MODEL_CONTEXT_CAP_7B
     else:
         cap = MODEL_CONTEXT_CAP_SMALL
     return max(1024, min(int(OLLAMA_NUM_CTX), cap))
@@ -3962,6 +4011,145 @@ def _prompt_char_budget(model: str, system_prompt: str, history: list, tools: li
     reserve = min(1400, max(320, int(num_ctx * 0.28)))
     available = max(256, num_ctx - system_tokens - tool_tokens - history_tokens - reserve)
     return num_ctx, max(800, int(available * 3.2))
+
+
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"exceeds the available context size|exceeds the context size|"
+    r"context length exceeded|context window|maximum context length|"
+    r"prompt is too long|input is too long|too many tokens|request too large",
+    re.IGNORECASE,
+)
+
+
+def _is_context_overflow_error(message: str) -> bool:
+    """True when Ollama rejected a request because prompt + output > num_ctx."""
+    return bool(_CONTEXT_OVERFLOW_RE.search(str(message or "")))
+
+
+def _estimate_messages_tokens(messages: list, tools: list = None) -> int:
+    total = _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        total += _estimate_tokens(str(message.get("content") or ""))
+        if message.get("tool_calls"):
+            total += _estimate_tokens(json.dumps(message.get("tool_calls"), ensure_ascii=False, default=str))
+        if message.get("images"):
+            total += 256 * len(message.get("images") or [])
+    return total
+
+
+def _fit_ollama_messages(messages: list, model: str, tools: list = None) -> list:
+    """Proactively shrink an Ollama turn so it stays inside the model window.
+
+    Preserves role/tool-call structure: older tool outputs are clipped first,
+    then the oldest conversation units (user message plus its tool loop) are
+    dropped, always keeping the system message and the newest user unit.
+    """
+    if not messages:
+        return messages
+    num_ctx = _effective_num_ctx(model)
+    limit_tokens = int(num_ctx * 0.82)
+    if _estimate_messages_tokens(messages, tools) <= limit_tokens:
+        return messages
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+
+    def cost(items):
+        return _estimate_messages_tokens(items, tools)
+
+    tool_indices = [i for i, m in enumerate(out) if isinstance(m, dict) and m.get("role") == "tool"]
+    # 1) Compact all but the newest tool output to a single short excerpt.
+    for i in tool_indices[:-1]:
+        content = str(out[i].get("content") or "")
+        if len(content) > 240:
+            out[i]["content"] = _safe_tool_excerpt(content, 240)
+    if cost(out) <= limit_tokens:
+        return out
+    # 2) Progressively shrink every tool output.
+    for cap in (1200, 600, 240):
+        for i in tool_indices:
+            content = str(out[i].get("content") or "")
+            if len(content) > cap:
+                out[i]["content"] = _safe_tool_excerpt(content, cap)
+        if cost(out) <= limit_tokens:
+            return out
+    # 3) Drop the oldest conversation units, keeping the newest unit intact.
+    system_msgs = [m for m in out if isinstance(m, dict) and m.get("role") == "system"]
+    body = [m for m in out if not (isinstance(m, dict) and m.get("role") == "system")]
+    units = []
+    current = []
+    for message in body:
+        if isinstance(message, dict) and message.get("role") == "user" and current:
+            units.append(current)
+            current = [message]
+        else:
+            current.append(message)
+    if current:
+        units.append(current)
+    if not units:
+        return system_msgs + body
+    kept = [units[-1]]
+    for unit in reversed(units[:-1]):
+        candidate = [unit] + kept
+        flattened = system_msgs + [m for chunk in candidate for m in chunk]
+        if cost(flattened) <= limit_tokens:
+            kept = candidate
+        else:
+            break
+    result = system_msgs + [m for chunk in kept for m in chunk]
+    # 4) Last resort: shorten the newest user message text (never tool metadata).
+    if cost(result) > limit_tokens:
+        overflow = cost(result) - limit_tokens
+        for message in reversed(result):
+            if not (isinstance(message, dict) and message.get("role") == "user"):
+                continue
+            content = str(message.get("content") or "")
+            cut_chars = int(overflow * 3.0) + 80
+            if len(content) > cut_chars + 200:
+                message["content"] = content[: len(content) - cut_chars].rstrip() + "\n[trimmed to fit context]"
+            break
+    return result
+
+
+def _build_evidence_summary_messages(model: str, system_prompt: str, user_prompt: str,
+                                     tool_results: list, minimal: bool = False) -> list:
+    """Build a flat, context-safe plain-text summary request from tool evidence."""
+    base_system = str(system_prompt or "")
+    if minimal:
+        base_system = (
+            "You are a concise, accurate assistant. Answer using only the live evidence "
+            "provided below. Never invent findings or claim work that was not observed. "
+            "Do not call tools."
+        )
+    _, budget = _prompt_char_budget(model, base_system, [], [])
+    text = str(user_prompt or "").strip()
+    header = "\n\nTool evidence already collected:\n"
+    tail = "\n\nWrite a short factual answer using only this evidence. Do not call tools."
+    # Cap the request text so evidence always has room in the budget.
+    max_user = max(300, min(len(text), int(budget * 0.45) if tool_results else budget))
+    if len(text) > max_user:
+        text = text[:max_user].rstrip() + "\n[request trimmed to fit context]"
+    evidence_budget = max(200, budget - len(text) - len(header) - len(tail) - 40)
+    items = list(tool_results or [])[-4:]
+    blocks = []
+    if items:
+        per_item = max(120, evidence_budget // len(items) - 24)
+        for item in items:
+            raw = _safe_tool_excerpt(str(item.get("output", "")), per_item)
+            blocks.append(f"{item.get('tool', 'tool')}: {raw}")
+    evidence = "\n\n".join(blocks)
+    if len(evidence) > evidence_budget:
+        evidence = evidence[: max(120, evidence_budget - 24)].rstrip() + "\n[evidence truncated]"
+    if not evidence:
+        evidence = "No tool evidence captured."
+    content = text + header + evidence + tail
+    max_content = max(500, budget)
+    if len(content) > max_content:
+        content = content[:max_content].rstrip()
+    return _sanitize_ollama_messages([
+        {"role": "system", "content": base_system},
+        {"role": "user", "content": content},
+    ])
 
 
 def _safe_upload_component(value: str, fallback: str = "session") -> str:
@@ -7140,15 +7328,25 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     recent_tool_sigs = []
     template_retry_used = False
+    context_retry_used = False
     invalid_tool_retry_used = False
+
+    def _summary_prompt_text() -> str:
+        return str(user_message.get("content") or user_prompt)
+
     async with ollama_http_client() as client:
         for turn in range(max_turns):
             try:
                 queued_at = time.monotonic()
+                turn_tools = [] if force_text_turn else request_tools
+                prepared_messages = _sanitize_ollama_messages(
+                    _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages
+                )
+                prepared_messages = _fit_ollama_messages(prepared_messages, active_model, turn_tools)
                 ollama_payload = {
                     "model": active_model,
-                    "messages": _sanitize_ollama_messages(_compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages),
-                    "tools": [] if force_text_turn else request_tools,
+                    "messages": prepared_messages,
+                    "tools": turn_tools,
                     "stream": bool(stream_request_id),
                     "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                     "keep_alive": OLLAMA_KEEP_ALIVE,
@@ -7199,15 +7397,26 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             raw_err = str(stream_error or "")[:1000]
                             logger.error("Ollama stream error: %s", raw_err)
                             lowered_err = raw_err.lower()
-                            if "No user query found in messages" in raw_err and not template_retry_used:
+                            template_error = "no user query found in messages" in lowered_err
+                            overflow_error = _is_context_overflow_error(raw_err)
+                            if (template_error or overflow_error) and not template_retry_used:
                                 template_retry_used = True
-                                logger.warning("Request %s | Template rejected tool messages (stream); retrying as plain-text summary", request_id)
-                                ev = [f"{item.get('tool','tool')}: {_safe_tool_excerpt(str(item.get('output',''))[:1200])}" for item in tool_results[-3:]]
-                                evidence = "\n\n".join(ev) if ev else "No tool evidence captured."
-                                messages[:] = _sanitize_ollama_messages([
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": user_prompt + "\n\nTool evidence already collected:\n" + evidence + "\n\nWrite a short factual answer using only this evidence. Do not call tools."}
-                                ])
+                                logger.warning(
+                                    "Request %s | %s (stream); retrying as context-safe plain-text summary",
+                                    request_id,
+                                    "Template rejected tool messages" if template_error else "Context overflow",
+                                )
+                                messages[:] = _build_evidence_summary_messages(
+                                    active_model, system_prompt, _summary_prompt_text(), tool_results
+                                )
+                                force_text_turn = True
+                                continue
+                            if overflow_error and not context_retry_used:
+                                context_retry_used = True
+                                logger.warning("Request %s | Context still overflowing (stream); retrying with minimal prompt", request_id)
+                                messages[:] = _build_evidence_summary_messages(
+                                    active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=True
+                                )
                                 force_text_turn = True
                                 continue
                             if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
@@ -7217,7 +7426,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                 is_fast_path = False
                                 force_text_turn = False
                                 continue
-                            if "No user query found in messages" in raw_err:
+                            if overflow_error:
+                                chat_error = "The selected model could not fit this conversation into its context window. Start a new chat or shorten the prompt and try again."
+                            elif template_error:
                                 chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
                             elif "invalid tool call arguments" in lowered_err:
                                 chat_error = "The selected model produced invalid tool-call JSON. Try qwen3.5:4b (more reliable for tools) or start a new chat to reduce context size."
@@ -7232,34 +7443,45 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         if r.status_code != 200:
                             raw_err = (r.text or "")[:1000]
                             logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
-                            if "No user query found in messages" in raw_err:
-                                if not template_retry_used:
-                                    template_retry_used = True
-                                    logger.warning("Request %s | Template rejected tool messages; retrying as plain-text summary", request_id)
-                                    # Flatten tool evidence into a plain user message to avoid template tool-role issues.
-                                    ev = []
-                                    for item in tool_results[-3:]:
-                                        ev.append(f"{item.get('tool','tool')}: {_safe_tool_excerpt(str(item.get('output',''))[:1200])}")
-                                    evidence = "\n\n".join(ev) if ev else "No tool evidence captured."
-                                    messages[:] = _sanitize_ollama_messages([
-                                        {"role": "system", "content": system_prompt},
-                                        {"role": "user", "content": user_prompt + "\n\nTool evidence already collected:\n" + evidence + "\n\nWrite a short factual answer using only this evidence. Do not call tools."}
-                                    ])
-                                    force_text_turn = True
-                                    continue
-                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
-                                break
-                            if "invalid tool call arguments" in raw_err.lower() and not invalid_tool_retry_used:
+                            lowered_err = raw_err.lower()
+                            template_error = "no user query found in messages" in lowered_err
+                            overflow_error = _is_context_overflow_error(raw_err)
+                            if (template_error or overflow_error) and not template_retry_used:
+                                template_retry_used = True
+                                logger.warning(
+                                    "Request %s | %s; retrying as context-safe plain-text summary",
+                                    request_id,
+                                    "Template rejected tool messages" if template_error else "Context overflow",
+                                )
+                                messages[:] = _build_evidence_summary_messages(
+                                    active_model, system_prompt, _summary_prompt_text(), tool_results
+                                )
+                                force_text_turn = True
+                                continue
+                            if overflow_error and not context_retry_used:
+                                context_retry_used = True
+                                logger.warning("Request %s | Context still overflowing; retrying with minimal prompt", request_id)
+                                messages[:] = _build_evidence_summary_messages(
+                                    active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=True
+                                )
+                                force_text_turn = True
+                                continue
+                            if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
                                 invalid_tool_retry_used = True
                                 logger.warning("Request %s | Model produced invalid tool-call JSON; retrying once with qwen3.5:4b", request_id)
                                 active_model = "qwen3.5:4b"
                                 is_fast_path = False
                                 force_text_turn = False
                                 continue
-                            if "invalid tool call arguments" in raw_err.lower():
+                            if overflow_error:
+                                chat_error = "The selected model could not fit this conversation into its context window. Start a new chat or shorten the prompt and try again."
+                            elif template_error:
+                                chat_error = "The selected model could not handle this conversation format (tool/history template mismatch). Try qwen3.5:4b or start a new chat."
+                            elif "invalid tool call arguments" in lowered_err:
                                 chat_error = "The selected model produced invalid tool-call JSON. Try qwen3.5:4b (more reliable for tools) or start a new chat to reduce context size."
-                                break
-                            chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
+                            else:
+                                chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
+                            logger.error(chat_error)
                             break
                         r_json = r.json()
                         msg = r_json.get("message", {})
@@ -8003,7 +8225,11 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             _chat_request_event(request_id, "progress", "Local YOLO image evidence prepared.")
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
     history = _fit_history(history_input, history_budget)
-    ollama_messages = _normalize_ollama_messages(([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last])
+    ollama_messages = _fit_ollama_messages(
+        _normalize_ollama_messages(([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]),
+        model,
+        [],
+    )
     ollama_payload = {
         "model": model,
         "messages": ollama_messages,
@@ -8020,6 +8246,20 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
         try:
             message, stats, error = await _post_ollama_stream(client, ollama_payload, emit)
         finally:
+            flush()
+        if error and (_is_context_overflow_error(error) or "no user query found in messages" in str(error).lower()):
+            # One context-safe retry: system prompt + newest user turn only.
+            compact_system = str(system_prompt or "")[:2000]
+            compact_user = str(last.get("content") or "")
+            _, retry_budget = _prompt_char_budget(model, compact_system, [], [])
+            retry_messages = _normalize_ollama_messages(
+                ([{"role": "system", "content": compact_system}] if compact_system else [])
+                + [{"role": "user", "content": compact_user[: max(400, retry_budget - 200)]}]
+            )
+            retry_payload = dict(ollama_payload)
+            retry_payload["messages"] = _fit_ollama_messages(retry_messages, model, [])
+            _chat_request_event(request_id, "progress", "Retrying the prompt with a compact context.")
+            message, stats, error = await _post_ollama_stream(client, retry_payload, emit)
             flush()
     if error:
         raise RuntimeError(error)
