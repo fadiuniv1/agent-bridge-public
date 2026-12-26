@@ -28,7 +28,7 @@ from contextlib import asynccontextmanager, contextmanager
 import glob
 import httpx
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunsplit
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request, Header
 
@@ -2367,12 +2367,25 @@ def fetch_url(url: str) -> str:
         with httpx.Client(timeout=10, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0"}) as client:
             current = url
             for _ in range(5):
-                res = client.get(current)
+                hop = urlparse(current)
+                hop_host = hop.hostname or ""
+                if _is_unsafe_fetch_host(hop_host):
+                    return "Error fetching URL: refusing to fetch private, loopback, or metadata addresses."
+                try:
+                    hop_infos = socket.getaddrinfo(hop_host, hop.port or (443 if hop.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+                    hop_ip = hop_infos[0][4][0]
+                except Exception:
+                    return "Error fetching URL: DNS resolution failed."
+                hop_netloc = f"[{hop_ip}]" if ":" in hop_ip else hop_ip
+                if hop.port:
+                    hop_netloc += f":{hop.port}"
+                pinned_url = urlunsplit((hop.scheme, hop_netloc, hop.path or "/", hop.query, hop.fragment))
+                res = client.get(pinned_url, headers={"Host": hop_host}, extensions={"sni_hostname": hop_host})
                 if res.is_redirect:
                     loc = res.headers.get("location", "")
                     current = urljoin(current, loc)
                     p2 = urlparse(current)
-                    if p2.scheme not in {"http", "https"} or not p2.hostname or _is_unsafe_fetch_host(p2.hostname):
+                    if p2.scheme not in {"http", "https"} or not p2.hostname:
                         return "Error fetching URL: redirect target is not allowed."
                     continue
                 sec_header_names = (
@@ -7295,6 +7308,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         if _inherited_url:
             action_context = action_context + "\nTarget website: " + _inherited_url
             logger.info("Request %s | Inherited scan target %s from session history", request_id, _inherited_url)
+    _is_scan_context = _is_security_scan_request(action_context) or _is_security_scan_request(user_prompt)
     language_code = str(req.language or "").strip().lower()[:2]
     reply_language = _reply_language_name(language_code)
     if reply_language:
@@ -7334,14 +7348,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     scan_live_evidence = []
     scan_header_verdicts = []
     scan_fast_candidate = (
-        _is_security_scan_request(action_context)
+        _is_scan_context
         and _is_simple_prefetch_scan_prompt(action_context)
     )
-    if _is_security_scan_request(action_context):
+    if _is_scan_context:
         target_urls = _extract_target_urls(action_context)[:2]
-        for t_url in target_urls:
+        fetched_bodies = await asyncio.gather(
+            *[asyncio.to_thread(fetch_url, u) for u in target_urls],
+            return_exceptions=True,
+        )
+        for t_url, fetched_body in zip(target_urls, fetched_bodies):
+            if isinstance(fetched_body, Exception):
+                logger.warning("Pre-fetch failed for %s: %s", t_url, fetched_body)
+                continue
             try:
-                fetched_body = await asyncio.to_thread(fetch_url, t_url)
                 actions_taken.append(f"fetch_url({t_url})")
                 fetch_ok = not str(fetched_body).startswith("Error fetching URL")
                 if fetch_ok:
@@ -7393,7 +7413,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             + "\n\n".join(scan_live_evidence)[:4000]
             + ("\n\n" + "\n\n".join(scan_header_verdicts)[:3500] if scan_header_verdicts else "")
         )
-    if _is_security_scan_request(action_context):
+    if _is_scan_context:
         if scan_prefetch_fast_answer:
             system_prompt += (
                 "\n\nSummarize the live evidence above now. Do not call tools and never claim "
@@ -7784,7 +7804,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     ))
     if (_scan_default_model and active_model != _scan_default_model
             and _uses_efficient_kv_cache(active_model)
-            and _is_security_scan_request(action_context)
+            and _is_scan_context
             and not _wants_large_model
             and (not _explicit_large_model or _is_simple_prefetch_scan_prompt(action_context))
             and _scan_default_model in available_models
@@ -7855,6 +7875,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     def _summary_prompt_text() -> str:
         return str(user_message.get("content") or user_prompt)
 
+    def _force_evidence_summary(minimal: bool = False) -> None:
+        messages[:] = _build_evidence_summary_messages(
+            active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=minimal
+        )
+
     async with ollama_http_client() as client:
         for turn in range(max_turns):
             try:
@@ -7873,7 +7898,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     "keep_alive": OLLAMA_KEEP_ALIVE,
                     "options": {
                         "num_ctx": _effective_num_ctx(active_model),
-                        "num_predict": (420 if scan_prefetch_fast_answer else 768 if _is_security_scan_request(action_context) else OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT),
+                        "num_predict": (420 if scan_prefetch_fast_answer else 768 if _is_scan_context else OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT),
                         "temperature": OLLAMA_TEMPERATURE
                     }
                 }
@@ -7928,17 +7953,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                     request_id,
                                     "Template rejected tool messages" if template_error else "Context overflow",
                                 )
-                                messages[:] = _build_evidence_summary_messages(
-                                    active_model, system_prompt, _summary_prompt_text(), tool_results
-                                )
+                                _force_evidence_summary()
                                 force_text_turn = True
                                 continue
                             if overflow_error and not context_retry_used:
                                 context_retry_used = True
                                 logger.warning("Request %s | Context still overflowing (stream); retrying with minimal prompt", request_id)
-                                messages[:] = _build_evidence_summary_messages(
-                                    active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=True
-                                )
+                                _force_evidence_summary(minimal=True)
                                 force_text_turn = True
                                 continue
                             if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
@@ -7975,17 +7996,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                     request_id,
                                     "Template rejected tool messages" if template_error else "Context overflow",
                                 )
-                                messages[:] = _build_evidence_summary_messages(
-                                    active_model, system_prompt, _summary_prompt_text(), tool_results
-                                )
+                                _force_evidence_summary()
                                 force_text_turn = True
                                 continue
                             if overflow_error and not context_retry_used:
                                 context_retry_used = True
                                 logger.warning("Request %s | Context still overflowing; retrying with minimal prompt", request_id)
-                                messages[:] = _build_evidence_summary_messages(
-                                    active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=True
-                                )
+                                _force_evidence_summary(minimal=True)
                                 force_text_turn = True
                                 continue
                             if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
@@ -8020,9 +8037,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         "Request %s | Wall-clock cap hit (turn %.0fs, job %.0fs); forcing evidence summary",
                         request_id, time.monotonic() - turn_started_at, time.monotonic() - request_started,
                     )
-                    messages[:] = _build_evidence_summary_messages(
-                        active_model, system_prompt, _summary_prompt_text(), tool_results
-                    )
+                    _force_evidence_summary()
                     summary_turn_done = True
                     force_text_turn = True
                     continue
@@ -8072,7 +8087,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    is_readonly_scan = _is_security_scan_request(action_context)
+                    is_readonly_scan = _is_scan_context
                     if (action_required and not is_readonly_scan
                             and not _has_mutating_tool_attempt(tool_results)
                             and not _is_read_only_action_request(action_context)):
@@ -8184,8 +8199,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         repeated_loop_break = True
                         break
                     if (not summary_turn_done and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
-                            and (_is_security_scan_request(action_context or "")
-                                 or _is_security_scan_request(user_prompt or ""))):
+                            and _is_scan_context):
                         break
                     if (tool_results and not summary_turn_done
                             and time.monotonic() - request_started > _job_cap_seconds):
@@ -8209,8 +8223,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         continue
                     # External security scans are strictly read-only: block file writes,
                     # background servers, and non-read-only shell commands at dispatch.
-                    if (_is_security_scan_request(action_context or "")
-                            or _is_security_scan_request(user_prompt or "")):
+                    if _is_scan_context:
                         _scan_blocked = fn in {"write_file", "transfer_file", "start_background_command", "start_software_task"}
                         if fn == "run_command" and not _is_readonly_scan_command(str(args.get("command") or ""), _scan_target_hosts):
                             _scan_blocked = True
@@ -8324,24 +8337,19 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     continue
                 if wallclock_stop and not summary_turn_done:
                     logger.warning("Request %s | Job wall-clock cap hit mid-batch; forcing evidence summary", request_id)
-                    messages[:] = _build_evidence_summary_messages(
-                        active_model, system_prompt, _summary_prompt_text(), tool_results
-                    )
+                    _force_evidence_summary()
                     summary_turn_done = True
                     force_text_turn = True
                     continue
                 if (not summary_turn_done
                         and SCAN_TOOL_ACTION_CAP > 0
                         and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
-                        and (_is_security_scan_request(action_context or "")
-                             or _is_security_scan_request(user_prompt or ""))):
+                        and _is_scan_context):
                     logger.info(
                         "Request %s | Security scan reached its tool cap (%d actions); forcing evidence-only summary",
                         request_id, len(actions_taken),
                     )
-                    messages[:] = _build_evidence_summary_messages(
-                        active_model, system_prompt, _summary_prompt_text(), tool_results
-                    )
+                    _force_evidence_summary()
                     summary_turn_done = True
                     force_text_turn = True
                     continue
@@ -8385,7 +8393,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
-        "not_executed" if (action_required and not _is_security_scan_request(action_context) and not _has_mutating_tool_attempt(tool_results))
+        "not_executed" if (action_required and not _is_scan_context and not _has_mutating_tool_attempt(tool_results))
         else "task_failed" if task_start_error
         else "task_queued" if software_tasks
         else "tools_invoked" if actions_taken
@@ -8399,7 +8407,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         note = _no_guess_note()
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
-    _scan_req = _is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or "")
+    _scan_req = _is_scan_context
     if _scan_req and (not grounded_by_tool or _claims_scan_without_evidence(clean_answer or fallback, tool_results)):
         note = "[Note: No live scan evidence was collected by tools for this target. Do not treat findings as verified. Use a dedicated scanner/tooling and only report evidence-backed results.]"
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
@@ -8411,7 +8419,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         if clean_answer:
             clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
     if execution_status == "not_executed":
-        if _is_security_scan_request(action_context or "") or _is_security_scan_request(user_prompt or ""):
+        if _is_scan_context:
             fallback = _localize_final_answer(
                 "I could not complete an evidence-backed scan because the model did not run any inspection tools. No findings were verified.",
                 reply_language,
