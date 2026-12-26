@@ -121,6 +121,25 @@ class ContextRecoveryTests(unittest.TestCase):
         self.assertEqual(cache[sig], "HTTP 200 ...")
         self.assertEqual(len(cache), 1)
 
+    def test_inherited_scan_url_from_session_history(self):
+        history = [
+            {"role": "user", "content": "act like a security expert and look up https://jawlany.com/ for bugs"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]
+        got = server._inherited_scan_url("can you run some commands to check the website ?", "", history, {})
+        self.assertIn("jawlany.com", got)
+        self.assertEqual(server._inherited_scan_url("what is the weather today", "", history, {}), "")
+        self.assertEqual(server._inherited_scan_url(
+            "check the website", "check https://other.example/", history, {}), "")
+
+    def test_curl_signature_ignores_cosmetic_flags(self):
+        a = server._curl_command_signature("curl -s -A 'Mozilla/5.0 (Security Expert)' https://jawlany.com/ | head -n 20")
+        b = server._curl_command_signature('curl -s -v -H "Accept: text/html" "https://jawlany.com/" | head -n 20')
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, server._curl_command_signature("curl -s https://jawlany.com/ | grep -o Server"))
+        self.assertNotEqual(a, server._curl_command_signature("curl -s -X POST https://jawlany.com/ | head -n 20"))
+        self.assertIsNone(server._curl_command_signature("ls -la /tmp"))
+
     def test_session_history_skips_infra_failures_and_duplicates(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             with mock.patch.object(server, "DB_FILE", str(Path(tmp) / "test.db")):

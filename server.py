@@ -443,6 +443,11 @@ CHAT_TURN_BUDGET_LONG = max(1, int(os.getenv("CHAT_TURN_BUDGET_LONG", "60")))
 # through curl/fetch variations. Once this many tool actions ran (including the
 # prefetched fetch_url), force one plain-text evidence summary turn.
 SCAN_TOOL_ACTION_CAP = max(2, int(os.getenv("SCAN_TOOL_ACTION_CAP", "6")))
+CHAT_TURN_WALLCLOCK_SECONDS = max(60, int(os.getenv("CHAT_TURN_WALLCLOCK_SECONDS", "480")))
+CHAT_JOB_WALLCLOCK_SECONDS = max(300, int(os.getenv("CHAT_JOB_WALLCLOCK_SECONDS", "1500")))
+# Security scans route to this model by default (fast, grounded by the header
+# verdict); say "use the 9B model" in the prompt to keep a large model.
+SCAN_DEFAULT_MODEL = os.getenv("SCAN_DEFAULT_MODEL", "qwen3.5:4b")
 # Tool output kept in the conversation before truncation.
 TOOL_EXCERPT_CHARS = max(200, int(os.getenv("TOOL_EXCERPT_CHARS", "2000")))
 # Per-request Ollama generation timeout (seconds). Long local generations on a
@@ -6342,6 +6347,37 @@ def _is_simple_prefetch_scan_prompt(prompt: str) -> bool:
     ))
 
 
+def _inherited_scan_url(prompt: str, action_context: str, history: list, session_state: dict) -> str:
+    """Last scanned URL from this session, for URL-less follow-up prompts.
+
+    Prompts like "run some commands to check the website" carry no URL, which
+    used to evade prefetch, the scan cap, and the read-only scan guard. When
+    the follow-up clearly refers to a site, inherit the most recent target.
+    """
+    if _extract_target_urls(action_context or ""):
+        return ""
+    text = (prompt or "").lower()
+    if not re.search(
+        r"\b(the|this|that)\s+(website|site|page|url|domain)\b"
+        r"|\b(check|scan|inspect|test|run|verify)\b.{0,48}\b(website|site|page|url|it|there)\b",
+        text,
+    ):
+        return ""
+    sources = []
+    if isinstance(session_state, dict):
+        last = session_state.get("last_success") or {}
+        if isinstance(last, dict) and last.get("goal"):
+            sources.append(str(last["goal"]))
+    for item in reversed(history or []):
+        if isinstance(item, dict) and item.get("role") == "user":
+            sources.append(str(item.get("content") or ""))
+    for src in sources:
+        urls = _extract_target_urls(src)
+        if urls:
+            return urls[0]
+    return ""
+
+
 _SECURITY_HEADERS_FOR_VERDICT = (
     ("Content-Security-Policy", "content-security-policy"),
     ("X-Content-Type-Options", "x-content-type-options"),
@@ -6629,6 +6665,30 @@ def _tool_call_signature(tool: str, args) -> tuple:
     ))
 
 
+def _curl_command_signature(command: str):
+    """Normalize a read-only curl command for duplicate detection.
+
+    Ignores cosmetic flag variations (user-agent, extra headers, -v/-s,
+    quoting, ordering) while keeping method, URL, request data, and any
+    shell pipe tail significant, so near-identical repeats reuse the cache.
+    """
+    text = str(command or "")
+    if not re.search(r"(?:^|[\s|;&])curl\b", text):
+        return None
+    url_match = re.search(r"https?://[^\s\"'<>|]+", text)
+    if not url_match:
+        return None
+    url = url_match.group(0).rstrip(")\"',;")
+    method_m = re.search(r"(?:-X|--request)\s+([A-Za-z]+)", text)
+    method = method_m.group(1).upper() if method_m else "GET"
+    data_m = re.search(r"(?:-d|--data(?:-raw|-binary)?)\s+('[^']*'|\"[^\"]*\"|\S+)", text)
+    data = data_m.group(1) if data_m else ""
+    pipe_tail = ""
+    if "|" in text:
+        pipe_tail = re.sub(r"\s+", " ", text.split("|", 1)[1]).strip()[:200]
+    return ("run_command", f"curl|{method}|{url}|{data}|{pipe_tail}")
+
+
 def _seed_executed_tool_cache(tool_results: list) -> dict:
     """Index earlier read-only lookups so duplicate calls can reuse them."""
     cache = {}
@@ -6636,12 +6696,15 @@ def _seed_executed_tool_cache(tool_results: list) -> dict:
         if not isinstance(item, dict):
             continue
         tool = str(item.get("tool") or "")
-        if tool not in {"fetch_url", "web_search"}:
-            continue
         output = str(item.get("output") or "")
         if not output:
             continue
-        cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+        if tool in {"fetch_url", "web_search"}:
+            cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+        elif tool == "run_command" and not _is_uninformative_tool_output(output):
+            curl_sig = _curl_command_signature(str((item.get("arguments") or {}).get("command") or ""))
+            if curl_sig is not None:
+                cache[curl_sig] = output
     return cache
 
 
@@ -7012,6 +7075,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "\nThis exact request failed before with no change tool. Change approach: "
             "call write_file with complete file content now; do not only read files or ask a question."
         )
+    if not _extract_target_urls(action_context):
+        _inherited_url = _inherited_scan_url(user_prompt, action_context, history, session_state)
+        if _inherited_url:
+            action_context = action_context + "\nTarget website: " + _inherited_url
+            logger.info("Request %s | Inherited scan target %s from session history", request_id, _inherited_url)
     language_code = str(req.language or "").strip().lower()[:2]
     reply_language = _reply_language_name(language_code)
     if reply_language:
@@ -7488,6 +7556,19 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             )
             active_model = fallback_model
             is_fast_path = False
+    _scan_default_model = SCAN_DEFAULT_MODEL.strip()
+    if (_scan_default_model and active_model != _scan_default_model
+            and _uses_efficient_kv_cache(active_model)
+            and _is_security_scan_request(action_context)
+            and not re.search(r"\b(use|with)\s+(the\s+)?(9b|nine)\b|9b\s+model", (user_prompt or "").lower())
+            and _scan_default_model in available_models
+            and _model_supports_tools(_scan_default_model)):
+        logger.info(
+            "Request %s | Security scan: routing %s -> %s for speed (say 'use the 9B model' to keep the large model)",
+            request_id, active_model, _scan_default_model,
+        )
+        active_model = _scan_default_model
+        is_fast_path = False
     if not _model_supports_tools(active_model):
         request_tools = []
     # Keep the recent conversation comfortably inside the model window; the
@@ -7546,6 +7627,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         for turn in range(max_turns):
             try:
                 queued_at = time.monotonic()
+                turn_started_at = time.monotonic()
                 turn_tools = [] if force_text_turn else request_tools
                 prepared_messages = _sanitize_ollama_messages(
                     _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages
@@ -7698,6 +7780,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 force_text_turn = False
 
                 tool_calls = msg.get("tool_calls") or []
+                if (tool_calls and tool_results and not summary_turn_done
+                        and not _is_website_build_request(action_context)
+                        and (time.monotonic() - turn_started_at > CHAT_TURN_WALLCLOCK_SECONDS
+                             or time.monotonic() - request_started > CHAT_JOB_WALLCLOCK_SECONDS)):
+                    logger.warning(
+                        "Request %s | Wall-clock cap hit (turn %.0fs, job %.0fs); forcing evidence summary",
+                        request_id, time.monotonic() - turn_started_at, time.monotonic() - request_started,
+                    )
+                    messages[:] = _build_evidence_summary_messages(
+                        active_model, system_prompt, _summary_prompt_text(), tool_results
+                    )
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
                 if not tool_calls:
                     assistant_content = str(msg.get("content", "") or "")
                     if (is_fast_path and not tool_calls and not action_retry_used
@@ -7847,6 +7943,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
                     _sig = _tool_call_signature(fn, args)
+                    _curl_sig = _curl_command_signature(str(args.get("command") or "")) if fn == "run_command" else None
                     recent_tool_sigs.append(_sig)
                     if recent_tool_sigs.count(_sig) >= 3:
                         logger.warning("Request %s | Repeated identical tool call detected (%s); stopping loop", request_id, fn)
@@ -7886,8 +7983,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             messages.append(_rejected_msg)
                             continue
                     # Identical read-only lookups: reuse the earlier result instead of re-running it.
+                    _cache_key = None
                     if fn in {"fetch_url", "web_search"} and _sig in _executed_tool_cache:
-                        _cached_output = _executed_tool_cache[_sig]
+                        _cache_key = _sig
+                    elif _curl_sig is not None and _curl_sig in _executed_tool_cache:
+                        _cache_key = _curl_sig
+                    if _cache_key is not None:
+                        _cached_output = _executed_tool_cache[_cache_key]
                         logger.info("Request %s | Reused cached %s result for duplicate call", request_id, fn)
                         actions_taken.append(f"{fn}(cached duplicate)")
                         tool_results.append({"tool": fn, "arguments": args, "output": _cached_output, "cached_duplicate": True})
@@ -7951,6 +8053,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             pass
                     tool_results.append(result_record)
                     _executed_tool_cache[_sig] = output
+                    if _curl_sig is not None:
+                        _executed_tool_cache[_curl_sig] = output
                     _chat_request_event(stream_request_id or request_id, "tool_result", f"Finished {fn}", {"tool": fn, "exit_code": result_record.get("exit_code")})
                     logger.info("Request %s | Tool completed: %s | output_chars=%d", request_id, fn, len(output))
                     tool_message = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(output)}
