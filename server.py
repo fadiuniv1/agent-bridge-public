@@ -2356,6 +2356,7 @@ def fetch_url(url: str) -> str:
                     "referrer-policy",
                     "permissions-policy",
                     "access-control-allow-origin",
+                    "x-powered-by",
                 )
                 hdr_lines = [f"HTTP {res.status_code} | URL: {current}"]
                 for h_name in sec_header_names:
@@ -2367,6 +2368,23 @@ def fetch_url(url: str) -> str:
                     cookie_names = [c.split("=", 1)[0].strip() for c in set_cookies[:8] if "=" in c]
                     if cookie_names:
                         hdr_lines.append("set-cookie-names: " + ", ".join(cookie_names))
+                    flag_parts = []
+                    for raw_cookie in set_cookies[:8]:
+                        cname = raw_cookie.split("=", 1)[0].strip()
+                        if not cname:
+                            continue
+                        cl = raw_cookie.lower()
+                        cflags = []
+                        if re.search(r"(?:^|;)\s*secure\b", cl):
+                            cflags.append("Secure")
+                        if re.search(r"(?:^|;)\s*httponly\b", cl):
+                            cflags.append("HttpOnly")
+                        sm = re.search(r"samesite=([a-z]+)", cl)
+                        if sm:
+                            cflags.append("SameSite=" + sm.group(1).capitalize())
+                        flag_parts.append(cname + "[" + (",".join(cflags) if cflags else "no flags") + "]")
+                    if flag_parts:
+                        hdr_lines.append("set-cookie-flags: " + ", ".join(flag_parts))
                 parser = TextOnlyParser()
                 parser.feed(res.text)
                 body_text = " ".join(parser.parts)
@@ -6324,6 +6342,88 @@ def _is_simple_prefetch_scan_prompt(prompt: str) -> bool:
     ))
 
 
+_SECURITY_HEADERS_FOR_VERDICT = (
+    ("Content-Security-Policy", "content-security-policy"),
+    ("X-Content-Type-Options", "x-content-type-options"),
+    ("X-Frame-Options", "x-frame-options"),
+    ("Strict-Transport-Security", "strict-transport-security"),
+    ("Referrer-Policy", "referrer-policy"),
+    ("Permissions-Policy", "permissions-policy"),
+    ("Access-Control-Allow-Origin", "access-control-allow-origin"),
+)
+
+
+def _header_verdict_block(fetched_text: str, url: str = "") -> str:
+    """Deterministic Present/Missing verdict parsed from a fetch_url header block.
+
+    The bridge parses the live headers itself so the model only narrates
+    ground truth instead of guessing which security headers exist.
+    """
+    text = str(fetched_text or "")
+    if not text or text.startswith(("Error fetching URL", "Fetch error")):
+        return ""
+    header_block = text.split("\n---\n", 1)[0]
+    headers: dict[str, str] = {}
+    status_line = ""
+    for line in header_block.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("HTTP ") and "|" in line and not status_line:
+            status_line = line.split("|", 1)[0].strip()
+            continue
+        if ":" in line:
+            name, value = line.split(":", 1)
+            headers[name.strip().lower()] = value.strip()
+    if not headers and not status_line:
+        return ""
+    present, missing = [], []
+    for label, key in _SECURITY_HEADERS_FOR_VERDICT:
+        value = headers.get(key)
+        if value:
+            suffix = ""
+            if key == "access-control-allow-origin" and value.strip() == "*":
+                suffix = " (wildcard CORS - allows any origin)"
+            present.append(f"- {label}: {value[:160]}{suffix}")
+        else:
+            missing.append(label)
+    notes = []
+    for label, key in (("Server", "server"), ("X-Powered-By", "x-powered-by")):
+        value = headers.get(key)
+        if value:
+            notes.append(f"- {label} disclosure: {value[:120]}")
+    cookie_flags = headers.get("set-cookie-flags", "")
+    if cookie_flags:
+        for part in cookie_flags.split(", "):
+            part = part.strip()
+            if "[" not in part or not part.endswith("]"):
+                continue
+            cname, flagstr = part[:-1].split("[", 1)
+            flags = {f.strip().lower() for f in flagstr.split(",") if f.strip()}
+            lacks = [f for f in ("secure", "httponly") if f not in flags]
+            if not any(f.startswith("samesite") for f in flags):
+                lacks.append("SameSite")
+            if lacks:
+                notes.append(f"- Cookie {cname.strip()}: missing {', '.join(lacks)}")
+            else:
+                notes.append(f"- Cookie {cname.strip()}: Secure + HttpOnly + SameSite present")
+    lines = [
+        f"Deterministic header verdict for {url} (parsed by the bridge from the "
+        "live response above - treat as ground truth, do not re-fetch this URL):"
+    ]
+    if status_line:
+        lines.append(status_line)
+    if present:
+        lines.append("Present:")
+        lines.extend(present)
+    if missing:
+        lines.append("Missing: " + ", ".join(missing))
+    if notes:
+        lines.append("Disclosures/flags:")
+        lines.extend(notes)
+    return "\n".join(lines)
+
+
 def _is_readonly_scan_command(command: str) -> bool:
     """Return True only for clearly read-only inspection commands during external scans."""
     cmd = str(command or "")
@@ -6520,6 +6620,29 @@ def _select_summary_evidence(tool_results: list, max_items: int = 6) -> list:
     )[: max(1, max_items)]
     chosen.sort(key=lambda pair: pair[0])
     return [item for _, item in chosen]
+
+
+def _tool_call_signature(tool: str, args) -> tuple:
+    return (str(tool or ""), json.dumps(
+        args if isinstance(args, dict) else {},
+        sort_keys=True, ensure_ascii=False, default=str,
+    ))
+
+
+def _seed_executed_tool_cache(tool_results: list) -> dict:
+    """Index earlier read-only lookups so duplicate calls can reuse them."""
+    cache = {}
+    for item in tool_results or []:
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "")
+        if tool not in {"fetch_url", "web_search"}:
+            continue
+        output = str(item.get("output") or "")
+        if not output:
+            continue
+        cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+    return cache
 
 
 def _safe_tool_excerpt(text: str, limit: Optional[int] = None) -> str:
@@ -6926,6 +7049,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         system_prompt += _rtl_tool_instruction(language_code)
     scan_prefetched_urls = []
     scan_live_evidence = []
+    scan_header_verdicts = []
     scan_fast_candidate = (
         _is_security_scan_request(action_context)
         and _is_simple_prefetch_scan_prompt(action_context)
@@ -6957,6 +7081,10 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     f"\n\n{scan_live_evidence[-1]}\n"
                     "Base your analysis strictly on this live HTTP response and headers (and any additional fetch_url/web_search calls you make)."
                 )
+                verdict_block = _header_verdict_block(fetched_text, t_url)
+                if verdict_block:
+                    scan_header_verdicts.append(verdict_block)
+                    system_prompt += f"\n\n{verdict_block}\n"
             except Exception as exc:
                 logger.warning("Pre-fetch failed for %s: %s", t_url, exc)
     scan_prefetch_fast_answer = bool(scan_prefetched_urls) and scan_fast_candidate
@@ -6973,8 +7101,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "and headers below. List each important security header (Content-Security-Policy, "
             "X-Content-Type-Options, X-Frame-Options, Strict-Transport-Security, Referrer-Policy, "
             "Permissions-Policy) as Present (with the observed value) or Missing. Mark anything not "
-            "shown in the evidence as 'Not checked'. Keep the answer under 180 words. Do not call tools.\n\n"
+            "shown in the evidence as 'Not checked'. When a deterministic verdict table is included, copy its Present/Missing lists exactly. Keep the answer under 180 words. Do not call tools.\n\n"
             + "\n\n".join(scan_live_evidence)[:4000]
+            + ("\n\n" + "\n\n".join(scan_header_verdicts)[:2500] if scan_header_verdicts else "")
         )
     if _is_security_scan_request(action_context):
         if scan_prefetch_fast_answer:
@@ -6987,6 +7116,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
                 "You cannot fix an external website; NEVER claim Fixed, Mitigated, Patched, or Issues addressed. "
                 "Use fetch_url, web_search, or read-only curl (--max-time 15) to inspect HTTP headers/responses/HTML, then report ONLY observed evidence, explicit 'Not checked' areas, and suggested scanner tooling."
+                " Use the deterministic header verdict table added above as ground truth for headers; do not re-fetch a URL that was already fetched."
             )
     if action_required and PONYTAIL_GUIDE_ENABLED and not scan_prefetch_fast_answer:
         system_prompt += PONYTAIL_GUIDE
@@ -7404,6 +7534,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     token_totals = {"prompt": 0, "eval": 0}
 
     recent_tool_sigs = []
+    _executed_tool_cache = _seed_executed_tool_cache(tool_results)
     template_retry_used = False
     context_retry_used = False
     invalid_tool_retry_used = False
@@ -7715,7 +7846,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         args = {}
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
-                    _sig = (fn, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
+                    _sig = _tool_call_signature(fn, args)
                     recent_tool_sigs.append(_sig)
                     if recent_tool_sigs.count(_sig) >= 3:
                         logger.warning("Request %s | Repeated identical tool call detected (%s); stopping loop", request_id, fn)
@@ -7754,6 +7885,21 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                 _rejected_msg["tool_call_id"] = tc["id"]
                             messages.append(_rejected_msg)
                             continue
+                    # Identical read-only lookups: reuse the earlier result instead of re-running it.
+                    if fn in {"fetch_url", "web_search"} and _sig in _executed_tool_cache:
+                        _cached_output = _executed_tool_cache[_sig]
+                        logger.info("Request %s | Reused cached %s result for duplicate call", request_id, fn)
+                        actions_taken.append(f"{fn}(cached duplicate)")
+                        tool_results.append({"tool": fn, "arguments": args, "output": _cached_output, "cached_duplicate": True})
+                        _dup_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(
+                            "[Identical call already completed earlier in this request. Do not call "
+                            + fn + " again; summarize the evidence now.]\n" + _cached_output
+                        )}
+                        if tc.get("id"):
+                            _dup_msg["tool_call_id"] = tc["id"]
+                        messages.append(_dup_msg)
+                        _chat_request_event(stream_request_id or request_id, "tool_result", f"Reused cached {fn}", {"tool": fn, "cached_duplicate": True})
+                        continue
                     # Model-supplied confirm/as_root is self-attestation;
                     # honor it only when grounded in the user's own prompt
                     # (or the user-authored goal a short follow-up continues).
@@ -7804,6 +7950,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         except Exception:
                             pass
                     tool_results.append(result_record)
+                    _executed_tool_cache[_sig] = output
                     _chat_request_event(stream_request_id or request_id, "tool_result", f"Finished {fn}", {"tool": fn, "exit_code": result_record.get("exit_code")})
                     logger.info("Request %s | Tool completed: %s | output_chars=%d", request_id, fn, len(output))
                     tool_message = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(output)}

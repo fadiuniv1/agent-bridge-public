@@ -87,6 +87,40 @@ class ContextRecoveryTests(unittest.TestCase):
         self.assertTrue(server._is_uninformative_tool_output(results[1]["output"]))
         self.assertFalse(server._is_uninformative_tool_output(results[0]["output"]))
 
+    def test_header_verdict_parses_present_missing_disclosures_and_cookies(self):
+        fetched = (
+            "HTTP 200 | URL: https://example.com/\n"
+            "content-type: text/html; charset=UTF-8\n"
+            "server: Apache/2.4.58 (Ubuntu)\n"
+            "x-powered-by: PHP/8.1.2\n"
+            "referrer-policy: no-referrer\n"
+            "access-control-allow-origin: *\n"
+            "set-cookie-flags: PHPSESSID[HttpOnly], prefs[Secure,HttpOnly,SameSite=Lax]\n"
+            "---\nbody text"
+        )
+        verdict = server._header_verdict_block(fetched, "https://example.com/")
+        self.assertIn("Present:", verdict)
+        self.assertIn("Referrer-Policy: no-referrer", verdict)
+        self.assertIn("Missing: Content-Security-Policy", verdict)
+        self.assertIn("X-Powered-By disclosure: PHP/8.1.2", verdict)
+        self.assertIn("Cookie PHPSESSID: missing secure, SameSite", verdict)
+        self.assertIn("Cookie prefs: Secure + HttpOnly + SameSite present", verdict)
+        self.assertIn("wildcard CORS", verdict)
+        self.assertEqual(server._header_verdict_block("Error fetching URL: boom", "https://x/"), "")
+        self.assertEqual(server._header_verdict_block("", ""), "")
+
+    def test_tool_cache_seed_indexes_only_completed_lookups(self):
+        results = [
+            {"tool": "fetch_url", "arguments": {"url": "https://example.com/"}, "output": "HTTP 200 ..."},
+            {"tool": "run_command", "arguments": {"command": "ls"}, "output": "files"},
+            {"tool": "web_search", "arguments": {"query": "q"}, "output": ""},
+        ]
+        cache = server._seed_executed_tool_cache(results)
+        sig = server._tool_call_signature("fetch_url", {"url": "https://example.com/"})
+        self.assertIn(sig, cache)
+        self.assertEqual(cache[sig], "HTTP 200 ...")
+        self.assertEqual(len(cache), 1)
+
     def test_session_history_skips_infra_failures_and_duplicates(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             with mock.patch.object(server, "DB_FILE", str(Path(tmp) / "test.db")):
