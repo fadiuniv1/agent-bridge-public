@@ -439,6 +439,10 @@ CHAT_TURN_BUDGET_CHAT = max(1, int(os.getenv("CHAT_TURN_BUDGET_CHAT", "6")))
 # Long-task mode keeps working inline for many more turns when it cannot be
 # delegated (for example a model without tool support).
 CHAT_TURN_BUDGET_LONG = max(1, int(os.getenv("CHAT_TURN_BUDGET_LONG", "60")))
+# External security scans should summarize observed evidence instead of looping
+# through curl/fetch variations. Once this many tool actions ran (including the
+# prefetched fetch_url), force one plain-text evidence summary turn.
+SCAN_TOOL_ACTION_CAP = max(2, int(os.getenv("SCAN_TOOL_ACTION_CAP", "6")))
 # Tool output kept in the conversation before truncation.
 TOOL_EXCERPT_CHARS = max(200, int(os.getenv("TOOL_EXCERPT_CHARS", "2000")))
 # Per-request Ollama generation timeout (seconds). Long local generations on a
@@ -4130,7 +4134,9 @@ def _build_evidence_summary_messages(model: str, system_prompt: str, user_prompt
     if len(text) > max_user:
         text = text[:max_user].rstrip() + "\n[request trimmed to fit context]"
     evidence_budget = max(200, budget - len(text) - len(header) - len(tail) - 40)
-    items = list(tool_results or [])[-4:]
+    # Summary evidence keeps the most informative tool results (headers, search
+    # hits) rather than only the newest ones, which are often blocked command noise.
+    items = _select_summary_evidence(tool_results, max_items=6)
     blocks = []
     if items:
         per_item = max(120, evidence_budget // len(items) - 24)
@@ -6445,6 +6451,77 @@ def _clean_verify_detail(text: str, limit: int = 200) -> str:
     return ""
 
 
+def _is_uninformative_tool_output(text: str) -> bool:
+    """True for tool outputs that carry no usable evidence (blocked/empty errors)."""
+    value = str(text or "").strip()
+    if not value:
+        return True
+    lowered = value.lower()
+    if value.startswith('{"error":') and "blocked" in lowered:
+        return True
+    if lowered.startswith("fetch error") or lowered.startswith("error:"):
+        return True
+    if value.startswith("EXIT "):
+        stdout = re.search(r"STDOUT:\s*(.*?)(?:\nSTDERR:|$)", value, re.S)
+        stderr = re.search(r"STDERR:\s*(.*)$", value, re.S)
+        out_text = (stdout.group(1) if stdout else "").strip()
+        err_text = (stderr.group(1) if stderr else "").strip()
+        if len(out_text) < 20 and (not err_text or "error" in err_text.lower() or len(err_text) < 20):
+            return True
+    return len(value) < 30
+
+
+_SUMMARY_EVIDENCE_HEADERS = (
+    "content-security-policy", "x-frame-options", "strict-transport-security",
+    "x-content-type-options", "referrer-policy", "permissions-policy",
+)
+
+
+def _summary_evidence_score(item: dict) -> int:
+    tool = str(item.get("tool") or "")
+    output = str(item.get("output") or "")
+    lowered = output.lower()
+    if _is_uninformative_tool_output(output):
+        return -100
+    score = 0
+    if tool == "fetch_url":
+        score += 30
+    elif tool == "web_search":
+        score += 25
+    elif tool in {"detect_objects", "detect", "research"}:
+        score += 15
+    elif tool in {"read_file", "list_files", "list_dir"}:
+        score += 8
+    if re.search(r"(?:^|\n)(?:http/\d(?:\.\d)?\s+\d{3}|http\s+\d{3}\b)", lowered) or "server:" in lowered:
+        score += 20
+    score += 6 * sum(1 for header in _SUMMARY_EVIDENCE_HEADERS if header in lowered)
+    if tool == "run_command":
+        command = str((item.get("arguments") or {}).get("command") or "").lower()
+        if "curl" in command:
+            score -= 5
+    score += min(len(output) // 500, 6)
+    return score
+
+
+def _select_summary_evidence(tool_results: list, max_items: int = 6) -> list:
+    """Pick the most informative tool results for a summary prompt, in chronological order."""
+    items = [(idx, item) for idx, item in enumerate(tool_results or []) if isinstance(item, dict)]
+    if not items:
+        return []
+    informative = [
+        (idx, item) for idx, item in items
+        if not _is_uninformative_tool_output(str(item.get("output") or ""))
+    ]
+    pool = informative or items
+    chosen = sorted(
+        pool,
+        key=lambda pair: (_summary_evidence_score(pair[1]), pair[0]),
+        reverse=True,
+    )[: max(1, max_items)]
+    chosen.sort(key=lambda pair: pair[0])
+    return [item for _, item in chosen]
+
+
 def _safe_tool_excerpt(text: str, limit: Optional[int] = None) -> str:
     """Truncate tool output without cutting an HTML/XML tag in half.
 
@@ -7744,6 +7821,21 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     summary_turn_done = True
                     force_text_turn = True
                     continue
+                if (not summary_turn_done
+                        and SCAN_TOOL_ACTION_CAP > 0
+                        and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
+                        and (_is_security_scan_request(action_context or "")
+                             or _is_security_scan_request(user_prompt or ""))):
+                    logger.info(
+                        "Request %s | Security scan reached its tool cap (%d actions); forcing evidence-only summary",
+                        request_id, len(actions_taken),
+                    )
+                    messages[:] = _build_evidence_summary_messages(
+                        active_model, system_prompt, _summary_prompt_text(), tool_results
+                    )
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
                 if chat_error:
                     break
 
@@ -7759,9 +7851,12 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         evidence = ""
         if tool_results:
             ev_lines = []
-            for item in tool_results[-3:]:
-                ev_lines.append(f"### {item.get('tool','tool')}\n```text\n{_safe_tool_excerpt(str(item.get('output',''))[:1200])}\n```")
-            evidence = "\n\nCollected evidence (last results):\n" + "\n".join(ev_lines)
+            for item in _select_summary_evidence(tool_results, max_items=4):
+                ev_lines.append(
+                    f"### {item.get('tool','tool')}\n```text\n"
+                    f"{_safe_tool_excerpt(str(item.get('output','')), 1400)}\n```"
+                )
+            evidence = "\n\nCollected evidence:\n" + "\n".join(ev_lines)
         fallback = ("I stopped before a final summary because the model hit its turn limit.\n"
                     + "Actions taken:\n" + action_lines + evidence + "\n\nAsk me to summarize these findings.")
         clean_answer = fallback

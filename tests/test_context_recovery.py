@@ -71,6 +71,22 @@ class ContextRecoveryTests(unittest.TestCase):
         self.assertEqual(fitted[-1]["role"], "user")
         self.assertEqual(fitted[-1]["content"], "final question?")
 
+    def test_summary_evidence_prefers_headers_over_blocked_noise(self):
+        results = [
+            {"tool": "fetch_url", "output": "HTTP 200 | URL: https://example.com/\nserver: nginx\ncontent-security-policy: default-src 'self'"},
+            {"tool": "run_command", "output": '{"error": "Blocked: external security scans are read-only. Do not create files."}'},
+            {"tool": "run_command", "output": "EXIT 1\nSTDOUT:\n\nSTDERR:\n"},
+            {"tool": "run_command", "output": "EXIT 0\nSTDOUT:\n" + ("<html>" + "x" * 500) + "</html>\nSTDERR:\n"},
+        ] * 3
+        chosen = server._select_summary_evidence(results, max_items=6)
+        tools = [item["tool"] for item in chosen]
+        self.assertIn("fetch_url", tools)
+        self.assertTrue(all("Blocked" not in item["output"] for item in chosen))
+        self.assertTrue(all("EXIT 1" not in item["output"] for item in chosen))
+        self.assertLessEqual(len(chosen), 6)
+        self.assertTrue(server._is_uninformative_tool_output(results[1]["output"]))
+        self.assertFalse(server._is_uninformative_tool_output(results[0]["output"]))
+
     def test_session_history_skips_infra_failures_and_duplicates(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             with mock.patch.object(server, "DB_FILE", str(Path(tmp) / "test.db")):
