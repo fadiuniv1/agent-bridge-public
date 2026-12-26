@@ -22,6 +22,7 @@ import tempfile
 import hashlib
 import ipaddress
 import socket
+import ssl
 import hmac
 from contextlib import asynccontextmanager, contextmanager
 import glob
@@ -1737,30 +1738,54 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
                 command = pa.wrap_privileged_shell(command)
             else:
                 command = "sudo -n -- " + shlex.join(shlex.split(command))
+        _out_spool = tempfile.TemporaryFile()
+        _err_spool = tempfile.TemporaryFile()
         proc = subprocess.Popen(
-            command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=_child_process_env(), **pa.shell_popen_kwargs(),
+            command, shell=True, cwd=working_dir, stdout=_out_spool, stderr=_err_spool,
+            text=False, env=_child_process_env(), **pa.shell_popen_kwargs(),
         )
+
+        def _spool_tail(spool):
+            try:
+                spool.seek(0, os.SEEK_END)
+                end = spool.tell()
+                spool.seek(max(0, end - 16384))
+                return spool.read().decode("utf-8", errors="replace")[-4000:]
+            except Exception:
+                return ""
+
+        def _finish(timed_out_flag):
+            result = {
+                "exit_code": None if timed_out_flag else proc.returncode,
+                "stdout": _spool_tail(_out_spool), "stderr": _spool_tail(_err_spool),
+                "timed_out": timed_out_flag,
+            }
+            for spool in (_out_spool, _err_spool):
+                try:
+                    spool.close()
+                except Exception:
+                    pass
+            if timed_out_flag:
+                result["error"] = f"Command timed out after {timeout_seconds} seconds; its process group was terminated."
+            return result
+
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
+            proc.wait(timeout=timeout_seconds)
+            return _finish(False)
         except subprocess.TimeoutExpired:
             try:
                 pa.terminate_process_tree(proc, graceful=True)
             except ProcessLookupError:
                 pass
             try:
-                stdout, stderr = proc.communicate(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 try:
                     pa.terminate_process_tree(proc, graceful=False)
                 except ProcessLookupError:
                     pass
-                stdout, stderr = proc.communicate()
-            return {
-                "exit_code": None, "stdout": (stdout or "")[-4000:], "stderr": (stderr or "")[-4000:],
-                "timed_out": True, "error": f"Command timed out after {timeout_seconds} seconds; its process group was terminated.",
-            }
+                proc.wait()
+            return _finish(True)
     except Exception as e:
         if proc and proc.poll() is None:
             try:
@@ -2350,7 +2375,6 @@ def fetch_url(url: str) -> str:
                     if p2.scheme not in {"http", "https"} or not p2.hostname or _is_unsafe_fetch_host(p2.hostname):
                         return "Error fetching URL: redirect target is not allowed."
                     continue
-                res.raise_for_status()
                 sec_header_names = (
                     "content-type",
                     "server",
@@ -2372,7 +2396,7 @@ def fetch_url(url: str) -> str:
                 if set_cookies:
                     cookie_names = [c.split("=", 1)[0].strip() for c in set_cookies[:8] if "=" in c]
                     if cookie_names:
-                        hdr_lines.append("set-cookie-names: " + ", ".join(cookie_names))
+                        hdr_lines.append("set-cookie-names: " + ", ".join(cookie_names) + (f" (+{len(set_cookies) - 8} more)" if len(set_cookies) > 8 else ""))
                     flag_parts = []
                     for raw_cookie in set_cookies[:8]:
                         cname = raw_cookie.split("=", 1)[0].strip()
@@ -2384,7 +2408,7 @@ def fetch_url(url: str) -> str:
                             cflags.append("Secure")
                         if re.search(r"(?:^|;)\s*httponly\b", cl):
                             cflags.append("HttpOnly")
-                        sm = re.search(r"samesite=([a-z]+)", cl)
+                        sm = re.search(r"(?:^|;)\s*samesite=\"?([a-z]+)", cl)
                         if sm:
                             cflags.append("SameSite=" + sm.group(1).capitalize())
                         flag_parts.append(cname + "[" + (",".join(cflags) if cflags else "no flags") + "]")
@@ -3388,17 +3412,6 @@ COMPACT_TOOL_DESCRIPTIONS = {
     "list_applications": "Find installed graphical application IDs by name.",
     "desktop_control": "Screenshot or type/click/press a key in the logged-in user's desktop session (X11/xdotool).",
 }
-
-
-def _shorten_description(text: str, limit: int = 100) -> str:
-    value = str(text or "").strip()
-    if not value:
-        return ""
-    first = value.split(".", 1)[0].strip()
-    result = first if first else value
-    if len(result) > limit:
-        result = result[:limit].rstrip() + "..."
-    return result
 
 
 def _compact_property(prop: dict) -> dict:
@@ -6350,27 +6363,37 @@ def _is_simple_prefetch_scan_prompt(prompt: str) -> bool:
 def _inherited_scan_url(prompt: str, action_context: str, history: list, session_state: dict) -> str:
     """Last scanned URL from this session, for URL-less follow-up prompts.
 
-    Prompts like "run some commands to check the website" carry no URL, which
-    used to evade prefetch, the scan cap, and the read-only scan guard. When
-    the follow-up clearly refers to a site, inherit the most recent target.
+    Prompts like "run some commands to check the website" carry no URL,
+    which used to evade prefetch, the scan cap, and the read-only scan
+    guard. When the follow-up clearly refers to a site with a scan verb,
+    inherit the most recent target from conversation history (preferred)
+    or the last successful turn.
     """
-    if _extract_target_urls(action_context or ""):
+    if _extract_target_urls(action_context or "") or _extract_target_urls(prompt or ""):
         return ""
     text = (prompt or "").lower()
+    if re.search(r"\b(don't|dont|do not|never|forget|stop)\b[^.]{0,40}\b(check|scan|test|inspect|run)\b", text):
+        return ""
+    if _has_pc_path(prompt or ""):
+        return ""
+    if not re.search(r"\b(check|scan|inspect|test|run|verify|audit|look|examine)\b", text):
+        return ""
     if not re.search(
         r"\b(the|this|that)\s+(website|site|page|url|domain)\b"
-        r"|\b(check|scan|inspect|test|run|verify)\b.{0,48}\b(website|site|page|url|it|there)\b",
+        r"|\b(check|scan|test|inspect|run|verify)\b.{0,48}\b(website|site|page|url|it|there|them)\b",
         text,
     ):
         return ""
     sources = []
-    if isinstance(session_state, dict):
-        last = session_state.get("last_success") or {}
-        if isinstance(last, dict) and last.get("goal"):
-            sources.append(str(last["goal"]))
     for item in reversed(history or []):
         if isinstance(item, dict) and item.get("role") == "user":
             sources.append(str(item.get("content") or ""))
+    if isinstance(session_state, dict):
+        last = session_state.get("last_success") or {}
+        if isinstance(last, dict):
+            for key in ("prompt", "goal"):
+                if last.get(key):
+                    sources.append(str(last[key]))
     for src in sources:
         urls = _extract_target_urls(src)
         if urls:
@@ -6411,7 +6434,7 @@ def _header_verdict_block(fetched_text: str, url: str = "") -> str:
         if ":" in line:
             name, value = line.split(":", 1)
             headers[name.strip().lower()] = value.strip()
-    if not headers and not status_line:
+    if not status_line:
         return ""
     present, missing = [], []
     for label, key in _SECURITY_HEADERS_FOR_VERDICT:
@@ -6460,24 +6483,176 @@ def _header_verdict_block(fetched_text: str, url: str = "") -> str:
     return "\n".join(lines)
 
 
-def _is_readonly_scan_command(command: str) -> bool:
-    """Return True only for clearly read-only inspection commands during external scans."""
+def _cert_common_name(name_tuple) -> str:
+    try:
+        for part in name_tuple or ():
+            for key, value in part:
+                if key == "commonName" and value:
+                    return str(value)
+    except Exception:
+        pass
+    return "?"
+
+
+def _format_tls_info(info: dict) -> str:
+    """One-line deterministic TLS verdict from collected certificate fields."""
+    if not info:
+        return ""
+    lines = [
+        f"TLS certificate for {info.get('host', '?')}: protocol {info.get('protocol', '?')}, "
+        f"issuer {info.get('issuer', '?')}, subject {info.get('subject', '?')}, "
+        f"expires {info.get('not_after', '?')} (in {info.get('days_left', '?')} days), "
+        f"SANs: {info.get('san_count', '?')}"
+    ]
+    if info.get("unverified"):
+        lines.append("Warning: the certificate chain could not be verified (self-signed or unknown CA); treat trust as unproven.")
+    days = info.get("days_left")
+    if isinstance(days, int) and days < 14:
+        lines.append(f"Warning: certificate expires soon (in {days} days).")
+    return "\n".join(lines)
+
+
+def _tls_verdict_block(url: str) -> str:
+    """Read-only TLS handshake collecting certificate facts for https targets."""
+    parsed = urlparse(url or "")
+    if parsed.scheme != "https" or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    port = parsed.port or 443
+    for verify in (True, False):
+        try:
+            context = ssl.create_default_context() if verify else ssl._create_unverified_context()
+            with socket.create_connection((host, port), timeout=8) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as tls_sock:
+                    cert = tls_sock.getpeercert() or {}
+                    if not cert:
+                        try:
+                            der = tls_sock.getpeercert(binary_form=True)
+                            if der:
+                                pem_text = ssl.DER_cert_to_PEM_cert(der)
+                                with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=True) as tf:
+                                    tf.write(pem_text)
+                                    tf.flush()
+                                    cert = ssl._ssl._test_decode_cert(tf.name) or {}
+                        except Exception:
+                            cert = {}
+                    not_after = str(cert.get("notAfter") or "")
+                    days_left = None
+                    try:
+                        expiry = datetime.strptime(
+                            " ".join(not_after.split()), "%b %d %H:%M:%S %Y %Z"
+                        ).replace(tzinfo=timezone.utc)
+                        days_left = (expiry - datetime.now(timezone.utc)).days
+                    except Exception:
+                        pass
+                    return _format_tls_info({
+                        "host": host,
+                        "protocol": tls_sock.version() or "?",
+                        "issuer": _cert_common_name(cert.get("issuer")),
+                        "subject": _cert_common_name(cert.get("subject")),
+                        "not_after": not_after,
+                        "days_left": days_left,
+                        "san_count": len(cert.get("subjectAltName") or ()),
+                        "unverified": not verify,
+                    })
+        except ssl.SSLCertVerificationError:
+            continue
+        except Exception:
+            return ""
+    return ""
+
+
+def _is_readonly_scan_command(command: str, target_hosts=None) -> bool:
+    """Allowlist for shell commands during external security scans.
+
+    Only plain GET/HEAD curl to the scan target host(s) with simple
+    allowlisted pipe tails (head/grep/wc/...) is permitted. Everything
+    else - other methods, bodies/uploads, output files, shell chaining
+    or substitution, unchecked hosts - is blocked.
+    """
     cmd = str(command or "")
     if not cmd.strip():
         return False
-    mutating = re.search(
-        r"(^|[^0-9])>{1,2}\s*[^&\s]"
-        r"|\btee\b|\bcat\s*<<|\s<<|\bsed\s+-i\b|\brm\s|\bmv\s|\bcp\s|\bmkdir\s|\btouch\s"
-        r"|\bchmod\s|\bchown\s|\btruncate\s|\bdd\s|\bsudo\s|\bpython[0-9.]*\s+-c\b"
-        r"|\bperl\s+-e\b|\bnohup\b|\bhttp\.server\b"
-        r"|\bsystemctl\s+(start|stop|restart|enable|disable)\b"
-        r"|\bdocker\s+(run|exec|rm|stop|start|restart)\b"
-        r"|\b(curl|wget)\b[^|;&]*\s(-o|--output|-O|--remote-name|-d|--data|--data-raw|--data-binary|-F|-X\s*POST|-XPOST)\b"
-        r"|\bgit\s+(commit|push|reset|checkout|apply|clean)\b",
-        cmd,
-        flags=re.IGNORECASE,
-    )
-    return not bool(mutating)
+    if re.search(r"&&|\|\||[;\n`]|\$\(|<\(|>\(", cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except Exception:
+        return False
+    if not tokens:
+        return False
+    segments = [[]]
+    for tok in tokens:
+        if tok == "|":
+            segments.append([])
+        else:
+            segments[-1].append(tok)
+    head = segments[0]
+    if not head or head[0].rsplit("/", 1)[-1] != "curl":
+        return False
+    forbidden_long = {
+        "-o", "--output", "-O", "--remote-name", "-D", "--dump-header",
+        "-c", "--cookie-jar", "-K", "--config", "-T", "--upload-file",
+        "-F", "--form", "--form-string", "--json", "-d", "--data",
+        "--data-raw", "--data-binary", "--data-urlencode", "-u", "--user",
+        "-b", "--cookie", "--resolve", "--proxy", "--proxytunnel", "-x",
+        "--connect-to", "-k", "--insecure", "-L", "--location",
+        "--interface", "--unix-socket",
+    }
+    forbidden_short_chars = set("oODcKTFdubkLx")
+    urls = []
+    method = "GET"
+    i = 1
+    while i < len(head):
+        tok = head[i]
+        if tok.startswith(">") or tok.startswith("<"):
+            return False
+        if tok == "--":
+            i += 1
+            continue
+        if tok.startswith("--"):
+            name = tok.split("=", 1)[0]
+            if name in ("-X", "--request"):
+                value = tok.split("=", 1)[1] if "=" in tok else (head[i + 1] if i + 1 < len(head) else "")
+                method = value.upper()
+                i += 1 if "=" in tok else 2
+                continue
+            if name in forbidden_long or name.startswith(("--data", "--form", "--upload-file")):
+                return False
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            cluster = tok[1:]
+            if cluster.startswith("X"):
+                method = (cluster[1:] or (head[i + 1] if i + 1 < len(head) else "")).upper()
+                i += 1 if len(cluster) > 1 else 2
+                continue
+            if tok == "-I":
+                method = "HEAD"
+                i += 1
+                continue
+            if any(ch in forbidden_short_chars for ch in cluster):
+                return False
+            if tok.startswith(("http://", "https://")):
+                urls.append(tok)
+            i += 1
+            continue
+        if tok.startswith(("http://", "https://")):
+            urls.append(tok)
+        i += 1
+    if method not in {"GET", "HEAD"} or not urls:
+        return False
+    allowed_hosts = {str(h).lower() for h in (target_hosts or set()) if h}
+    for url in urls:
+        host = (urlparse(url).hostname or "").lower()
+        if not host or _is_unsafe_fetch_host(host):
+            return False
+        if allowed_hosts and host not in allowed_hosts:
+            return False
+    for tail in segments[1:]:
+        if not tail or tail[0].rsplit("/", 1)[-1] not in {"head", "tail", "grep", "wc", "cat", "sort", "uniq", "tr", "cut"}:
+            return False
+    return True
 
 
 def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
@@ -6595,7 +6770,7 @@ def _is_uninformative_tool_output(text: str) -> bool:
     lowered = value.lower()
     if value.startswith('{"error":') and "blocked" in lowered:
         return True
-    if lowered.startswith("fetch error") or lowered.startswith("error:"):
+    if lowered.startswith(("error fetching", "fetch error")) or lowered.startswith("error:"):
         return True
     if value.startswith("EXIT "):
         stdout = re.search(r"STDOUT:\s*(.*?)(?:\nSTDERR:|$)", value, re.S)
@@ -6648,7 +6823,8 @@ def _select_summary_evidence(tool_results: list, max_items: int = 6) -> list:
         (idx, item) for idx, item in items
         if not _is_uninformative_tool_output(str(item.get("output") or ""))
     ]
-    pool = informative or items
+    fresh = [(idx, item) for idx, item in informative if not item.get("cached_duplicate")]
+    pool = fresh or informative or items
     chosen = sorted(
         pool,
         key=lambda pair: (_summary_evidence_score(pair[1]), pair[0]),
@@ -6666,31 +6842,58 @@ def _tool_call_signature(tool: str, args) -> tuple:
 
 
 def _curl_command_signature(command: str):
-    """Normalize a read-only curl command for duplicate detection.
+    """Cache key for provably read-only curl lookups, or None (never dedupe).
 
-    Ignores cosmetic flag variations (user-agent, extra headers, -v/-s,
-    quoting, ordering) while keeping method, URL, request data, and any
-    shell pipe tail significant, so near-identical repeats reuse the cache.
+    Only single plain-GET curl commands without bodies/uploads or shell
+    chaining are deduped, and only on the exact whitespace-normalized
+    command text: near-duplicates with different flags (-I, -v, -o,
+    different headers) can produce different output and must execute.
     """
-    text = str(command or "")
-    if not re.search(r"(?:^|[\s|;&])curl\b", text):
+    text = str(command or "").strip()
+    if not text or re.search(r"&&|\|\||[;\n`]|\$\(|<\(|>\(|>>?", text):
         return None
-    url_match = re.search(r"https?://[^\s\"'<>|]+", text)
-    if not url_match:
+    try:
+        tokens = shlex.split(text)
+    except Exception:
         return None
-    url = url_match.group(0).rstrip(")\"',;")
-    method_m = re.search(r"(?:-X|--request)\s+([A-Za-z]+)", text)
-    method = method_m.group(1).upper() if method_m else "GET"
-    data_m = re.search(r"(?:-d|--data(?:-raw|-binary)?)\s+('[^']*'|\"[^\"]*\"|\S+)", text)
-    data = data_m.group(1) if data_m else ""
-    pipe_tail = ""
-    if "|" in text:
-        pipe_tail = re.sub(r"\s+", " ", text.split("|", 1)[1]).strip()[:200]
-    return ("run_command", f"curl|{method}|{url}|{data}|{pipe_tail}")
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "curl":
+        return None
+    method = "GET"
+    urls = 0
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "|":
+            break
+        if tok in ("-X", "--request"):
+            if i + 1 >= len(tokens):
+                return None
+            method = tokens[i + 1].upper()
+            i += 2
+            continue
+        if tok.startswith("--request="):
+            method = tok.split("=", 1)[1].upper()
+        elif tok.startswith("-X") and len(tok) > 2:
+            method = tok[2:].upper()
+        elif tok == "-I" or tok == "--head":
+            method = "HEAD"
+        if tok in ("-d", "-F", "-T", "--data", "--data-raw", "--data-binary",
+                   "--data-urlencode", "--form", "--form-string",
+                   "--upload-file", "--json") or tok.startswith(
+            ("--data", "--form", "--upload-file")):
+            return None
+        if tok.startswith("-d") and len(tok) > 2:
+            return None
+        if tok.startswith(("http://", "https://")):
+            urls += 1
+        i += 1
+    if method != "GET" or urls != 1:
+        return None
+    return ("run_command", "curl|" + re.sub(r"\s+", " ", text))
 
 
 def _seed_executed_tool_cache(tool_results: list) -> dict:
-    """Index earlier read-only lookups so duplicate calls can reuse them."""
+    """Index earlier successful read-only lookups for duplicate reuse."""
     cache = {}
     for item in tool_results or []:
         if not isinstance(item, dict):
@@ -6699,9 +6902,21 @@ def _seed_executed_tool_cache(tool_results: list) -> dict:
         output = str(item.get("output") or "")
         if not output:
             continue
-        if tool in {"fetch_url", "web_search"}:
+        if tool == "fetch_url":
+            if output.startswith("Error fetching"):
+                continue
             cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
-        elif tool == "run_command" and not _is_uninformative_tool_output(output):
+        elif tool == "web_search":
+            try:
+                parsed = json.loads(output)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("error"):
+                continue
+            cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+        elif tool == "run_command":
+            if item.get("exit_code") not in (0, None) or _is_uninformative_tool_output(output):
+                continue
             curl_sig = _curl_command_signature(str((item.get("arguments") or {}).get("command") or ""))
             if curl_sig is not None:
                 cache[curl_sig] = output
@@ -7128,7 +7343,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             try:
                 fetched_body = await asyncio.to_thread(fetch_url, t_url)
                 actions_taken.append(f"fetch_url({t_url})")
-                fetch_ok = not str(fetched_body).startswith("Fetch error")
+                fetch_ok = not str(fetched_body).startswith("Error fetching URL")
                 if fetch_ok:
                     scan_prefetched_urls.append(t_url)
                 tool_results.append({
@@ -7153,6 +7368,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 if verdict_block:
                     scan_header_verdicts.append(verdict_block)
                     system_prompt += f"\n\n{verdict_block}\n"
+                if urlparse(t_url).scheme == "https":
+                    tls_block = await asyncio.to_thread(_tls_verdict_block, t_url)
+                    if tls_block:
+                        scan_header_verdicts.append(tls_block)
+                        system_prompt += f"\n\n{tls_block}\n"
             except Exception as exc:
                 logger.warning("Pre-fetch failed for %s: %s", t_url, exc)
     scan_prefetch_fast_answer = bool(scan_prefetched_urls) and scan_fast_candidate
@@ -7171,7 +7391,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "Permissions-Policy) as Present (with the observed value) or Missing. Mark anything not "
             "shown in the evidence as 'Not checked'. When a deterministic verdict table is included, copy its Present/Missing lists exactly. Keep the answer under 180 words. Do not call tools.\n\n"
             + "\n\n".join(scan_live_evidence)[:4000]
-            + ("\n\n" + "\n\n".join(scan_header_verdicts)[:2500] if scan_header_verdicts else "")
+            + ("\n\n" + "\n\n".join(scan_header_verdicts)[:3500] if scan_header_verdicts else "")
         )
     if _is_security_scan_request(action_context):
         if scan_prefetch_fast_answer:
@@ -7557,13 +7777,19 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             active_model = fallback_model
             is_fast_path = False
     _scan_default_model = SCAN_DEFAULT_MODEL.strip()
+    _explicit_large_model = bool(req.model) and str(req.model) not in {"auto", "qwen3.5:4b"}
+    _wants_large_model = bool(re.search(
+        r"9b|nine[- ]?(b|bee)|qwen3[._-]?5[-:]?9b|deep reasoning|keep (the )?(large|big) model",
+        (user_prompt or "").lower(),
+    ))
     if (_scan_default_model and active_model != _scan_default_model
             and _uses_efficient_kv_cache(active_model)
             and _is_security_scan_request(action_context)
-            and not re.search(r"\b(use|with)\s+(the\s+)?(9b|nine)\b|9b\s+model", (user_prompt or "").lower())
+            and not _wants_large_model
+            and (not _explicit_large_model or _is_simple_prefetch_scan_prompt(action_context))
             and _scan_default_model in available_models
             and _model_supports_tools(_scan_default_model)):
-        logger.info(
+        logger.warning(
             "Request %s | Security scan: routing %s -> %s for speed (say 'use the 9B model' to keep the large model)",
             request_id, active_model, _scan_default_model,
         )
@@ -7616,6 +7842,12 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     recent_tool_sigs = []
     _executed_tool_cache = _seed_executed_tool_cache(tool_results)
+    _scan_target_hosts = {
+        (urlparse(u).hostname or "").lower()
+        for u in _extract_target_urls(action_context)
+        if urlparse(u).hostname
+    }
+    _job_cap_seconds = CHAT_JOB_WALLCLOCK_SECONDS * (2 if _is_website_build_request(action_context) else 1)
     template_retry_used = False
     context_retry_used = False
     invalid_tool_retry_used = False
@@ -7627,7 +7859,6 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         for turn in range(max_turns):
             try:
                 queued_at = time.monotonic()
-                turn_started_at = time.monotonic()
                 turn_tools = [] if force_text_turn else request_tools
                 prepared_messages = _sanitize_ollama_messages(
                     _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages
@@ -7648,6 +7879,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 }
                 async with OLLAMA_INFERENCE_SEMAPHORE:
                     ollama_queue_wait_ms += (time.monotonic() - queued_at) * 1000
+                    turn_started_at = time.monotonic()
                     if _is_cloud_model(active_model):
                         msg, cloud_stats, cloud_error = await _post_cloud_chat(client, ollama_payload)
                         if cloud_error:
@@ -7780,10 +8012,10 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 force_text_turn = False
 
                 tool_calls = msg.get("tool_calls") or []
-                if (tool_calls and tool_results and not summary_turn_done
-                        and not _is_website_build_request(action_context)
-                        and (time.monotonic() - turn_started_at > CHAT_TURN_WALLCLOCK_SECONDS
-                             or time.monotonic() - request_started > CHAT_JOB_WALLCLOCK_SECONDS)):
+                _over_turn_cap = (not _is_website_build_request(action_context)
+                                  and time.monotonic() - turn_started_at > CHAT_TURN_WALLCLOCK_SECONDS)
+                _over_job_cap = time.monotonic() - request_started > _job_cap_seconds
+                if tool_calls and tool_results and not summary_turn_done and (_over_turn_cap or _over_job_cap):
                     logger.warning(
                         "Request %s | Wall-clock cap hit (turn %.0fs, job %.0fs); forcing evidence summary",
                         request_id, time.monotonic() - turn_started_at, time.monotonic() - request_started,
@@ -7934,6 +8166,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     return _chat_result
 
                 repeated_loop_break = False
+                wallclock_stop = False
                 for tc in tool_calls:
                     fn = tc["function"]["name"]
                     raw_args = tc["function"].get("arguments", {})
@@ -7949,6 +8182,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         logger.warning("Request %s | Repeated identical tool call detected (%s); stopping loop", request_id, fn)
                         actions_taken.append(f"loop_guard_stopped({fn})")
                         repeated_loop_break = True
+                        break
+                    if (not summary_turn_done and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
+                            and (_is_security_scan_request(action_context or "")
+                                 or _is_security_scan_request(user_prompt or ""))):
+                        break
+                    if (tool_results and not summary_turn_done
+                            and time.monotonic() - request_started > _job_cap_seconds):
+                        wallclock_stop = True
                         break
 
                     # Server-side allow-list: never execute a tool the
@@ -7971,12 +8212,13 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     if (_is_security_scan_request(action_context or "")
                             or _is_security_scan_request(user_prompt or "")):
                         _scan_blocked = fn in {"write_file", "transfer_file", "start_background_command", "start_software_task"}
-                        if fn == "run_command" and not _is_readonly_scan_command(str(args.get("command") or "")):
+                        if fn == "run_command" and not _is_readonly_scan_command(str(args.get("command") or ""), _scan_target_hosts):
                             _scan_blocked = True
                         if _scan_blocked:
                             logger.warning("Request %s | Blocked mutating tool %s during external security scan", request_id, fn)
                             _rejected = {"error": "Blocked: external security scans are read-only. Do not create files, write local HTML reports, or start servers; use fetch_url/web_search/read-only curl only."}
                             tool_results.append({"tool": fn, "arguments": args, "output": json.dumps(_rejected), "data": _rejected, "blocked_by_scan_guard": True})
+                            actions_taken.append(f"{fn}(blocked during scan)")
                             _rejected_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(json.dumps(_rejected))}
                             if tc.get("id"):
                                 _rejected_msg["tool_call_id"] = tc["id"]
@@ -8052,9 +8294,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         except Exception:
                             pass
                     tool_results.append(result_record)
-                    _executed_tool_cache[_sig] = output
-                    if _curl_sig is not None:
-                        _executed_tool_cache[_curl_sig] = output
+                    _cacheable = False
+                    if fn == "fetch_url":
+                        _cacheable = not output.startswith("Error fetching")
+                    elif fn == "web_search":
+                        _cacheable = not (isinstance(result, dict) and result.get("error"))
+                    elif fn == "run_command":
+                        _cacheable = (result_record.get("exit_code") == 0 and not result_record.get("timed_out"))
+                    if _cacheable:
+                        _executed_tool_cache[_sig] = output
+                        if _curl_sig is not None:
+                            _executed_tool_cache[_curl_sig] = output
                     _chat_request_event(stream_request_id or request_id, "tool_result", f"Finished {fn}", {"tool": fn, "exit_code": result_record.get("exit_code")})
                     logger.info("Request %s | Tool completed: %s | output_chars=%d", request_id, fn, len(output))
                     tool_message = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(output)}
@@ -8069,6 +8319,14 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     chat_error = None
                     # force the model to summarize with evidence collected so far
                     messages.append({"role":"user","content":"You repeated the same tool call multiple times. Stop calling tools now. Write a short factual summary using only the evidence already collected. If evidence is incomplete, say what is missing."})
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
+                if wallclock_stop and not summary_turn_done:
+                    logger.warning("Request %s | Job wall-clock cap hit mid-batch; forcing evidence summary", request_id)
+                    messages[:] = _build_evidence_summary_messages(
+                        active_model, system_prompt, _summary_prompt_text(), tool_results
+                    )
                     summary_turn_done = True
                     force_text_turn = True
                     continue
