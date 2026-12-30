@@ -1,7 +1,7 @@
-# OPSEC Local Test (safe)
+successfully downloaded text file (SHA: 8c0cf701f2febb6a3f502b2ca879fbfa57ccb04f)# OPSEC Local Test (safe)
 
 Target: local OPSEC Sentinel on this PC (tailnet-only).
-- UI: http://100.67.146.29:55907/#bounty
+- UI: http://100.64.0.1:55907/#bounty
 - Service: /home/snow/Desktop/opsec-sentinel (python3 server.py)
 - Port file: ~/Desktop/opsec-sentinel/PORT.txt
 
