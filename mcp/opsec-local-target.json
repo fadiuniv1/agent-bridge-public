@@ -1,7 +1,7 @@
-{
+successfully downloaded text file (SHA: f3e3828cf5c3ff21f7011344e4031ae18c24d7fe){
    name: opsec-local-test,
-  url: http://100.67.146.29:55907/,
-  bounty_url: http://100.67.146.29:55907/#bounty,
+  url: http://100.64.0.1:55907/,
+  bounty_url: http://100.64.0.1:55907/#bounty,
   kind: local-safe-test-target,
   notes: Local OPSEC Sentinel instance for agent/tool smoke tests. Read-only only.
 }
