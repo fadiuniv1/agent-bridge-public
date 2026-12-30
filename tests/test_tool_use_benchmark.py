@@ -1,4 +1,4 @@
-import unittest
+successfully downloaded text file (SHA: 5818f00206027966949cc537ef82ddc71070b918)import unittest
 from pathlib import Path
 from prompt_evaluation import LivePromptGateError
 
@@ -107,7 +107,7 @@ class BenchmarkScoringTests(unittest.TestCase):
 
     def test_base_url_requires_http_or_https_scheme(self):
         self.assertTrue(benchmark.is_allowed_base_url("http://127.0.0.1:8081"))
-        self.assertTrue(benchmark.is_allowed_base_url("https://100.67.146.29:8081"))
+        self.assertTrue(benchmark.is_allowed_base_url("https://100.64.0.1:8081"))
         for url in ("file://localhost/tmp", "ftp://127.0.0.1", "http://example.com"):
             with self.subTest(url=url):
                 self.assertFalse(benchmark.is_allowed_base_url(url))
