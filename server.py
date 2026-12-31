@@ -1616,8 +1616,10 @@ _SENSITIVE_SECRET_PATHS = frozenset({
 def _is_sensitive_secret_path(path: str) -> bool:
     """Refuse reading credential material and secret env/key files, even as root."""
     full = os.path.realpath(expand_path(path)).replace(os.sep, "/")
+    posix_input = path.replace("\\", "/")
     name = os.path.basename(full).lower()
-    if full in _SENSITIVE_SECRET_PATHS or full.startswith("/etc/sudoers.d/"):
+    if (full in _SENSITIVE_SECRET_PATHS or posix_input in _SENSITIVE_SECRET_PATHS
+            or full.startswith("/etc/sudoers.d/") or posix_input.startswith("/etc/sudoers.d/")):
         return True
     if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
         return True
@@ -1631,7 +1633,7 @@ def _is_sensitive_secret_path(path: str) -> bool:
 def read_file(path: str, max_chars: int = 12000, as_root: bool = False) -> str:
     try:
         full = expand_path(path)
-        if _is_sensitive_secret_path(full):
+        if _is_sensitive_secret_path(path) or _is_sensitive_secret_path(full):
             return "Error reading file: refusing to read a sensitive credential or secret path."
         if os.path.isdir(full): return f"Error: '{path}' is a directory."
         max_chars = max(1, min(int(max_chars), 40000))
