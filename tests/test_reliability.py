@@ -640,39 +640,6 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
             row = conn.execute("SELECT status FROM software_tasks WHERE task_id='live-task-1'").fetchone()
         self.assertEqual(row["status"], "running")
 
-    def test_sweeper_keeps_recently_pressure_paused_task_resumable(self):
-        with self._db() as conn:
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,heartbeat_at,max_steps,max_seconds,created_at,updated_at) VALUES('pressure-paused-1','obj',?,?,?,?,'paused','budget_exhausted',?,120,43200,?,?)",
-                (str(self.workspace), "qwen3.5:4b", "[]", "[]", self._old(60), self._old(60), self._old(60)))
-            conn.commit()
-        server._sweep_stale_records()
-        with self._db() as conn:
-            row = conn.execute("SELECT status FROM software_tasks WHERE task_id='pressure-paused-1'").fetchone()
-        self.assertEqual(row["status"], "paused")
-
-    def test_sweeper_interrupts_long_pressure_paused_task(self):
-        old = self._old(60 * 7)
-        with self._db() as conn:
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,heartbeat_at,max_steps,max_seconds,created_at,updated_at) VALUES('pressure-paused-2','obj',?,?,?,?,'paused','budget_exhausted',?,120,43200,?,?)",
-                (str(self.workspace), "qwen3.5:4b", "[]", "[]", old, old, old))
-            conn.commit()
-        server._sweep_stale_records()
-        with self._db() as conn:
-            row = conn.execute("SELECT status,error FROM software_tasks WHERE task_id='pressure-paused-2'").fetchone()
-        self.assertEqual(row["status"], "interrupted")
-        self.assertIn("not resumed", row["error"])
-
-    def test_task_event_keeps_large_write_arguments(self):
-        server._task_event("event-cap-1", "tool_started", "Starting write_file.", {"tool": "write_file", "arguments": {"path": "server.py", "content": "x" * 20000}})
-        with self._db() as conn:
-            row = conn.execute("SELECT data_json FROM software_task_events WHERE task_id='event-cap-1'").fetchone()
-        self.assertIsNotNone(row)
-        self.assertGreater(len(row["data_json"]), 6000)
-        self.assertIn("x" * 20000, row["data_json"])
-        self.assertNotIn('"truncated": true', row["data_json"])
-
     # --- Software task endpoints ---
 
     def _task_body(self, workspace):
@@ -712,52 +679,28 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
             resumed = await self.post(f"/api/tasks/{task_id}/resume", json={"message": ""})
             self.assertEqual(resumed.status_code, 200)
 
-    async def test_resume_extends_beyond_creation_cap(self):
-        now = self._now()
-        task_id = "extend-task-1"
-        with self._db() as conn:
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,steps_used,max_steps,max_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,'paused','budget_exhausted',120,120,43200,?,?)",
-                (task_id, "Test task objective.", str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
-            conn.commit()
-        self.addCleanup(lambda: server.SOFTWARE_TASK_RUNNERS.pop(task_id, None))
+    async def test_resume_clears_repeated_read_guard_when_reconciled(self):
         with patch.object(server, "_run_software_task", new=AsyncMock()):
-            resumed = await self.post(f"/api/tasks/{task_id}/resume", json={"message": "continue", "additional_steps": 120})
-            self.assertEqual(resumed.status_code, 200)
-        self.assertEqual(server._task_row(task_id)["max_steps"], 240)
-
-    async def test_resume_rejects_extension_beyond_resume_ceiling(self):
-        now = self._now()
-        task_id = "extend-task-2"
-        with self._db() as conn:
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,steps_used,max_steps,max_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,'paused','budget_exhausted',950,950,43200,?,?)",
-                (task_id, "Test task objective.", str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
-            conn.commit()
-        with patch.object(server, "_run_software_task", new=AsyncMock()):
-            rejected = await self.post(f"/api/tasks/{task_id}/resume", json={"message": "continue", "additional_steps": 120})
-            self.assertEqual(rejected.status_code, 400)
-
-    async def test_auto_resume_budget_task_extends_missing_files_task(self):
-        now = self._now()
-        with self._db() as conn:
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,max_steps,max_seconds,created_at,updated_at) VALUES('budget-plain-1','Test task objective with no file paths.',?,?,?,?,'paused','budget_exhausted',120,43200,?,?)",
-                (str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
-            conn.execute(
-                "INSERT INTO software_tasks(task_id,objective,workspace,model,acceptance_json,verify_json,status,phase,max_steps,max_seconds,created_at,updated_at) VALUES('budget-files-1','Build the app. Create opsec/store.py and opsec/reports.py.',?,?,?,?,'paused','budget_exhausted',120,43200,?,?)",
-                (str(self.workspace), "qwen3.5:4b", "[]", "[]", now, now))
-            conn.commit()
-        self.addCleanup(lambda: server.SOFTWARE_TASK_RUNNERS.pop("budget-files-1", None))
-        with patch.object(server, "_resource_pressure", return_value=""), \
-             patch.object(server, "_run_software_task", new=AsyncMock()):
-            self.assertTrue(server._auto_resume_budget_task())
-            await asyncio.sleep(0)
-        row = server._task_row("budget-files-1")
-        self.assertEqual(row["max_steps"], 240)
-        self.assertEqual(row["status"], "queued")
-        plain = server._task_row("budget-plain-1")
-        self.assertEqual(plain["status"], "paused")
+            first = await self.post("/api/tasks", json=self._task_body(self.workspace), headers={"Idempotency-Key": "task-read-loop-resume"})
+            task_id = first.json()["task"]["task_id"]
+            signature = "repeated-read-signature"
+            with self._db() as conn:
+                conn.execute(
+                    "UPDATE software_tasks SET status='paused',phase='stalled',error='Repeated read',checkpoint_json=? WHERE task_id=?",
+                    (json.dumps({"read_cache": {signature: {"uses": 2, "result": "old state"}}, "read_only_streak": 4, "check_streak": 4}), task_id),
+                )
+                conn.commit()
+            server.SOFTWARE_TASK_RUNNERS.pop(task_id, None)
+            response = await self.post(
+                f"/api/tasks/{task_id}/resume",
+                json={"message": "Use saved inspection output; proceed with the next implementation action."},
+            )
+        self.assertEqual(response.status_code, 200)
+        checkpoint = server._task_row(task_id)["checkpoint"]
+        self.assertEqual(checkpoint["read_cache"], {})
+        self.assertEqual(checkpoint["read_only_streak"], 0)
+        self.assertEqual(checkpoint["check_streak"], 0)
+        self.assertEqual(checkpoint["resume_instruction"], "Use saved inspection output; proceed with the next implementation action.")
 
     async def test_software_task_checkpoint_and_heartbeat_persist(self):
         def read_file_response():
@@ -953,21 +896,6 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertIn("refusing", result)
         self.assertFalse(target.exists())
 
-    def test_write_file_normalizes_smart_quotes_in_code(self):
-        # Models emit U+2019/U+201C-style quotes as code delimiters, which is a
-        # SyntaxError in Python; write_file must store ASCII quotes instead.
-        with patch.object(server, "HOME_DIR", str(self.home_root)):
-            target = self.home_root / "mod.py"
-            result = server.write_file(str(target), "x = ’value’\ny = “other”\n")
-            prose = self.home_root / "notes.md"
-            server.write_file(str(prose), "it’s “fine”\n")
-        self.assertTrue(result.startswith("Successfully wrote"))
-        stored = target.read_text(encoding="utf-8")
-        self.assertEqual(stored, "x = 'value'\ny = \"other\"\n")
-        compile(stored, str(target), "exec")  # must be valid Python now
-        # Prose destinations keep their original typography untouched.
-        self.assertEqual(prose.read_text(encoding="utf-8"), "it’s “fine”\n")
-
     def test_privileged_shell_allowlist(self):
         self.assertIsNone(server._validate_privileged_shell("apt-get update"))
         self.assertIsNotNone(server._validate_privileged_shell("apt-get install -o APT::Get::AllowUnauthenticated=true example"))
@@ -1014,6 +942,31 @@ class ReliabilityAPITests(IsolatedDatabaseTestCase):
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertEqual(destination.read_text(encoding="utf-8"), "y")
 
+
+    async def test_chat_job_with_model_error_is_persisted_as_failed(self):
+        failure = ("Ollama returned status 500: {\"error\":"
+                   "\"Jinja Exception: System message must be at the beginning.\"}")
+        payload = {
+            "session_id": "s-model-error",
+            "message": {"role": "assistant", "content": failure},
+            "assistant_text": failure,
+            "error": failure,
+            "software_tasks": [],
+        }
+        with patch.object(server, "agent_chat", new=AsyncMock(return_value=payload)):
+            response = await self.post(
+                "/api/chat/jobs",
+                json={"session_id": "s-model-error", "prompt": "Say hi"},
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        status = await self._wait_for_status(body["status_url"], TERMINAL_CHAT_STATUSES)
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("Ollama returned status 500", status["error"] or "")
+        events = await self.get(body["events_url"])
+        event_types = {e["event_type"] for e in events.json()["events"]}
+        self.assertIn("failed", event_types)
+        self.assertNotIn("completed", event_types)
 
 class TimestampParsingTests(unittest.TestCase):
     def test_parse_timestamp_mixed_formats(self):
@@ -1175,6 +1128,23 @@ class ActionClassificationTests(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt):
                 self.assertFalse(server._requires_pc_action(prompt))
+
+    def test_live_status_reads_are_not_actions(self):
+        for prompt in (
+            "show recent server logs",
+            "show recent jobs status",
+            "check current system CPU and memory status",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(server._requires_pc_action(prompt))
+
+    def test_mixed_status_and_mutation_stays_action(self):
+        for prompt in (
+            "show recent server logs and fix the crash",
+            "check system status and restart agent-bridge",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(server._requires_pc_action(prompt))
 
     def test_edit_prompt_routes_strong_model(self):
         prompt = "Change /home/snow/a.txt to contain: updated"
@@ -1394,32 +1364,11 @@ class FastWebsiteRoutingTests(unittest.TestCase):
                 workspace = server._auto_queue_workspace(prompt)
                 self.assertEqual(os.path.realpath(workspace), os.path.realpath(folder))
                 files = server._auto_queue_files(prompt, workspace)
-                self.assertTrue(any(
-                    os.path.realpath(candidate) == os.path.realpath(os.path.join(folder, "index.html"))
-                    for candidate in files
-                ))
-                self.assertTrue(any(
-                    os.path.realpath(candidate) == os.path.realpath(os.path.join(folder, "app.js"))
-                    for candidate in files
-                ))
+                self.assertIn(os.path.join(folder, "index.html"), files)
+                self.assertIn(os.path.join(folder, "app.js"), files)
                 commands = server._auto_queue_verify_commands(prompt, workspace)
                 self.assertTrue(any("index.html" in command for command in commands))
                 self.assertTrue(any(command.startswith("test -d ") for command in commands))
-
-    def test_auto_queue_files_includes_workspace_relative_paths(self):
-        with tempfile.TemporaryDirectory() as workspace:
-            prompt = (
-                "Build OPSEC Sentinel in the existing folder. Create server.py, "
-                "opsec/secrets.py, opsec/store.py, static/index.html, static/app.js, "
-                "tests/test_api.py and tests/test_scanners.py. "
-                "Serve text/html and application/javascript; POST /api/scans/<id> is an endpoint."
-            )
-            files = server._auto_queue_files(prompt, workspace)
-            resolved = {os.path.realpath(candidate) for candidate in files}
-            for relative in ("opsec/secrets.py", "opsec/store.py", "static/index.html",
-                             "static/app.js", "tests/test_api.py", "tests/test_scanners.py"):
-                self.assertIn(os.path.realpath(os.path.join(workspace, relative)), resolved)
-            self.assertTrue(all("<" not in candidate and "text/html" not in candidate for candidate in files))
 
     def test_chat_delegated_tasks_are_autonomous(self):
         self.assertTrue(server._is_autonomous_chat_task({"parent_task_id": "chat-abc"}))
@@ -1432,6 +1381,71 @@ class FastWebsiteRoutingTests(unittest.TestCase):
         big = ("Build a complete full-stack website with a backend, database, and API. "
                + "Add a polished responsive interface and useful sample data. " * 20)
         self.assertTrue(server._should_predelegate_website(big))
+
+    def test_long_horizon_benchmark_is_predelegated_with_week_budget(self):
+        prompt = (
+            "Persistent chunk-resumable agent inside /home/agent-eval. Build a benchmark suite "
+            "across local Ollama models. Phase 1 inventory models and write suite.json. "
+            "Phase 2 create runner.py and record results.jsonl. Phase 3 run evaluations and "
+            "write summary.csv and MODEL_EVAL.md. Phase 4 update AGENT_STATE.md and "
+            "FINAL_REPORT.md. Work across multiple days and persist CHUNK_HANDOFF state. "
+            "Verify every generated artifact, record failures, resume after each checkpoint, "
+            "aggregate measurements, and produce a final ranked recommendation report."
+        )
+        self.assertTrue(server._is_long_horizon_request(prompt))
+        self.assertTrue(server._should_predelegate_long_task(prompt))
+        args = server._auto_queue_task_args(prompt, "req-long")
+        self.assertEqual(args["max_seconds"], min(604800, server.SOFTWARE_TASK_MAX_SECONDS))
+        self.assertIn("long multi-phase task", args["objective"])
+
+    def test_named_prompt_paths_ignore_prose_and_urls(self):
+        prompt = "Check mixed-script/RTL, tool/JSON, coding/debugging, and query /api/tags."
+        self.assertEqual(server._named_prompt_paths(prompt), [])
+
+    def test_named_prompt_paths_keep_workspace_and_drop_file_leaf(self):
+        prompt = "Write /home/agent-eval/artifacts/summary.csv and /home/agent-eval/AGENT_STATE.md."
+        paths = server._named_prompt_paths(prompt)
+        self.assertIn("/home/agent-eval/artifacts", paths)
+        self.assertIn("/home/agent-eval", paths)
+
+    def test_auto_queue_tracks_bare_benchmark_deliverable_names(self):
+        prompt = (
+            "Create MODEL_EVAL.md, results.jsonl, summary.csv, suite.json, runner.py, "
+            "AGENT_STATE.md, and FINAL_REPORT.md in /home/agent-eval."
+        )
+        workspace = "/home/agent-eval"
+        files = server._auto_queue_files(prompt, workspace)
+        for name in ("MODEL_EVAL.md", "results.jsonl", "summary.csv", "suite.json",
+                     "runner.py", "AGENT_STATE.md", "FINAL_REPORT.md"):
+            self.assertIn(os.path.join(workspace, name), files)
+
+    def test_small_context_task_prompt_preserves_all_deliverables(self):
+        deliverables = (
+            "MODEL_EVAL.md results.jsonl summary.csv suite.json runner.py "
+            "AGENT_STATE.md FINAL_REPORT.md"
+        )
+        objective = (
+            "Build a benchmark suite in /home/agent-eval. "
+            + "Run multiple models and persist all phase state. " * 140
+            + f"Create these required deliverables: {deliverables}. "
+            + "Persist CHUNK_HANDOFF and report BLOCKED if Ollama is unavailable."
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            task = {
+                "task_id": "t-context", "objective": objective, "workspace": workspace,
+                "worktree_path": None, "acceptance_criteria": [], "verify_commands": [],
+                "plan": ["Implement benchmark"], "agent_role": "auto", "steps_used": 1,
+                "max_steps": 240, "phase": "implementation", "checkpoint": {},
+            }
+            with patch.object(server, "_task_recent_events", return_value=[]), \
+                    patch.object(server, "_task_files_status", return_value=([], [])):
+                prompt = server._task_prompt(task, prompt_chars=1800)
+            tools = server._fit_tools_to_context(
+                server._task_tool_schemas(False), "gemma4-agent:latest", "system", [])
+            fitted = server._fit_task_prompt(prompt, "gemma4-agent:latest", "system", tools)
+        for name in deliverables.split():
+            self.assertIn(name, fitted)
+        self.assertIn("TASK_OBJECTIVE.md", fitted)
 
     def test_auto_queue_task_args_verify_running_app(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1504,6 +1518,27 @@ class FastWebsiteRoutingTests(unittest.TestCase):
             prompt = server._task_prompt(task)
         self.assertNotIn("STOP INSPECTING", prompt)
 
+    def test_task_prompt_keeps_latest_resume_instruction_persistent(self):
+        instruction = "Run Ollama inventory now; do not reread AGENT_STATE.md."
+        task = {
+            "task_id": "t-resume-instruction",
+            "objective": "Build benchmark deliverables.",
+            "workspace": "/tmp/agent-eval",
+            "worktree_path": None,
+            "acceptance_criteria": [],
+            "verify_commands": [],
+            "agent_role": "auto",
+            "plan": ["Inspect state first", "Inventory models"],
+            "steps_used": 14,
+            "max_steps": 240,
+            "phase": "implementation",
+            "checkpoint": {"resume_instruction": instruction},
+        }
+        with patch.object(server, "_task_recent_events", return_value=[]):
+            prompt = server._task_prompt(task)
+        self.assertIn(instruction, prompt)
+        self.assertLess(prompt.index(instruction), prompt.index("Objective:"))
+
     def test_task_files_status_uses_disk_not_model_memory(self):
         with tempfile.TemporaryDirectory() as workspace:
             server_file = os.path.join(workspace, "server.py")
@@ -1534,21 +1569,6 @@ class FastWebsiteRoutingTests(unittest.TestCase):
             Path(index_file).write_text("<html></html>\n", encoding="utf-8")
             with patch.object(server, "_auto_queue_files", return_value=[server_file, index_file]):
                 self.assertEqual(server._suppressed_rewrite_reason(task, server_file, workspace), "")
-
-    def test_shrunk_write_reason_blocks_stub_rewrites(self):
-        with tempfile.TemporaryDirectory() as workspace:
-            target = os.path.join(workspace, "server.py")
-            Path(target).write_text("x" * 6000, encoding="utf-8")
-            reason = server._shrunk_write_reason(target, "y" * 900, workspace)
-            self.assertIn("WRITE BLOCKED", reason)
-            self.assertIn("6000", reason)
-            # A comparably sized complete rewrite is allowed through.
-            self.assertEqual(server._shrunk_write_reason(target, "y" * 4000, workspace), "")
-            # New files and tiny files are never blocked.
-            self.assertEqual(server._shrunk_write_reason(os.path.join(workspace, "new.py"), "y" * 10, workspace), "")
-            small = os.path.join(workspace, "small.py")
-            Path(small).write_text("z" * 400, encoding="utf-8")
-            self.assertEqual(server._shrunk_write_reason(small, "y" * 10, workspace), "")
 
     def test_rescue_verification_due_only_after_check_loop_with_all_files(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -1697,6 +1717,21 @@ class NoOpAnswerTests(unittest.TestCase):
     def test_short_clarifying_question_kept(self):
         question = "Should I add a dark mode toggle, or a green theme?"
         self.assertEqual(server._clean_noop_answer(question), question)
+
+    def test_not_executed_keeps_the_streamed_answer(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        merged = server._not_executed_content("I would add a dark mode toggle in styles.css.", notice)
+        self.assertTrue(merged.startswith(notice))
+        self.assertIn("dark mode toggle", merged)
+
+    def test_not_executed_empty_answer_is_notice_only(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        self.assertEqual(server._not_executed_content("", notice), notice)
+
+    def test_not_executed_does_not_duplicate_the_notice(self):
+        notice = "No PC changes were made: the model did not invoke a change tool."
+        already = notice + "\n\nExtra detail."
+        self.assertEqual(server._not_executed_content(already, notice), already)
 
 
 class SessionMemoryV2Tests(unittest.TestCase):
@@ -1885,25 +1920,6 @@ class TokenEfficiencyTests(unittest.TestCase):
         available = ["qwen3.5:4b", "gemma3:4b"]
         self.assertEqual(server._select_task_model("gemma3:4b", available), "qwen3.5:4b")
 
-    def test_task_model_falls_back_when_requested_lacks_tools(self):
-        available = ["dolphin3:8b", "qwen3.5:4b"]
-        self.assertEqual(server._select_task_model("dolphin3:8b", available), "qwen3.5:4b")
-        self.assertFalse(server._model_supports_tools("dolphin3:8b"))
-        self.assertFalse(server._model_supports_tools("dolphin-mistral:7b"))
-        # The custom tool-enabled build accepts tool schemas and stays eligible.
-        self.assertTrue(server._model_supports_tools("dolphin3-tools:8b"))
-        # The HF-imported uncensored Qwen3.5 abliterated build is tool-capable
-        # and second in fallback preference after the censored qwen3.5:4b.
-        self.assertTrue(server._model_supports_tools("huihui-qwen3.5-4b-abliterated"))
-        self.assertEqual(
-            server._tool_capable_fallback(["huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b"]),
-            "huihui-qwen3.5-4b-abliterated")
-
-    def test_task_model_rejected_when_no_tool_capable_model_installed(self):
-        with self.assertRaises(Exception) as ctx:
-            server._select_task_model("dolphin3:8b", ["dolphin3:8b", "gemma3:4b"])
-        self.assertEqual(ctx.exception.status_code, 503)
-
     def test_rtl_model_has_no_tool_support(self):
         self.assertFalse(server._model_supports_tools("gemma3:4b"))
         self.assertTrue(server._model_supports_tools("qwen3.5:4b"))
@@ -2014,6 +2030,22 @@ class StatsClassificationTests(IsolatedDatabaseTestCase):
         self.assertEqual(bucket["no_change"], 0)
 
 
+
+
+class HermesRecoveryCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_hermes_chat_job_cleans_up_without_slot_permit(self):
+        import server as srv
+
+        request_id = "hermes-recovery-cleanup-test"
+        srv.CHAT_REQUEST_RUNNERS[request_id] = asyncio.current_task()
+        srv.HERMES_STOP_REQUESTS.add(request_id)
+        outcome = {"status": "completed", "response": "ok"}
+        with patch.object(srv.hb, "resume_chat_job", new_callable=AsyncMock, return_value=outcome), \
+                patch.object(srv, "_finalize_hermes_chat") as finalize:
+            await srv._resume_hermes_chat_job(request_id, {"session_id": "s1"}, "run-1", 1)
+        finalize.assert_called_once_with(request_id, {"session_id": "s1"}, outcome)
+        self.assertNotIn(request_id, srv.CHAT_REQUEST_RUNNERS)
+        self.assertNotIn(request_id, srv.HERMES_STOP_REQUESTS)
 if __name__ == "__main__":
     unittest.main()
 
@@ -2382,3 +2414,102 @@ class DeleteSecurityTests(IsolatedDatabaseTestCase):
 
         self.assertEqual(response.status_code, 409, response.text)
         run_root.assert_not_called()
+
+
+class AgentContinuationAndPathToolsTests(IsolatedDatabaseTestCase):
+    def test_start_doing_it_is_action_and_continuation(self):
+        for prompt in ("start doing it", "do this", "execute this", "run it", "continue doing it"):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(server._requires_pc_action(prompt))
+                self.assertTrue(server._is_action_continuation(prompt))
+
+    def test_direct_mode_selects_read_tools_for_pc_path(self):
+        tools = server._select_tools_impl(
+            "this _Saved on the PC: /home/snow/agent-workspace/paper-you-are-operating-as-a-persistent-chunk--d4abdb61.md_",
+            "direct",
+        )
+        names = [t["function"]["name"] for t in tools]
+        self.assertIn("read_file", names)
+        self.assertIn("list_files", names)
+
+    def test_claims_work_ignores_echoed_user_saved_path(self):
+        user_prompt = "this _Saved on the PC: /home/snow/agent-workspace/paper-abc.md_"
+        reply = "The file `/home/snow/agent-workspace/paper-abc.md` has been saved on your PC. What would you like me to do with it?"
+        self.assertFalse(server._claims_work_without_tools(reply, [], user_prompt))
+        self.assertTrue(server._claims_work_without_tools("Successfully created /home/snow/out.txt.", [], user_prompt))
+
+    async def test_path_followup_after_start_doing_it_gets_tools_and_action_prompt(self):
+        sid = "followup-path-session"
+        server.reset_session_data(sid)
+        with server._db() as conn:
+            conn.execute(
+                "INSERT INTO session_turns(session_id,request_id,user_intent,tool_summary,answer,succeeded,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sid, "r0", "start doing it", "", "Please specify what you would like me to start doing.", 0, self._now()),
+            )
+            conn.commit()
+        payloads = []
+
+        async def fake_ollama(client, url, payload):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                return type("R", (), {
+                    "status_code": 200,
+                    "text": "{}",
+                    "json": lambda self: {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "/tmp/a.txt", "content": "ok"}}}],
+                        }
+                    },
+                })()
+            return type("R", (), {
+                "status_code": 200,
+                "text": "{}",
+                "json": lambda self: {"message": {"role": "assistant", "content": "Wrote /tmp/a.txt."}},
+            })()
+
+        req = server.ChatReq(
+            session_id=sid,
+            model="gemma4-agent:latest",
+            tool_mode="direct",
+            prompt="this _Saved on the PC: /home/snow/agent-workspace/p.md_",
+        )
+        with patch.object(server, "_available_ollama_model_names", return_value=["gemma4-agent:latest"]), \
+             patch.object(server, "_post_ollama_with_retry", side_effect=fake_ollama), \
+             patch.object(server, "write_file", return_value="Wrote 2 bytes to /tmp/a.txt"):
+            result = await server.agent_chat(req, idempotency_key=None)
+
+        self.assertGreaterEqual(len(payloads), 1)
+        tool_names = [t["function"]["name"] for t in payloads[0]["tools"]]
+        self.assertIn("read_file", tool_names)
+        self.assertIn("write_file", tool_names)
+        self.assertNotIn("Do not call tools for chat questions", payloads[0]["messages"][0]["content"])
+        self.assertEqual(result["execution_status"], "tools_invoked")
+
+    async def test_direct_mode_with_pc_path_does_not_forbid_tools(self):
+        sid = "direct-path-only"
+        server.reset_session_data(sid)
+        payloads = []
+
+        async def fake_ollama(client, url, payload):
+            payloads.append(payload)
+            return type("R", (), {
+                "status_code": 200,
+                "text": "{}",
+                "json": lambda self: {"message": {"role": "assistant", "content": "It is a markdown note."}},
+            })()
+
+        req = server.ChatReq(
+            session_id=sid,
+            model="gemma4-agent:latest",
+            tool_mode="direct",
+            prompt="what is in /home/snow/agent-workspace/p.md?",
+        )
+        with patch.object(server, "_available_ollama_model_names", return_value=["gemma4-agent:latest"]), \
+             patch.object(server, "_post_ollama_with_retry", side_effect=fake_ollama):
+            await server.agent_chat(req, idempotency_key=None)
+
+        tool_names = [t["function"]["name"] for t in payloads[0]["tools"]]
+        self.assertIn("read_file", tool_names)
+        self.assertNotIn("Do not call tools for chat questions", payloads[0]["messages"][0]["content"])

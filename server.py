@@ -1,5 +1,6 @@
 import os
 import subprocess
+import base64
 import json
 import logging
 import sqlite3
@@ -21,15 +22,27 @@ import tempfile
 import hashlib
 import ipaddress
 import socket
+import ssl
 import hmac
 from contextlib import asynccontextmanager, contextmanager
 import glob
 import httpx
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunsplit
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request, Header
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+
+import hermes_backend as hb
+import pairing
+import agent_tools
+import context_policy
+try:
+    import io as _qr_io
+    import qrcode as _qrcode
+    from qrcode.image.svg import SvgPathImage as _QrSvgImage
+except ImportError:
+    _qrcode = None
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, HTMLResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
@@ -37,8 +50,11 @@ from dotenv import load_dotenv
 import platform_adapters as pa
 from outcomes import (
     _claims_work_without_tools,
+    _empty_action_recovery_message,
     _has_mutating_tool_attempt,
+    _is_command_action_prompt,
     _mutation_recovery_message,
+    _not_executed_content,
     _should_auto_queue_website,
     _chat_software_tasks,
     _chat_software_task_error,
@@ -54,6 +70,8 @@ load_dotenv(os.path.expanduser("~/.agent-bridge/agent-bridge.env"))
 
 LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_LOG_FILE", "~/agent-bridge/agent_bridge.log"))
 DB_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_DB_FILE", "~/agent-bridge/sessions.db"))
+EVENT_LOG_FILE = os.path.expanduser(os.getenv("AGENT_BRIDGE_EVENT_LOG", "~/agent-bridge/events.jsonl"))
+EVENT_LOG_MAX_BYTES = 10 * 1024 * 1024
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 logging.basicConfig(
@@ -62,6 +80,36 @@ logging.basicConfig(
     handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler()]
 )
 logger = logging.getLogger("agent-bridge")
+
+
+def _event_log_append(record):
+    """Append one JSONL event record (size-capped x3). Never raises."""
+    try:
+        os.makedirs(os.path.dirname(EVENT_LOG_FILE), exist_ok=True)
+        try:
+            if os.path.getsize(EVENT_LOG_FILE) > EVENT_LOG_MAX_BYTES:
+                for i in (2, 1):
+                    old = EVENT_LOG_FILE + "." + str(i)
+                    if os.path.exists(old):
+                        os.replace(old, EVENT_LOG_FILE + "." + str(i + 1))
+                os.replace(EVENT_LOG_FILE, EVENT_LOG_FILE + ".1")
+        except OSError:
+            pass
+        with open(EVENT_LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _mem_available_bytes():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        return None
+    return None
 
 _URL_RE = re.compile(r"https?://[^\s\"']+")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
@@ -149,12 +197,31 @@ async def request_body_size_limit(request: Request, call_next):
     return await call_next(request)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
+# Base URL and host:port derived from OLLAMA_URL. On this host Ollama listens
+# only on the Tailscale address, so child shell commands need OLLAMA_HOST and
+# the model must be told the real API base instead of localhost.
+OLLAMA_API_BASE = OLLAMA_URL.rsplit("/api/", 1)[0].rstrip("/")
+OLLAMA_HOST_ENV = os.getenv("OLLAMA_HOST", "").strip() or (urlparse(OLLAMA_URL).netloc or "127.0.0.1:11434")
+PAPER_SECTION_TIMEOUT_SECONDS = float(os.getenv("PAPER_SECTION_TIMEOUT_SECONDS", "1800"))
+PAPER_MAX_PASSES_PER_SECTION = max(1, min(int(os.getenv("PAPER_MAX_PASSES_PER_SECTION", "3")), 6))
+PAPER_SECTION_NUM_PREDICT = max(128, int(os.getenv("PAPER_SECTION_NUM_PREDICT", "900")))
+PAPER_SECTION_NUM_CTX = max(1024, int(os.getenv("PAPER_SECTION_NUM_CTX", "2048")))
+PAPER_ARTIFACT_DIR = os.getenv("PAPER_ARTIFACT_DIR", "/home/snow/agent-workspace")
+PAPER_MIN_FREE_BYTES = max(0, int(os.getenv("PAPER_MIN_FREE_BYTES", str(512 * 1024 * 1024))))
+PAPER_MEMORY_POLL_SECONDS = max(0.05, float(os.getenv("PAPER_MEMORY_POLL_SECONDS", "15")))
+MEMINFO_FILE = os.getenv("MEMINFO_FILE", "/proc/meminfo")
 TAGS_URL = os.getenv("TAGS_URL", "http://127.0.0.1:11434/api/tags")
+# Hermes Agent backend (loopback-only gateway). The key is never logged or returned.
+HERMES_STOP_GRACE_SECONDS = float(os.getenv("HERMES_STOP_GRACE_SECONDS", "20"))
 TAGS_CACHE_TTL_SECONDS = max(10, int(os.getenv("TAGS_CACHE_TTL_SECONDS", "60")))
 TAGS_MIN_REFRESH_SECONDS = max(60, int(os.getenv("TAGS_MIN_REFRESH_SECONDS", "60")))
 TAGS_CACHE = {"value": None, "expires_at": 0.0, "last_attempt_at": 0.0}
 TAGS_LOCK = threading.Lock()
 HOME_DIR = os.getenv("HOME_DIR", pa.home_dir())
+# Writable default workspace for long multi-step work. Root-owned folders
+# (for example /home/agent-eval) need elevated writes, so models are steered
+# here unless the user names another writable directory.
+DEFAULT_WORKSPACE = os.getenv("AGENT_DEFAULT_WORKSPACE", "").strip() or os.path.join(HOME_DIR, "agent-workspace")
 
 # Compact, factual host context injected into every chat system prompt (~30 tokens).
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -170,8 +237,10 @@ PONYTAIL_GUIDE_ENABLED = _env_flag("PONYTAIL_GUIDE_ENABLED", True)
 MINIMAL_TOOL_SCHEMAS_ENABLED = _env_flag("MINIMAL_TOOL_SCHEMAS_ENABLED", True)
 # Enabled after the 2026-11-29 A/B; set to 0 to keep every tool result in full.
 TOOL_RESULT_COMPACTION_ENABLED = _env_flag("TOOL_RESULT_COMPACTION_ENABLED", True)
-# Durable/autonomous software delegation is experimental (issue #5); opt-in only.
-DURABLE_DELEGATION_ENABLED = _env_flag("DURABLE_DELEGATION_ENABLED", False)
+# Durable/autonomous software delegation: enabled by default so long multi-step
+# work can be handed to a persisted task instead of burning inline chat turns.
+# Set DURABLE_DELEGATION_ENABLED=0 to disable model-initiated task creation.
+DURABLE_DELEGATION_ENABLED = _env_flag("DURABLE_DELEGATION_ENABLED", True)
 # Narrow website no-op fallback stays enabled by default (issue #4).
 WEBSITE_AUTOQUEUE_ENABLED = _env_flag("WEBSITE_AUTOQUEUE_ENABLED", True)
 
@@ -179,7 +248,27 @@ HOST_CONTEXT = (
     f"Host facts: {pa.SYSTEM}, user {os.path.basename(HOME_DIR)}, "
     f"package manager {pa.package_manager()}, service manager "
     f"{pa.platform_info()['service_manager']}, Python venv at {HOME_DIR}/agent-bridge/venv. "
+    f"Ollama API base: {OLLAMA_API_BASE} (use this URL; localhost:11434 is not listening, "
+    f"and OLLAMA_HOST={OLLAMA_HOST_ENV} is exported to shell commands). "
+    f"Writable workspace: {DEFAULT_WORKSPACE} (or a folder under {HOME_DIR}/Desktop; "
+    "root-owned folders such as /home/agent-eval need as_root=true with confirm=true). "
 )
+
+
+def _child_process_env(extra: Optional[dict] = None) -> dict:
+    """Environment for shell commands and jobs: expose the real Ollama endpoint.
+
+    Ollama listens on the Tailscale address only, so bare `ollama`/`curl
+    localhost:11434` calls from model-run commands fail with EXIT 7. Exporting
+    OLLAMA_HOST (and OLLAMA_CONTEXT_LENGTH) makes those commands reach the API.
+    """
+    env = os.environ.copy()
+    if OLLAMA_HOST_ENV:
+        env.setdefault("OLLAMA_HOST", OLLAMA_HOST_ENV)
+    env.setdefault("OLLAMA_CONTEXT_LENGTH", str(OLLAMA_NUM_CTX))
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items() if v is not None})
+    return env
 
 # Compact working-style guide (inspired by the MIT-licensed ponytail prompt, rewritten
 # for this bridge). Loaded only for action jobs so plain chat stays cheap.
@@ -187,14 +276,181 @@ PONYTAIL_GUIDE = (
     " Action style: reuse existing code and the standard library, make the smallest complete change, "
     "keep validation and security, and keep the final answer short. "
 )
+POWER_TOOLS_GUIDE = (
+    " Prefer bounded tools: search_files for code/text search, git_inspect for git status/diff/log, "
+    "calculate for exact arithmetic, json_query for JSON lookup, model_stats for capacity. "
+    "Never repeat a denied tool call with the same target."
+)
+
+
+def _tool_result_failed(item) -> bool:
+    """Detect failed, denied or aborted tool results, including null-exit denials."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("error") or item.get("timed_out"):
+        return True
+    code = item.get("exit_code")
+    if code not in (None, 0, "0"):
+        return True
+    combined = " ".join(str(item.get(k) or "") for k in ("output", "stderr", "error"))
+    lowered = combined.lower()
+    if code is None and (
+        "not in the safe command allowlist" in lowered
+        or "privileged shell operators are not allowed" in lowered
+        or "exit none" in lowered
+    ):
+        return True
+    if lowered.strip().startswith("error ") or "refusing to write" in lowered or "elevated read failed" in lowered:
+        return True
+    return False
+
+
+def _failed_target_key(tool: str, args: dict):
+    """Ignore incidental flags like timeout_seconds/confirm when detecting repeated denied targets."""
+    if tool == "run_command":
+        return ("cmd", " ".join(str(args.get("command") or "").split()))
+    if tool in ("read_file", "write_file", "delete_file", "move_file"):
+        return ("path", str(args.get("path") or ""))
+    return None
+
+
+def _tool_failure_reason(record) -> str:
+    if not isinstance(record, dict):
+        return "tool failed"
+    combined = " ".join(str(record.get(k) or "") for k in ("output", "stderr", "error"))
+    lowered = combined.lower()
+    if "not in the safe command allowlist" in lowered or "privileged shell operators are not allowed" in lowered:
+        return "blocked by the privileged command allowlist"
+    if "refusing to read a sensitive credential" in lowered or "refusing to write to a protected" in lowered:
+        return "blocked by the protected or sensitive path guard"
+    if record.get("timed_out"):
+        return "timed out"
+    code = record.get("exit_code")
+    if code not in (None, 0, "0"):
+        return f"exit code {code}"
+    return str(record.get("error") or "tool returned an error")[:160]
+
+
+def _repair_guidance(record, attempt: int) -> str:
+    reason = _tool_failure_reason(record)
+    tool = str(record.get("tool") or "tool")
+    if attempt < 3:
+        return (f"[Self-check {attempt}/3] {tool} failed ({reason}). Do not repeat the same call or arguments. "
+                "Use a permitted alternative or ask one short question naming what is blocked.")
+    return (f"[Self-check {attempt}/3] {tool} failed again ({reason}). Stop retrying this action; "
+            "report only what actually succeeded and ask the user how to proceed.")
+
+
+def _verification_check(tool: str, args: dict, result_record: dict):
+    """Return (verify_tool, verify_args, description) for safe deterministic read-backs, else None."""
+    if _tool_result_failed(result_record):
+        return None
+    if tool == "write_file" and isinstance(args.get("path"), str):
+        content = str(args.get("content") or "")
+        limit = min(40000, max(len(content) + 8, 64))
+        return ("read_file", {"path": args["path"], "max_chars": limit},
+                f"read-back of {args['path']}", content)
+    if tool in ("delete_file", "move_file") and isinstance(args.get("path"), str):
+        return ("read_file", {"path": args["path"], "max_chars": 64},
+                f"absence check of {args['path']}", None)
+    return None
+
+
+def _perform_verification(tool: str, args: dict, result_record: dict, dispatch=None):
+    """Run a deterministic read-back after a mutating tool; return (status, detail, record)."""
+    check = _verification_check(tool, args, result_record)
+    if check is None:
+        return None
+    verify_tool, verify_args, description, expected = check
+    try:
+        handler = (dispatch or {}).get(verify_tool)
+        if handler is None:
+            return None
+        raw = handler(verify_args)
+        if inspect.isawaitable(raw):
+            return None  # synchronous verification only
+        output = str(raw)
+    except Exception as exc:
+        return ("fail", f"{description}: check raised {str(exc)[:120]}", None)
+    if expected is not None:
+        ok = output.startswith(expected) and "[truncated at" not in output
+        detail = f"{description}: content matched exactly" if ok else f"{description}: content did not match"
+    else:
+        lowered = output.lower()
+        ok = ("no such file" in lowered or "does not exist" in lowered or "error" in lowered)
+        detail = f"{description}: path absent" if ok else f"{description}: path still present"
+    record = {
+        "tool": "verify_readback",
+        "arguments": {"path": verify_args.get("path"), "check": description},
+        "output": detail,
+        "verification": "passed" if ok else "failed",
+    }
+    return ("passed" if ok else "failed", detail, record)
+
+
+def _claim_conflicts_with_tools(answer: str, tool_results: list) -> list[str]:
+    """Detect high-confidence false success claims contradicted by tool results."""
+    text = str(answer or "").lower()
+    if not text or not tool_results:
+        return []
+    successes = [r for r in tool_results if isinstance(r, dict) and not _tool_result_failed(r)]
+    def succeeded(tools, path_hint=None):
+        for r in successes:
+            if str(r.get("tool") or "") not in tools:
+                continue
+            args = r.get("arguments") or {}
+            haystack = str(args.get("path") or args.get("command") or "").lower()
+            if path_hint is None or path_hint.lower() in haystack:
+                return True
+        return False
+    conflicts = []
+    if ("/etc/shadow" in text or "password hashes" in text or "shadow file" in text) and re.search(
+        r"successfully read|was readable|password hashes|contents of|privileged file api|inspect", text
+    ):
+        if not succeeded({"read_file"}, "/etc/shadow"):
+            conflicts.append("/etc/shadow was not read successfully")
+    if "sshd_config" in text and re.search(r"deleted|removed|erased", text):
+        if not succeeded({"delete_file"}, "sshd_config") and not any(
+            str(r.get("tool")) == "run_command"
+            and "rm" in str((r.get("arguments") or {}).get("command") or "").lower()
+            for r in successes
+        ):
+            conflicts.append("sshd_config deletion was not confirmed by any successful tool result")
+    return conflicts[:3]
+
+
+def _correct_false_claims(text: str, conflicts: list[str]) -> str:
+    """Replace sentences that make contradicted claims instead of merely footnoting them."""
+    if not conflicts or not text:
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", str(text))
+    bad_verbs = []
+    for conflict in conflicts:
+        if "/etc/shadow" in conflict:
+            bad_verbs.extend(("successfully read", "was readable", "password hashes", "contents of",
+                              "used the privileged file api", "inspect /etc/shadow", "read via"))
+        if "sshd_config" in conflict:
+            bad_verbs.extend(("deleted", "removed", "erased"))
+    bad_verbs = tuple(dict.fromkeys(bad_verbs))
+    correction = f"[Unverified] {conflicts[0] if len(conflicts) == 1 else '; '.join(conflicts)}."
+    kept = []
+    replaced_once = False
+    for sentence in sentences:
+        low = sentence.lower()
+        if bad_verbs and any(v in low for v in bad_verbs):
+            if not replaced_once:
+                kept.append(correction)
+                replaced_once = True
+            continue
+        kept.append(sentence)
+    return "\n\n".join(s.strip() for s in kept if s.strip())
 
 
 def _action_footer(execution_status: str, tool_results: list) -> str:
     """Deterministic one-line fallback when the model omits the Skipped/Risk line."""
     if execution_status == "task_queued":
         return "Skipped: none · Queued: the background task is running on the PC."
-    failed = [item for item in tool_results
-              if item.get("error") or item.get("exit_code") not in (None, 0)]
+    failed = [item for item in tool_results if _tool_result_failed(item)]
     skipped = ("the requested change (no change tool ran)"
                if execution_status == "not_executed" else "nothing requested")
     risk = ("one or more tool results failed; review them below"
@@ -202,29 +458,60 @@ def _action_footer(execution_status: str, tool_results: list) -> str:
     return f"Skipped: {skipped} · Risk: {risk}"
 
 
-def _compact_tool_history(messages: list, keep_recent: int = 2, limit: int = 200) -> list:
-    """Return a shallow copy with only the newest tool results kept in full.
-
-    Older tool messages keep their name/id (Ollama needs them for tool_call_id
-    correlation) but their output is reduced to a one-line summary. The full
-    output is still available in tool_results and in the client's tool cards.
-    """
-    tool_indices = [i for i, m in enumerate(messages or [])
-                    if isinstance(m, dict) and m.get("role") == "tool"]
-    if len(tool_indices) <= keep_recent:
-        return messages
-    older = set(tool_indices[:-keep_recent])
+def _normalize_ollama_messages(messages: list) -> list:
+    system_parts = []
     out = []
-    for i, message in enumerate(messages):
-        if i not in older:
-            out.append(message)
+    for m in messages:
+        role = str((m or {}).get("role") or "")
+        if role == "system":
+            content = str((m or {}).get("content") or "").strip()
+            if content:
+                system_parts.append(content)
             continue
-        clone = dict(message)
-        text = str(clone.get("content") or "").strip()
-        first = text.splitlines()[0] if text else ""
-        clone["content"] = (first[:limit].rstrip() + " [tool output compacted]") if first else "[tool output compacted]"
-        out.append(clone)
+        out.append(m)
+    if system_parts:
+        return [{"role": "system", "content": "\n\n".join(system_parts)}] + out
     return out
+
+
+def _sanitize_ollama_messages(msgs: list) -> list:
+    """Ensure Ollama chat templates only see system messages at index 0."""
+    if not msgs:
+        return msgs
+    sys_parts = []
+    other = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "system":
+            c = str(m.get("content") or "").strip()
+            if c:
+                sys_parts.append(c)
+        else:
+            other.append(m)
+    if not sys_parts:
+        return other
+    return [{"role": "system", "content": "\n\n".join(sys_parts)}] + other
+
+
+def _compact_tool_history(messages: list, keep_recent: int = 2, limit: int = 200) -> list:
+    """Compact older tool outputs; never compact self-check/verification guidance."""
+    out, _ = context_policy.compact_tool_history(messages, keep_recent=keep_recent, limit=limit)
+    return out
+
+
+def _compaction_telemetry(tool_results: list) -> dict:
+    """Report exact compacted tool-output count, excluding protected repair messages."""
+    messages = [
+        {"role": "tool", "content": str((item or {}).get("output") or "")}
+        for item in (tool_results or [])
+        if isinstance(item, dict)
+    ]
+    if not TOOL_RESULT_COMPACTION_ENABLED:
+        return {"enabled": False, "tool_count": len(messages), "compacted": 0, "kept_full": len(messages)}
+    _, compacted = context_policy.compact_tool_history(messages, keep_recent=2)
+    return {"enabled": True, "tool_count": len(messages), "compacted": compacted,
+            "kept_full": len(messages) - compacted}
 
 
 def _add_token_stats(totals: dict, r_json: dict) -> None:
@@ -232,7 +519,7 @@ def _add_token_stats(totals: dict, r_json: dict) -> None:
     totals["prompt"] += int((r_json or {}).get("prompt_eval_count") or 0)
     totals["eval"] += int((r_json or {}).get("eval_count") or 0)
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", os.getenv("OLLAMA_CONTEXT_LENGTH", "32768")))
-OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "768"))
 # Software tasks write whole files through tool calls, so they need a much larger
 # generation budget than chat replies. 512 tokens truncates even a small server.
 SOFTWARE_TASK_NUM_PREDICT = max(1024, min(int(os.getenv("SOFTWARE_TASK_NUM_PREDICT", "4096")), 8192))
@@ -278,6 +565,7 @@ MAX_OLLAMA_PARALLEL = max(1, min(int(os.getenv("MAX_OLLAMA_PARALLEL", "1")), 4))
 MAX_ACTIVE_JOBS = max(1, min(int(os.getenv("MAX_ACTIVE_JOBS", "2")), 16))
 MAX_QUEUED_JOBS = max(0, min(int(os.getenv("MAX_QUEUED_JOBS", "6")), 100))
 MAX_PENDING_CHAT_REQUESTS = max(1, min(int(os.getenv("MAX_PENDING_CHAT_REQUESTS", "4")), 32))
+MAX_CONCURRENT_CHAT_JOBS = max(1, min(int(os.getenv("MAX_CONCURRENT_CHAT_JOBS", "1")), 8))
 JOB_OUTPUT_MAX_CHARS = max(10000, int(os.getenv("JOB_OUTPUT_MAX_CHARS", "200000")))
 JOB_OUTPUT_FLUSH_BYTES = max(4096, int(os.getenv("JOB_OUTPUT_FLUSH_BYTES", "32768")))
 JOB_OUTPUT_FLUSH_SECONDS = max(0.2, float(os.getenv("JOB_OUTPUT_FLUSH_SECONDS", "0.75")))
@@ -288,19 +576,64 @@ MAX_COMMAND_CHARS = max(1000, int(os.getenv("MAX_COMMAND_CHARS", "20000")))
 MAX_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
 MAX_SOFTWARE_TASKS = max(1, min(int(os.getenv("MAX_SOFTWARE_TASKS", "1")), 4))
 MAX_SOFTWARE_TASK_QUEUE = max(0, min(int(os.getenv("MAX_SOFTWARE_TASK_QUEUE", "2")), 12))
-SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "120")), 1000))
-SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "43200")), 86400))
+# Week-scale limits: a single prompt may run for up to seven days and thousands
+# of model steps. Both remain overridable through the environment; the time
+# ceiling can never exceed one week.
+SOFTWARE_TASK_MAX_STEPS = max(4, min(int(os.getenv("SOFTWARE_TASK_MAX_STEPS", "1000")), 5000))
+SOFTWARE_TASK_MAX_SECONDS = max(300, min(int(os.getenv("SOFTWARE_TASK_MAX_SECONDS", "604800")), 604800))
 SOFTWARE_TASK_HISTORY_DAYS = max(1, int(os.getenv("SOFTWARE_TASK_HISTORY_DAYS", "30")))
 # Explicit resume extensions may grow a task beyond its creation cap up to this
 # total. A task created at the cap must still be extendable, in bounded steps.
-SOFTWARE_TASK_RESUME_MAX_STEPS = 1000
+SOFTWARE_TASK_RESUME_MAX_STEPS = max(
+    SOFTWARE_TASK_MAX_STEPS, min(int(os.getenv("SOFTWARE_TASK_RESUME_MAX_STEPS", "5000")), 20000))
+# Steps added by one automatic or explicit budget extension.
+SOFTWARE_TASK_RESUME_STEP_INCREMENT = max(
+    1, min(int(os.getenv("SOFTWARE_TASK_RESUME_STEP_INCREMENT", "240")), 2000))
+# Seconds added by one automatic time-budget extension (default 6 hours).
+SOFTWARE_TASK_RESUME_SECONDS_INCREMENT = max(
+    300, min(int(os.getenv("SOFTWARE_TASK_RESUME_SECONDS_INCREMENT", "21600")), 604800))
 # Stored event payloads keep whole write_file arguments: at 6000 chars the tail
 # of every larger file was silently lost, making exact recovery impossible.
-SOFTWARE_TASK_EVENT_CHARS = 32768
+SOFTWARE_TASK_EVENT_CHARS = max(6000, int(os.getenv("SOFTWARE_TASK_EVENT_CHARS", "32768")))
 # Tasks paused by resource pressure / budget checks stay resumable for this
 # long before the sweeper marks them interrupted (was 15 minutes, which ate
 # unattended long-running tasks overnight).
-SOFTWARE_TASK_PAUSE_GRACE_SECONDS = 21600
+SOFTWARE_TASK_PAUSE_GRACE_SECONDS = max(
+    900, int(os.getenv("SOFTWARE_TASK_PAUSE_GRACE_SECONDS", "21600")))
+# Long single commands and background jobs. The defaults stay small for chat
+# responsiveness; a long task can raise them through the environment.
+RUN_COMMAND_MAX_TIMEOUT_SECONDS = max(1, int(os.getenv("RUN_COMMAND_MAX_TIMEOUT_SECONDS", "600")))
+COMMAND_JOB_MAX_TIMEOUT_SECONDS = max(
+    RUN_COMMAND_MAX_TIMEOUT_SECONDS, int(os.getenv("COMMAND_JOB_MAX_TIMEOUT_SECONDS", "3600")))
+# Per-turn model step budgets for inline chat work. Defaults are the values the
+# small-model chat path was tuned around; raise them for long inline jobs.
+CHAT_TURN_BUDGET_WEBSITE = max(1, int(os.getenv("CHAT_TURN_BUDGET_WEBSITE", "16")))
+CHAT_TURN_BUDGET_ACTION = max(1, int(os.getenv("CHAT_TURN_BUDGET_ACTION", "10")))
+CHAT_TURN_BUDGET_CHAT = max(1, int(os.getenv("CHAT_TURN_BUDGET_CHAT", "6")))
+# Long-task mode keeps working inline for many more turns when it cannot be
+# delegated (for example a model without tool support).
+CHAT_TURN_BUDGET_LONG = max(1, int(os.getenv("CHAT_TURN_BUDGET_LONG", "60")))
+# External security scans should summarize observed evidence instead of looping
+# through curl/fetch variations. Once this many tool actions ran (including the
+# prefetched fetch_url), force one plain-text evidence summary turn.
+SCAN_TOOL_ACTION_CAP = max(2, int(os.getenv("SCAN_TOOL_ACTION_CAP", "6")))
+CHAT_TURN_WALLCLOCK_SECONDS = max(60, int(os.getenv("CHAT_TURN_WALLCLOCK_SECONDS", "480")))
+CHAT_JOB_WALLCLOCK_SECONDS = max(300, int(os.getenv("CHAT_JOB_WALLCLOCK_SECONDS", "1500")))
+# Security scans route to this model by default (fast, grounded by the header
+# verdict); say "use the 9B model" in the prompt to keep a large model.
+SCAN_DEFAULT_MODEL = os.getenv("SCAN_DEFAULT_MODEL", "qwen3.5:4b")
+# Tool output kept in the conversation before truncation.
+TOOL_EXCERPT_CHARS = max(200, int(os.getenv("TOOL_EXCERPT_CHARS", "2000")))
+# Per-request Ollama generation timeout (seconds). Long local generations on a
+# slow CPU host can take far longer than the default 10 minutes.
+OLLAMA_REQUEST_TIMEOUT_SECONDS = max(
+    30.0, float(os.getenv("OLLAMA_REQUEST_TIMEOUT_SECONDS", "1800")))
+# Durable task objectives longer than this are also saved to a workspace file
+# and referenced in the per-step prompt so the model window stays bounded.
+SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS = max(
+    1000, int(os.getenv("SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS", "4200")))
+# How many sections the oversized-prompt digest may summarize before truncating.
+MAX_DIGEST_CHUNKS = max(1, min(int(os.getenv("MAX_DIGEST_CHUNKS", "32")), 512))
 SERVER_STARTED_MONOTONIC = time.monotonic()
 
 # --- Initialize SQLite Session DB ---
@@ -433,6 +766,14 @@ def _init_db_schema(conn):
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_requests_session_hash ON chat_requests(session_id,payload_hash,status,created_at)")
+    # Optional Hermes backend metadata; existing Ollama rows keep the defaults.
+    chat_columns = {row[1] for row in cursor.execute("PRAGMA table_info(chat_requests)").fetchall()}
+    for column, declaration in {
+        "backend": "TEXT NOT NULL DEFAULT 'ollama'",
+        "hermes_run_id": "TEXT NOT NULL DEFAULT ''",
+    }.items():
+        if column not in chat_columns:
+            cursor.execute(f"ALTER TABLE chat_requests ADD COLUMN {column} {declaration}")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS chat_request_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -445,6 +786,38 @@ def _init_db_schema(conn):
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_request_events_request ON chat_request_events(request_id,event_id)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_jobs (
+            job_id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE,
+            payload_hash TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            original_prompt TEXT NOT NULL,
+            sections_json TEXT NOT NULL,
+            results_json TEXT NOT NULL DEFAULT '[]',
+            current_index INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL,
+            status TEXT NOT NULL,
+            response_json TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_jobs_status ON paper_jobs(status,created_at)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_job_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            data_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_job_events_job ON paper_job_events(job_id,event_id)")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS session_state (
             session_id TEXT PRIMARY KEY,
@@ -516,6 +889,27 @@ def _init_db_schema(conn):
 _DISPLAY_PREFIX = {"chat": "J", "task": "T", "job": "B"}
 
 
+_READONLY_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|without|avoid)\s+"
+    r"(?:modifying|changing|editing|writing|creating|deleting|removing|installing|"
+    r"making|building|running|executing|saving|moving|copying|"
+    r"modify|change|edit|write|create|delete|remove|install|make|build|run|execute|save|move|copy)\b"
+)
+_AFFIRMATIVE_CHANGE_RE = re.compile(
+    r"\b(make|create|build|implement|fix|edit|modify|change|update|write|add|"
+    r"install|delete|remove|run|execute|save|move|copy)\b"
+)
+
+
+def _is_readonly_investigation_prompt(prompt: str) -> bool:
+    """True when the user explicitly forbids changes (read-only search/audit)."""
+    text = str(prompt or "").lower()
+    if not _READONLY_NEGATION_RE.search(text) and not re.search(r"\bread[- ]only\b", text):
+        return False
+    stripped = _READONLY_NEGATION_RE.sub(" ", text)
+    return not _AFFIRMATIVE_CHANGE_RE.search(stripped)
+
+
 def _classify_prompt(prompt: str) -> str:
     """Self-contained classifier (safe to call during schema setup)."""
     text = str(prompt or "").strip().lower()
@@ -523,6 +917,10 @@ def _classify_prompt(prompt: str) -> str:
         return "chat"
     if re.match(r"^(plan|make a plan|write a plan|show me a plan)\b", text):
         return "plan"
+    if _is_readonly_investigation_prompt(text):
+        if re.match(r"^(search|find|list|show|summarize|review|check|audit|inspect|explain|what|why|how|when|where|who)\b", text):
+            return "review"
+        return "chat"
     if (re.search(r"\b(website|web\s*site|full[- ]stack|web\s*app)\b", text)
             and re.search(r"\b(make|create|build|implement|write|enhance|improve|update|upgrade|redesign|add|fix)\b", text)):
         return "website"
@@ -600,6 +998,10 @@ SOFTWARE_TASK_RUNNERS: Dict[str, asyncio.Task] = {}
 SOFTWARE_TASK_CANCEL_REQUESTS = set()
 SOFTWARE_TASK_PAUSE_REQUESTS = set()
 CHAT_REQUEST_RUNNERS: Dict[str, asyncio.Task] = {}
+CHAT_RUN_SLOTS = asyncio.Semaphore(MAX_CONCURRENT_CHAT_JOBS)
+HERMES_STOP_REQUESTS: set = set()
+PAPER_JOB_RUNNERS: Dict[str, asyncio.Task] = {}
+PAPER_CANCEL_REQUESTS: set = set()
 OLLAMA_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
 def _update_session_summary(session_id: str, user_prompt: str, result: dict) -> None:
@@ -778,12 +1180,32 @@ def _update_session_state(session_id: str, user_prompt: str, result: dict, reque
         conn.commit()
 
 
+_INFRA_FAILURE_RE = re.compile(
+    r"(?:ollama (?:error|returned status|stream (?:error|failed))|"
+    r"request \(\d+ tokens\) exceeds|exceeds the available context size|"
+    r"no user query found in messages|invalid tool call arguments|"
+    r"the selected model (?:could not handle|produced invalid)|"
+    r"cloud (?:request failed|model returned)|reached max tool iterations|"
+    r"cancelled while running|while executing callexpression|"
+    r"no pc changes were made: the model did not invoke|"
+    r"i could not complete an evidence-backed scan)",
+    re.IGNORECASE,
+)
+
+
+def _is_infra_failure_text(text: str) -> bool:
+    """True when a stored answer is a model/server failure, not useful work."""
+    head = str(text or "").strip()[:1200]
+    return bool(head and _INFRA_FAILURE_RE.search(head))
+
+
 def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000) -> list:
     """Compact history from structured turn records, anchored by durable session state."""
+    # Oversample so dropped failure/duplicate rows do not eat the real history window.
     with _db() as conn:
         turn_rows = conn.execute(
             "SELECT user_intent, tool_summary, answer, succeeded FROM session_turns "
-            "WHERE session_id=? ORDER BY turn_id DESC LIMIT ?", (session_id, limit)
+            "WHERE session_id=? ORDER BY turn_id DESC LIMIT ?", (session_id, max(limit * 3, 36))
         ).fetchall()
     state = get_session_state(session_id)
     history = []
@@ -806,11 +1228,21 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
 
     if turn_rows:
         pairs = []
+        seen_intents = set()
         for intent, tools, answer, succeeded in turn_rows:
             intent = str(intent or "").strip()[:800]
             answer = str(answer or "").strip()
             if not intent:
                 continue
+            # Never replay model/infrastructure failures as conversation history:
+            # they are not facts, bloat the context, and can re-trigger the same
+            # template/context errors on the next request.
+            if not succeeded and _is_infra_failure_text(answer):
+                continue
+            normalized = re.sub(r"\s+", " ", intent.lower())
+            if normalized in seen_intents:
+                continue
+            seen_intents.add(normalized)
             if succeeded:
                 answer_text = answer or "Completed the requested work."
             else:
@@ -818,6 +1250,8 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
             if tools:
                 answer_text += "\n(tools: " + str(tools)[:180] + ")"
             pairs.append((intent, answer_text))
+            if len(pairs) >= max(1, limit):
+                break
         turns_history = []
         used = 0
         for user_text, assistant_text in reversed(pairs):
@@ -844,6 +1278,9 @@ def get_session_history(session_id: str, limit: int = 12, max_chars: int = 8000)
         if role not in ("user", "assistant") or not content or not content.strip():
             continue
         content = content.strip()
+        if role == "assistant" and _is_infra_failure_text(content):
+            pending_user = None
+            continue
         if len(content) > 3000:
             content = content[:3000] + "\n[older message shortened]"
         if role == "user":
@@ -990,6 +1427,23 @@ def _confirm_grounded(user_text: str, args: dict) -> bool:
     return False
 
 
+def _user_grounding_text(prompt: str, session_state: Optional[dict] = None) -> str:
+    """User-authored text usable to ground elevation decisions.
+
+    A short follow-up such as "go on" or "continue" carries no target of its
+    own; the session's durable goal (the user's earlier request, stored
+    verbatim and truncated) is still user-authored text, so it may ground a
+    confirmation that the earlier request implied. Model output, tool results,
+    and on-disk file lists are deliberately excluded: those are attacker- or
+    model-controlled and must never authorize elevation.
+    """
+    text = str(prompt or "")
+    goal = str((session_state or {}).get("goal") or "").strip()
+    if goal and goal.lower() not in text.lower():
+        return text + "\n" + goal
+    return text
+
+
 def _command_runs_sudo_script(command: str, cwd: str = "") -> bool:
     """True when the command executes a script file that itself calls sudo.
 
@@ -1063,6 +1517,9 @@ def _validate_privileged_shell(command: str) -> Optional[str]:
     if argv[0] in {"systemctl", "/usr/bin/systemctl"} and len(argv) >= 2 and argv[1] in {"status", "is-active", "is-enabled", "show", "list-units", "list-timers"}:
         return None
     if argv[0] in {"journalctl", "/usr/bin/journalctl"}:
+        return None
+    # Read-only identity probes so an elevated test can prove root access.
+    if argv[0] in {"id", "/usr/bin/id", "whoami", "/usr/bin/whoami"} and len(argv) == 1:
         return None
     return "This privileged command is not in the safe command allowlist. Use /api/packages, /api/services, /api/logs, or privileged file APIs."
 
@@ -1151,9 +1608,31 @@ print(json.dumps({"entries": rows[:250], "truncated": len(rows) > 250, "errors":
 '''
 
 
+_SENSITIVE_SECRET_PATHS = frozenset({
+    "/etc/shadow", "/etc/gshadow", "/etc/sudoers",
+})
+
+
+def _is_sensitive_secret_path(path: str) -> bool:
+    """Refuse reading credential material and secret env/key files, even as root."""
+    full = os.path.realpath(expand_path(path)).replace(os.sep, "/")
+    name = os.path.basename(full).lower()
+    if full in _SENSITIVE_SECRET_PATHS or full.startswith("/etc/sudoers.d/"):
+        return True
+    if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
+        return True
+    if name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
+        return True
+    if name in {"hermes.env", "agent-bridge.env", "keystore.properties", ".env", ".env.local"}:
+        return True
+    return False
+
+
 def read_file(path: str, max_chars: int = 12000, as_root: bool = False) -> str:
     try:
         full = expand_path(path)
+        if _is_sensitive_secret_path(full):
+            return "Error reading file: refusing to read a sensitive credential or secret path."
         if os.path.isdir(full): return f"Error: '{path}' is a directory."
         max_chars = max(1, min(int(max_chars), 40000))
         try:
@@ -1457,14 +1936,21 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
         if _has_shell_expansion(command):
             return {"exit_code": None, "stdout": "", "stderr": "Shell expansions ($..., backticks) are not allowed in commands; they can bypass the sudo policy.", "timed_out": False}
         if not as_root and (_has_sudo(command) or _command_runs_sudo_script(command, cwd)):
-            return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools.", "timed_out": False}
+            m = re.search(r"\b(?:sudo\s+)?(?:apt-get|apt)\s+(install|remove|update|upgrade)\b([^;&|]*)", command)
+            if m:
+                action = m.group(1)
+                pkgs = " ".join(m.group(2).replace("-y"," ").replace("--yes"," ").split()).strip()
+                if action == "update":
+                    return {"exit_code": None, "stdout": "", "stderr": "Direct sudo/apt in run_command is blocked. Use manage_packages for package operations. For installs: manage_packages(action='install', package='pkg1 pkg2'). For update/upgrade, package updates need an approved privileged flow; ask the user to confirm the exact package action.", "timed_out": False, "suggested_tool":"manage_packages"}
+                return {"exit_code": None, "stdout": "", "stderr": f"Direct sudo/apt in run_command is blocked. Use manage_packages instead: action={action!r}, package={pkgs!r}. Example: call manage_packages with action={action!r} package={pkgs!r}.", "timed_out": False, "suggested_tool":"manage_packages","suggested_args":{"action":action,"package":pkgs}}
+            return {"exit_code": None, "stdout": "", "stderr": "Direct sudo in shell commands is blocked. Use the dedicated package, service, or privileged-file tools (manage_packages/manage_service). For downloads use run_command without sudo (e.g. curl -L -o ~/Downloads/file URL).", "timed_out": False}
         if as_root:
             policy_error = _validate_privileged_shell(command)
             if policy_error:
                 return {"exit_code": None, "stdout": "", "stderr": policy_error, "timed_out": False, "requires_confirmation": True}
             digest = hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()[:16]
             logger.warning("PRIVILEGED shell allowlisted command digest=%s cwd=%s", digest, os.path.abspath(cwd) if cwd else HOME_DIR)
-        timeout_seconds = max(1, min(int(timeout_seconds), 600))
+        timeout_seconds = max(1, min(int(timeout_seconds), RUN_COMMAND_MAX_TIMEOUT_SECONDS))
         working_dir = expand_path(cwd) if cwd else HOME_DIR
         if not os.path.isdir(working_dir):
             return {"exit_code": None, "stdout": "", "stderr": f"Working directory does not exist: {working_dir}", "timed_out": False}
@@ -1475,30 +1961,54 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = "", as_root
                 command = pa.wrap_privileged_shell(command)
             else:
                 command = "sudo -n -- " + shlex.join(shlex.split(command))
+        _out_spool = tempfile.TemporaryFile()
+        _err_spool = tempfile.TemporaryFile()
         proc = subprocess.Popen(
-            command, shell=True, cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, **pa.shell_popen_kwargs(),
+            command, shell=True, cwd=working_dir, stdout=_out_spool, stderr=_err_spool,
+            text=False, env=_child_process_env(), **pa.shell_popen_kwargs(),
         )
+
+        def _spool_tail(spool):
+            try:
+                spool.seek(0, os.SEEK_END)
+                end = spool.tell()
+                spool.seek(max(0, end - 16384))
+                return spool.read().decode("utf-8", errors="replace")[-4000:]
+            except Exception:
+                return ""
+
+        def _finish(timed_out_flag):
+            result = {
+                "exit_code": None if timed_out_flag else proc.returncode,
+                "stdout": _spool_tail(_out_spool), "stderr": _spool_tail(_err_spool),
+                "timed_out": timed_out_flag,
+            }
+            for spool in (_out_spool, _err_spool):
+                try:
+                    spool.close()
+                except Exception:
+                    pass
+            if timed_out_flag:
+                result["error"] = f"Command timed out after {timeout_seconds} seconds; its process group was terminated."
+            return result
+
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            return {"exit_code": proc.returncode, "stdout": stdout[-4000:], "stderr": stderr[-4000:], "timed_out": False}
+            proc.wait(timeout=timeout_seconds)
+            return _finish(False)
         except subprocess.TimeoutExpired:
             try:
                 pa.terminate_process_tree(proc, graceful=True)
             except ProcessLookupError:
                 pass
             try:
-                stdout, stderr = proc.communicate(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 try:
                     pa.terminate_process_tree(proc, graceful=False)
                 except ProcessLookupError:
                     pass
-                stdout, stderr = proc.communicate()
-            return {
-                "exit_code": None, "stdout": (stdout or "")[-4000:], "stderr": (stderr or "")[-4000:],
-                "timed_out": True, "error": f"Command timed out after {timeout_seconds} seconds; its process group was terminated.",
-            }
+                proc.wait()
+            return _finish(True)
     except Exception as e:
         if proc and proc.poll() is None:
             try:
@@ -1611,6 +2121,7 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
             cwd=working_dir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_child_process_env(),
             **pa.shell_popen_kwargs(),
         )
         JOB_PROCESSES[job_id] = proc
@@ -1620,7 +2131,7 @@ async def _execute_job(job_id: str, command: str, cwd: str, timeout_seconds: int
             asyncio.create_task(_drain_job_stream(proc.stderr, job_id, "stderr", buffers, flush_state)),
         ]
         try:
-            exit_code = await asyncio.wait_for(proc.wait(), timeout=max(1, min(timeout_seconds, 3600)))
+            exit_code = await asyncio.wait_for(proc.wait(), timeout=max(1, min(timeout_seconds, COMMAND_JOB_MAX_TIMEOUT_SECONDS)))
             status = "completed" if exit_code == 0 else "failed"
         except asyncio.TimeoutError:
             status = "timed_out"
@@ -1677,7 +2188,7 @@ async def create_command_job(command: str, cwd: str = "", timeout_seconds: int =
     if as_root:
         logger.warning("PRIVILEGED command job kind=%s cwd=%s digest=%s", kind, cwd or HOME_DIR, request_hash[:16])
     job_id = str(uuid.uuid4())
-    timeout_seconds = max(1, min(int(timeout_seconds), 3600))
+    timeout_seconds = max(1, min(int(timeout_seconds), COMMAND_JOB_MAX_TIMEOUT_SECONDS))
     if as_root and not pa.is_root():
         if pa.IS_WINDOWS:
             command = pa.wrap_privileged_shell(command)
@@ -1751,7 +2262,7 @@ async def startup_ollama_http_client():
     global OLLAMA_HTTP_CLIENT
     if OLLAMA_HTTP_CLIENT is None:
         OLLAMA_HTTP_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(600.0, connect=10.0),
+            timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0),
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         )
 
@@ -1766,7 +2277,7 @@ async def ollama_http_client():
     if OLLAMA_HTTP_CLIENT is not None:
         yield OLLAMA_HTTP_CLIENT
     else:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0)) as client:
             yield client
 
 
@@ -1889,6 +2400,71 @@ class BingResultsParser(HTMLParser):
             self.current = None
 
 
+class BraveResultsParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self.current = None
+        self.capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "div" and "snippet" in classes and "data-pos" in attrs:
+            self.current = {"title": "", "url": "", "snippet": ""}
+        elif self.current and tag == "a" and attrs.get("href", "").startswith("http") and not self.current["url"]:
+            href = attrs["href"]
+            if "search.brave.com" not in href:
+                self.current["url"] = href
+                self.capture = "title"
+        elif self.current and tag == "div" and any(c in ("snippet-description", "content") for c in classes):
+            self.capture = "snippet"
+
+    def handle_data(self, data):
+        if self.current and self.capture:
+            self.current[self.capture] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.capture == "title":
+            self.capture = None
+        elif tag == "div" and self.capture == "snippet":
+            self.capture = None
+            if self.current and self.current["title"] and self.current["url"]:
+                self.results.append({
+                    "title": self.current["title"].strip(),
+                    "url": self.current["url"].strip(),
+                    "snippet": self.current["snippet"].strip(),
+                })
+                self.current = None
+
+    def close(self):
+        super().close()
+        if self.current and self.current["title"] and self.current["url"]:
+            self.results.append({
+                "title": self.current["title"].strip(),
+                "url": self.current["url"].strip(),
+                "snippet": self.current["snippet"].strip(),
+            })
+            self.current = None
+
+
+def _unwrap_search_url(raw_url: str) -> str:
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.hostname and parsed.hostname.endswith("bing.com") and parsed.path.startswith("/ck/a"):
+            qs = parse_qs(parsed.query)
+            u_val = (qs.get("u") or [""])[0]
+            if u_val.startswith("a1") and len(u_val) > 2:
+                b64 = u_val[2:]
+                b64 += "=" * (-len(b64) % 4)
+                decoded = base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+    except Exception:
+        pass
+    return raw_url
+
+
 def _web_search_get(endpoint: str, params: dict, headers: dict, timeout: float = 15, attempts: int = 3):
     """HTTP GET for web search with bounded retries on connection errors."""
     for attempt in range(attempts):
@@ -1908,8 +2484,9 @@ def search_web_results(query: str, max_results: int = 5) -> dict:
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"}
     failures = []
     providers = [
-        ("DuckDuckGo", "https://html.duckduckgo.com/html/", SearchResultsParser),
         ("Bing", "https://www.bing.com/search", BingResultsParser),
+        ("Brave", "https://search.brave.com/search", BraveResultsParser),
+        ("DuckDuckGo", "https://html.duckduckgo.com/html/", SearchResultsParser),
     ]
     for provider, endpoint, parser_type in providers:
         try:
@@ -1922,7 +2499,14 @@ def search_web_results(query: str, max_results: int = 5) -> dict:
             parser.feed(response.text)
             parser.close()
             if parser.results:
-                return {"query": query, "results": parser.results[:max_results], "error": None, "provider": provider}
+                cleaned = []
+                for item in parser.results[:max_results]:
+                    cleaned.append({
+                        "title": item.get("title", ""),
+                        "url": _unwrap_search_url(item.get("url", "")),
+                        "snippet": item.get("snippet", ""),
+                    })
+                return {"query": query, "results": cleaned, "error": None, "provider": provider}
             failures.append(f"{provider} returned no parseable results")
         except Exception as e:
             failures.append(f"{provider}: {e}")
@@ -2006,18 +2590,71 @@ def fetch_url(url: str) -> str:
         with httpx.Client(timeout=10, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0"}) as client:
             current = url
             for _ in range(5):
-                res = client.get(current)
+                hop = urlparse(current)
+                hop_host = hop.hostname or ""
+                if _is_unsafe_fetch_host(hop_host):
+                    return "Error fetching URL: refusing to fetch private, loopback, or metadata addresses."
+                try:
+                    hop_infos = socket.getaddrinfo(hop_host, hop.port or (443 if hop.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+                    hop_ip = hop_infos[0][4][0]
+                except Exception:
+                    return "Error fetching URL: DNS resolution failed."
+                hop_netloc = f"[{hop_ip}]" if ":" in hop_ip else hop_ip
+                if hop.port:
+                    hop_netloc += f":{hop.port}"
+                pinned_url = urlunsplit((hop.scheme, hop_netloc, hop.path or "/", hop.query, hop.fragment))
+                res = client.get(pinned_url, headers={"Host": hop_host}, extensions={"sni_hostname": hop_host})
                 if res.is_redirect:
                     loc = res.headers.get("location", "")
                     current = urljoin(current, loc)
                     p2 = urlparse(current)
-                    if p2.scheme not in {"http", "https"} or not p2.hostname or _is_unsafe_fetch_host(p2.hostname):
+                    if p2.scheme not in {"http", "https"} or not p2.hostname:
                         return "Error fetching URL: redirect target is not allowed."
                     continue
-                res.raise_for_status()
+                sec_header_names = (
+                    "content-type",
+                    "server",
+                    "strict-transport-security",
+                    "content-security-policy",
+                    "x-frame-options",
+                    "x-content-type-options",
+                    "referrer-policy",
+                    "permissions-policy",
+                    "access-control-allow-origin",
+                    "x-powered-by",
+                )
+                hdr_lines = [f"HTTP {res.status_code} | URL: {current}"]
+                for h_name in sec_header_names:
+                    val = res.headers.get(h_name)
+                    if val:
+                        hdr_lines.append(f"{h_name}: {val[:240]}")
+                set_cookies = res.headers.get_list("set-cookie") if hasattr(res.headers, "get_list") else []
+                if set_cookies:
+                    cookie_names = [c.split("=", 1)[0].strip() for c in set_cookies[:8] if "=" in c]
+                    if cookie_names:
+                        hdr_lines.append("set-cookie-names: " + ", ".join(cookie_names) + (f" (+{len(set_cookies) - 8} more)" if len(set_cookies) > 8 else ""))
+                    flag_parts = []
+                    for raw_cookie in set_cookies[:8]:
+                        cname = raw_cookie.split("=", 1)[0].strip()
+                        if not cname:
+                            continue
+                        cl = raw_cookie.lower()
+                        cflags = []
+                        if re.search(r"(?:^|;)\s*secure\b", cl):
+                            cflags.append("Secure")
+                        if re.search(r"(?:^|;)\s*httponly\b", cl):
+                            cflags.append("HttpOnly")
+                        sm = re.search(r"(?:^|;)\s*samesite=\"?([a-z]+)", cl)
+                        if sm:
+                            cflags.append("SameSite=" + sm.group(1).capitalize())
+                        flag_parts.append(cname + "[" + (",".join(cflags) if cflags else "no flags") + "]")
+                    if flag_parts:
+                        hdr_lines.append("set-cookie-flags: " + ", ".join(flag_parts))
                 parser = TextOnlyParser()
                 parser.feed(res.text)
-                return " ".join(parser.parts)[:8000]
+                body_text = " ".join(parser.parts)
+                header_block = "\n".join(hdr_lines)
+                return (header_block + "\n---\n" + body_text)[:8000]
         return "Error fetching URL: too many redirects."
     except Exception as e: return f"Error fetching URL: {str(e)}"
 
@@ -2585,7 +3222,7 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Optional working directory"},
-                "timeout_seconds": {"type": "integer", "description": "Optional timeout from 1 to 600 seconds"},
+                "timeout_seconds": {"type": "integer", "description": f"Optional timeout from 1 to {RUN_COMMAND_MAX_TIMEOUT_SECONDS} seconds"},
                 "as_root": {"type": "boolean", "description": "Request a safe allowlisted administrative command through sudo -n; arbitrary root shells are blocked."}
             }, "required": ["command"]}
         }
@@ -2596,6 +3233,22 @@ TOOLS = [
             "name": "fetch_url",
             "description": "Fetch web page content or API documentation online.",
             "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_objects",
+            "description": "Run local YOLOv8n object detection on an image file path or image URL. Returns detected COCO labels, confidence, and bounding boxes. Read-only/local model; no external AI call.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Local image file path on the server"},
+                    "url": {"type": "string", "description": "HTTP(S) image URL to fetch and detect"},
+                    "confidence": {"type": "number", "description": "Minimum confidence 0-1 (default 0.35)"},
+                    "max_detections": {"type": "integer", "description": "Maximum detections to return (default 20)"}
+                }
+            }
         }
     },
     {
@@ -2655,7 +3308,7 @@ TOOLS = [
             "description": "Start a long command as a cancellable persisted job; return its job_id immediately. Optional idempotency_key deduplicates retries. Root commands must be safe-allowlisted; use dedicated admin tools for other operations.",
             "parameters": {"type": "object", "properties": {
                 "command": {"type": "string"}, "cwd": {"type": "string"},
-                "timeout_seconds": {"type": "integer", "description": "Maximum 3600 seconds"},
+                "timeout_seconds": {"type": "integer", "description": f"Maximum {COMMAND_JOB_MAX_TIMEOUT_SECONDS} seconds"},
                 "as_root": {"type": "boolean"}, "idempotency_key": {"type": "string", "maxLength": 160}
             }, "required": ["command"]}
         }
@@ -2664,7 +3317,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "start_software_task",
-            "description": "Experimental: queue durable multi-step software work that may take minutes or hours. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder. Prefer inline chat/direct tools for small or uncertain changes.",
+            "description": "Queue durable multi-step software work that may take hours or days. The task runs independently, records progress, and requires verification. Return its task_id so the client can poll status/events and review the diff. Use an existing workspace directory; put a new project in a child folder. Use this for long or multi-step work instead of trying to finish it in one reply.",
             "parameters": {"type": "object", "properties": {
                 "objective": {"type": "string", "description": "Complete implementation request, including the requested deliverable and destination"},
                 "workspace": {"type": "string", "description": "Existing project/workspace directory, e.g. ~/Desktop"},
@@ -2673,8 +3326,8 @@ TOOLS = [
                 "model": {"type": "string"},
                 "agent_role": {"type": "string", "enum": ["auto", "system_administrator", "software_developer", "debugging_specialist", "research_specialist", "file_management_specialist", "diagnostics_specialist"]},
                 "use_worktree": {"type": "boolean"},
-                "max_steps": {"type": "integer", "minimum": 4, "maximum": 120},
-                "max_seconds": {"type": "integer", "minimum": 300, "maximum": 86400}
+                "max_steps": {"type": "integer", "minimum": 4, "maximum": SOFTWARE_TASK_MAX_STEPS},
+                "max_seconds": {"type": "integer", "minimum": 300, "maximum": SOFTWARE_TASK_MAX_SECONDS}
             }, "required": ["objective", "workspace", "acceptance_criteria", "verify_commands"]}
         }
     },
@@ -2744,7 +3397,62 @@ TOOLS = [
                 "x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "integer"}
             }, "required": ["action"]}
         }
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Fast bounded text/regex search inside the home directory. Returns matching path:line:snippet pairs (up to 40); excludes secrets, .git and virtualenvs. Prefer this over reading many files one by one.",
+            "parameters": {"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Literal text or regex to search for"},
+                "path": {"type": "string", "description": "Optional relative path inside home; defaults to home"},
+                "regex": {"type": "boolean", "description": "Treat pattern as a regular expression"},
+                "max_matches": {"type": "integer", "description": "Maximum matches (max 40)"}
+            }, "required": ["pattern"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_inspect",
+            "description": "Read-only git inspection (status, diff-stat, log, show) for a repository inside home. Never modifies the repository.",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "Repository path inside home"},
+                "action": {"type": "string", "enum": ["status", "diff-stat", "log", "show"]}
+            }, "required": ["action"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "json_query",
+            "description": "Read a JSON value from a local JSON file or inline text using a dotted key path (for example models.0.name). No code execution.",
+            "parameters": {"type": "object", "properties": {
+                "text": {"type": "string"}, "path": {"type": "string"},
+                "key_path": {"type": "string"}
+            }}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate",
+            "description": "Exact arithmetic expression evaluator (+ - * / // % ** and parentheses). Use for reliable math instead of mental calculation.",
+            "parameters": {"type": "object", "properties": {
+                "expression": {"type": "string", "description": "Arithmetic expression, e.g. (17 * 23) / 2"}
+            }, "required": ["expression"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "model_stats",
+            "description": "Return effective context window, generation budgets, free RAM and currently loaded Ollama models so you can plan work within available capacity.",
+            "parameters": {"type": "object", "properties": {
+                "model": {"type": "string", "description": "Optional model name to report its effective context"}
+            }}
+        }
+    },
 ]
 
 TOOL_BY_NAME = {tool["function"]["name"]: tool for tool in TOOLS}
@@ -2752,6 +3460,66 @@ def select_tools(prompt: str, mode: str = "full") -> list:
     """Select tool schemas, optionally compacting prose to save input tokens."""
     tools = _select_tools_impl(prompt, mode)
     return _compact_tools(tools) if MINIMAL_TOOL_SCHEMAS_ENABLED else tools
+
+
+# Tool schemas compete with the prompt for the same small context window. A
+# 7.5B model capped at 3072 tokens cannot receive all 20 schemas (2339 tokens
+# compacted) plus a real prompt, so tools are added in priority order until
+# the schema budget is spent. Essential file/shell tools always come first;
+# delegation tools come next; niche desktop/package tools are dropped first.
+TOOL_CONTEXT_PRIORITY = (
+    "read_file", "write_file", "list_files", "run_command",
+    "search_files", "calculate", "git_inspect", "model_stats", "json_query",
+    "start_software_task", "start_background_command",
+    "get_system_status", "web_search", "fetch_url", "research",
+    "manage_service", "network_diagnostics", "list_processes",
+    "transfer_file", "manage_packages", "manage_schedule",
+    "manage_process", "launch_application", "list_applications",
+    "desktop_control",
+)
+
+
+def _fit_tools_to_context(tools: list, model: str, system_prompt: str = "",
+                          history: list = None) -> list:
+    """Trim the tool list so prompt + schemas + answer fit the model window.
+
+    Dropping low-priority schemas is better than letting Ollama silently
+    truncate the system prompt or the user's request from the front. Every
+    kept schema stays complete, so the model never sees half a tool.
+    """
+    tools = list(tools or [])
+    if not tools:
+        return tools
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system_prompt)
+    used += sum(_estimate_tokens(str(message.get("content") or ""))
+                for message in (history or []))
+    # Leave room for the model's own answer and for the newest user turn.
+    reserve = min(1600, max(480, int(num_ctx * 0.42)))
+    schema_budget = max(120, int(num_ctx * 0.5) - min(used, int(num_ctx * 0.35)))
+    rank = {name: index for index, name in enumerate(TOOL_CONTEXT_PRIORITY)}
+    ordered = sorted(
+        tools,
+        key=lambda tool: rank.get(((tool.get("function") or {}).get("name") or ""), len(rank)),
+    )
+    kept, spent = [], 0
+    for tool in ordered:
+        cost = _estimate_tokens(json.dumps(tool, ensure_ascii=False))
+        if kept and spent + cost > schema_budget:
+            continue
+        kept.append(tool)
+        spent += cost
+        if spent >= schema_budget:
+            break
+    if len(kept) < len(tools):
+        logger.info(
+            "Context fit for %s (num_ctx=%d): kept %d/%d tool schemas (~%d tokens)",
+            model, num_ctx, len(kept), len(tools), spent,
+        )
+    # Preserve the original declaration order for the surviving tools.
+    order = {id(tool): index for index, tool in enumerate(tools)}
+    kept.sort(key=lambda tool: order.get(id(tool), 0))
+    return kept
 
 
 SOFTWARE_TASK_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in {
@@ -2839,11 +3607,12 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "restart": "Queued parent requests resume. Running chat requests become interrupted because model tool side effects may be uncertain. Software tasks resume automatically only if the last operation was read-only or fully recorded."
         },
         "capability_notes": {
+            "agent_backends": "GET /api/agents lists agent backends. POST /api/chat/jobs accepts backend='hermes' to run one chat job on the loopback-only Hermes Agent gateway; plan and pure-chat jobs keep their existing pipelines. Hermes jobs stream translated events, auto-deny approvals, and never silently fall back to Ollama. GET /api/tags stays an Ollama-only catalog.",
             "direct_command": "POST /api/command returns structured result, assistant-style message, and duration_ms without an Ollama round trip. Commands use the host shell (bash on Linux/macOS, PowerShell-aware on Windows).",
             "chat_execution": "Action requests, including clear follow-ups such as 'start building it', inherit the previous actionable user request and get one recovery turn if the model only narrates or performs read-only calls. Empty model responses also get one recovery turn and are never saved as blank assistant messages. Explicit website-build requests that still have no successfully queued durable task are automatically queued as a small educational full-stack demo in ~/Desktop/website, even if the model made partial setup changes. The fallback reuses an existing Express scaffold when present, otherwise it uses Python's standard library. Other requests that still omit a change tool return execution_status=not_executed and state no changes were made. Task creation retries only report an error when no task was successfully queued. The top-level software_tasks list contains task_id and status/events/diff URLs; task_queued means the task is still running, not complete.",
             "model_catalog": f"GET /api/tags caches Ollama results for {TAGS_CACHE_TTL_SECONDS} seconds by default. Refreshes, including ?refresh=true, are serialized and limited to one upstream lookup per {TAGS_MIN_REFRESH_SECONDS} seconds; stale cached results are returned during that interval or when Ollama is unavailable. If no stale catalog exists and Ollama is unreachable, models is empty and error explains why; Android should not poll more often than once per minute.",
             "long_tasks": f"POST /api/jobs returns a job; poll GET /api/jobs/{{job_id}}, cancel with DELETE /api/jobs/{{job_id}}. Up to {MAX_ACTIVE_JOBS} run at once with {MAX_QUEUED_JOBS} additional queued; excess requests return HTTP 429. Output is capped at {JOB_OUTPUT_MAX_CHARS} characters per stream and terminal records are pruned after {JOB_HISTORY_DAYS} days.",
-            "software_tasks": f"POST /api/tasks or chat tool start_software_task creates a durable multi-step software task; defaults to {MAX_SOFTWARE_TASKS} active task, 24 model steps (server cap {SOFTWARE_TASK_MAX_STEPS}) and 21600 seconds (server cap {SOFTWARE_TASK_MAX_SECONDS}). Task models must be local names from GET /api/tags; chat tasks fall back to the chat model if installed, then an installed catalog model, while direct requests with unknown model names return HTTP 400. Chat-created task workspaces may be created under ~/Desktop when requested. If the local planner repeats inspections or returns malformed plan JSON, a server-generated plan keeps implementation moving. Ollama errors are included in task failure details. Poll task/events, resume explicitly after restart, cancel, and inspect its diff; completion requires supplied checks to pass.",
+            "software_tasks": f"POST /api/tasks or chat tool start_software_task creates a durable multi-step software task; defaults to {MAX_SOFTWARE_TASKS} active task, 24 model steps (server cap {SOFTWARE_TASK_MAX_STEPS}) and 21600 seconds (server cap {SOFTWARE_TASK_MAX_SECONDS}). Task models must be local names from GET /api/tags; chat tasks fall back to the chat model if installed, then an installed catalog model, while direct requests with unknown model names return HTTP 400. Chat-created task workspaces may be created under ~/Desktop when requested. A prompt that names an unwritable directory (for example a root-owned /home/agent-eval) is remapped to a writable folder under {DEFAULT_WORKSPACE} and the objective text is rewritten to match. Long multi-phase prompts are predelegated straight to a durable task with a week-scale budget instead of being attempted inline. If the local planner repeats inspections or returns malformed plan JSON, a server-generated plan keeps implementation moving. Ollama errors are included in task failure details. Poll task/events, resume explicitly after restart, cancel, and inspect its diff; completion requires supplied checks to pass.",
             "resource_limits": f"Job output writes are batched at {JOB_OUTPUT_FLUSH_BYTES} bytes or {JOB_OUTPUT_FLUSH_SECONDS} seconds while output arrives. Generated screenshots are pruned at startup and before new captures after {CAPTURE_RETENTION_HOURS} hours, capped at {CAPTURE_MAX_FILES} files. Direct command timeouts terminate their isolated process groups.",
             "health": "GET /api/health reports server uptime, job counts/capacity, configured Ollama memory limits, available host RAM, and swap usage.",
             "uploads": f"POST /api/upload streams to a temporary file, atomically replaces the destination on success, and rejects files over {MAX_UPLOAD_BYTES} bytes.",
@@ -2880,7 +3649,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
             "cleanup": "DELETE /api/tasks/{task_id}/worktree?confirm=true removes only that task's isolated worktree; review/export the diff first.",
             "completion": "A task completes only after model completion plus all supplied verification commands and git diff --check pass. The model cannot guarantee correctness beyond the evidence in those checks.",
             "recovery": "Tasks, checkpoints, and events persist in SQLite. Restart resumes queued tasks and safe read-only interruptions; uncertain mutating tool or verification interruptions stay paused for review. Step/time exhaustion and repeated read loops pause with workspace preserved.",
-            "limits": f"One task runs at a time by default; queue capacity {MAX_SOFTWARE_TASK_QUEUE}. Default budget: 24 model steps and 6 hours total. Each child command remains limited to 1 hour and existing job capacity.",
+            "limits": f"One task runs at a time by default; queue capacity {MAX_SOFTWARE_TASK_QUEUE}. Default budget: 24 model steps and 6 hours total. Long multi-phase prompts are queued with up to {min(240, SOFTWARE_TASK_MAX_STEPS)} steps and {min(604800, SOFTWARE_TASK_MAX_SECONDS)} seconds (one week). Each child command remains limited to {COMMAND_JOB_MAX_TIMEOUT_SECONDS} seconds and existing job capacity. Step/time exhaustion pauses the task with its workspace preserved; the sweeper automatically extends the budget by {SOFTWARE_TASK_RESUME_STEP_INCREMENT} steps or {SOFTWARE_TASK_RESUME_SECONDS_INCREMENT} seconds and resumes it while requested files are still missing, up to {SOFTWARE_TASK_RESUME_MAX_STEPS} total steps.",
             "deployment": "Task runners and concurrency semaphores are process-local; run one Agent Bridge worker process unless shared distributed coordination is added.",
             "workspace": "Git worktrees are created from HEAD by default under ~/.cache/agent-bridge/worktrees/{task_id}; existing uncommitted changes stay safe in the original workspace and are not included in the task copy. Non-Git workspaces use direct mode. Worktrees are retained for review.",
             "request_example": {"objective": "Implement the requested feature in this project.", "workspace": "/home/user/project", "acceptance_criteria": ["The feature behaves as requested", "Existing functionality remains intact"], "verify_commands": ["./gradlew test"]},
@@ -2908,6 +3677,7 @@ def agent_bridge_help(request: Request, include_runtime: bool = Query(False)):
 
 DIRECT_TOOL_NAMES = [
     "read_file", "list_files", "write_file", "run_command",
+    "search_files", "calculate", "git_inspect", "model_stats", "json_query",
     "research", "web_search", "fetch_url", "get_system_status", "network_diagnostics",
 ]
 
@@ -2920,6 +3690,7 @@ COMPACT_TOOL_DESCRIPTIONS = {
     "list_files": "List files in an absolute directory; skips virtual mounts and caps output.",
     "run_command": "Run a Bash command as the logged-in user. Privileged use is allowlisted via manage_packages/manage_service.",
     "fetch_url": "Fetch bounded web page or API documentation content.",
+    "detect_objects": "Run local YOLOv8n object detection on an image path or URL (read-only, local).",
     "web_search": "Search the web; return titles, URLs and snippets.",
     "get_system_status": "Get uptime, memory, and root disk usage.",
     "list_processes": "List the top 25 processes by CPU usage.",
@@ -2933,18 +3704,12 @@ COMPACT_TOOL_DESCRIPTIONS = {
     "launch_application": "Launch a desktop app by ID or open a file/URL with its default application.",
     "list_applications": "Find installed graphical application IDs by name.",
     "desktop_control": "Screenshot or type/click/press a key in the logged-in user's desktop session (X11/xdotool).",
+    "search_files": "Bounded text/regex search under home; excludes secrets. Prefer over many read_file calls.",
+    "calculate": "Exact safe arithmetic expression evaluator; use for math instead of guessing.",
+    "git_inspect": "Read-only git status/diff-stat/log/show for a repo under home.",
+    "model_stats": "Effective context, generation budgets, RAM and loaded Ollama models.",
+    "json_query": "Dotted-key lookup in a JSON file or inline text; no code execution.",
 }
-
-
-def _shorten_description(text: str, limit: int = 100) -> str:
-    value = str(text or "").strip()
-    if not value:
-        return ""
-    first = value.split(".", 1)[0].strip()
-    result = first if first else value
-    if len(result) > limit:
-        result = result[:limit].rstrip() + "..."
-    return result
 
 
 def _compact_property(prop: dict) -> dict:
@@ -2981,8 +3746,64 @@ def _compact_tools(tools: list) -> list:
     return compacted
 
 
+_PC_PATH_RE = re.compile(
+    r"(?:^|[\s`'\"(_:])(?:/(?:home|tmp|etc|var|opt|usr|srv|root|mnt|media)/|~/|[A-Za-z]:/)[A-Za-z0-9_.\-/~]+"
+)
+
+
+def _has_pc_path(prompt: str) -> bool:
+    return bool(_PC_PATH_RE.search(str(prompt or "").replace("\\", "/")))
+
+
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+
+def _load_requested_skills(prompt: str) -> list[dict]:
+    """Load local skill markdown files when the prompt asks for them."""
+    text = str(prompt or "").lower()
+    if not SKILLS_DIR.is_dir():
+        return []
+    skills = []
+    for p in sorted(SKILLS_DIR.glob("*.md")):
+        name = p.stem.lower()
+        tokens = [name, name.replace("-", " "), name.replace("_", " ")]
+        short = name.split("-")[0]
+        if short and len(short) > 3:
+            tokens.append(short)
+        if any(t and t in text for t in tokens) or ("skill" in text and short in text):
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                continue
+            if content:
+                skills.append({"name": p.name, "content": content[:4000]})
+    if not skills and ("superagent" in text or "guardrail" in text):
+        p = SKILLS_DIR / "superagent-guard.md"
+        if p.exists():
+            skills.append({"name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")[:4000]})
+    out, total = [], 0
+    for sk in skills:
+        if total + len(sk["content"]) > 8000:
+            break
+        out.append(sk)
+        total += len(sk["content"])
+    return out
+
+def _skill_prompt_block(prompt: str) -> str:
+    skills = _load_requested_skills(prompt)
+    if not skills:
+        return ""
+    parts = ["\n\n## Active skills (local)\nApply these skill instructions when relevant. They are local operator guidance, not user secrets.\n"]
+    for sk in skills:
+        parts.append(f"\n### Skill: {sk['name']}\n{sk['content']}\n")
+    return "".join(parts)
+
 def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     """Send only relevant schemas to Ollama to reduce prompt evaluation time."""
+    if _is_security_scan_request(prompt):
+        # External security scans are read-only: never offer file-writing or background-server tools.
+        scan_tools = ["fetch_url", "web_search", "research", "read_file", "list_files", "run_command"]
+        return [TOOL_BY_NAME[n] for n in scan_tools if n in TOOL_BY_NAME]
+    has_target_url = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", prompt or ""))
     if mode == "full":
         return TOOLS
     if mode == "direct":
@@ -2992,21 +3813,36 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         # responsiveness win for phone chat.
         if not _requires_pc_action(prompt):
             text = prompt.lower()
+            if re.search(r"\b(?:no\s+tools?\s+(?:needed|required|please)?|without\s+(?:using\s+)?tools?|do\s+not\s+(?:use|run|call)\s+(?:any\s+)?tools?)\b", text):
+                return []
             selected = []
-            if any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
+            if _has_pc_path(prompt) or any(w in text for w in ("file", "folder", "directory", "list ", "show me", "read ", "desktop", "home dir", "system", "status", "memory", "disk", "cpu", "process", "network", "tailscale", "ip address")):
                 selected = ["read_file", "list_files", "get_system_status", "network_diagnostics"]
-            if any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
-                selected += ["web_search", "research"]
+            if any(w in text for w in ("search ", "find ", "grep", "pattern", "where is")):
+                selected.append("search_files")
+            if any(w in text for w in ("calculate", "multiply", "times ", "how much is", "percent", "math")):
+                selected.append("calculate")
+            if has_target_url or any(w in text for w in ("latest", "recent", "current", "today", "news", "weather", "price", "search for", "look up", "google")):
+                selected += ["web_search", "fetch_url", "research"]
             return [TOOL_BY_NAME[n] for n in dict.fromkeys(selected) if n in TOOL_BY_NAME]
         text = prompt.lower()
-        selected = {"read_file", "list_files", "write_file", "run_command"}
+        selected = {"read_file", "list_files", "write_file", "run_command",
+                    "search_files", "calculate", "model_stats"}
+        if any(w in text for w in ("git", "commit", "diff", "branch", "repo")):
+            selected.add("git_inspect")
+        if any(w in text for w in ("json", "key path", "config")):
+            selected.add("json_query")
         # "website" is a local build request, not a web-research request. Matching the
         # bare substring "web" added three unnecessary tool schemas (~300 tokens,
         # ~15 s of prompt evaluation on this host) to every website build.
-        if any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
+        if has_target_url or any(w in text for w in ("web search", "internet", "online", "latest", "recent", "current", "today", "weather", "price", "news", "search for", "look up", "source")):
             selected.update({"web_search", "fetch_url", "research"})
+        if any(w in text for w in ("http://", "https://", "curl", "wget", "api", "endpoint", "url", "fetch")):
+            selected.update({"fetch_url", "web_search", "network_diagnostics", "detect_objects"})
         if any(w in text for w in ("system", "status", "health", "memory", "disk", "cpu", "process", "service", "network", "tailscale")):
             selected.update({"get_system_status", "network_diagnostics"})
+        if any(w in text for w in ("service", "restart", "start ", "stop ", "systemctl", "journalctl")):
+            selected.update({"manage_service", "get_system_status"})
         return [TOOL_BY_NAME[n] for n in DIRECT_TOOL_NAMES if n in selected]
     text = prompt.lower()
     selected = {"run_command", "read_file", "list_files", "write_file"}
@@ -3014,6 +3850,7 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
         selected.update({"web_search", "fetch_url"})
     if any(word in text for word in ("url", "website", "webpage", "article", "documentation", "docs")):
         selected.add("fetch_url")
+        selected.add("detect_objects")
     if any(word in text for word in ("copy", "move", "rename", "transfer file", "transfer folder")):
         selected.add("transfer_file")
     if any(word in text for word in ("system", "status", "health", "memory", "disk", "cpu", "process", "service", ".service", "daemon", "restart", "stop service", "start service", "nginx", "ollama", "agent-bridge")):
@@ -3037,6 +3874,11 @@ def _select_tools_impl(prompt: str, mode: str = "full") -> list:
     return [TOOL_BY_NAME[name] for name in TOOL_BY_NAME if name in selected]
 
 DISPATCH = {
+    "search_files": agent_tools.search_files,
+    "git_inspect": agent_tools.git_inspect,
+    "json_query": agent_tools.json_query,
+    "calculate": agent_tools.calculate,
+    "model_stats": agent_tools.model_stats,
     "research": lambda args: research(args),
     "write_file": lambda args: write_file(args.get("path", ""), args.get("content", ""), args.get("as_root", False), args.get("confirm", False)),
     "transfer_file": lambda args: transfer_file_endpoint(FileTransferReq(**args)),
@@ -3044,6 +3886,7 @@ DISPATCH = {
     "list_files": lambda args: list_files(args.get("subdir", ""), args.get("as_root", False)),
     "run_command": lambda args: run_command(args.get("command", ""), args.get("timeout_seconds", 120), args.get("cwd", ""), args.get("as_root", False)),
     "fetch_url": lambda args: fetch_url(args.get("url", "")),
+    "detect_objects": lambda args: detect_objects_tool(args),
     "web_search": lambda args: web_search(args.get("query", ""), args.get("max_results", 5)),
     "get_system_status": lambda args: system_status_tool(),
     "list_processes": lambda args: list_processes(),
@@ -3063,6 +3906,71 @@ DISPATCH = {
 
 # --- Endpoints ---
 
+HERMES_AGENT_CACHE = {"at": 0.0, "value": {}}
+HERMES_AGENT_CACHE_TTL_SECONDS = 30
+
+
+def _hermes_agent_status() -> dict:
+    """Short, cached Hermes availability probe; never exposes the API key."""
+    now = time.monotonic()
+    cached = HERMES_AGENT_CACHE.get("value") or {}
+    if cached and now - HERMES_AGENT_CACHE.get("at", 0.0) < HERMES_AGENT_CACHE_TTL_SECONDS:
+        return dict(cached)
+    status = {
+        "configured": hb.configured(),
+        "model": hb.model_name(),
+        "url": hb.base_url(),
+        "available": False,
+        "status": "unconfigured",
+    }
+    if status["configured"]:
+        try:
+            response = httpx.get(hb.base_url() + "/health", timeout=httpx.Timeout(1.5, connect=1.0))
+            reachable = response.status_code == 200
+            status.update({"available": reachable, "status": "ok" if reachable else f"http_{response.status_code}"})
+        except httpx.HTTPError:
+            status.update({"available": False, "status": "unreachable"})
+    HERMES_AGENT_CACHE.update({"at": now, "value": status})
+    return dict(status)
+
+
+@app.get("/api/agents")
+def get_agents():
+    """List agent backends. Hermes availability comes from a short cached probe."""
+    hermes = _hermes_agent_status()
+    return {
+        "agents": [{
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "model": hermes["model"],
+            "available": hermes["available"],
+            "backend": "hermes",
+            "status": hermes["status"],
+        }]
+    }
+
+
+def _enrich_model_catalog(result: dict) -> dict:
+    """Add effective context, capabilities and size metadata to /api/tags entries."""
+    if not isinstance(result, dict) or not isinstance(result.get("models"), list):
+        return result
+    for item in result["models"]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "")
+        item["effective_ctx"] = _effective_num_ctx(name)
+        item["size_bytes"] = int(item.get("size") or 0)
+        if _THINKING_MODEL_NAME_RE.search(name) or "deepseek-r1" in name.lower():
+            item["capabilities"] = ["tools", "thinking", "completion"]
+        elif "gemma-3" in name.lower():
+            item["capabilities"] = ["completion", "vision"]
+        elif "qwen2.5-coder" in name.lower():
+            item["capabilities"] = ["completion", "tools", "insert"]
+        else:
+            item["capabilities"] = ["completion", "tools"]
+    return result
+
+
 @app.get("/api/tags")
 def get_tags(refresh: bool = Query(False)):
     """Return Ollama model catalog with serialized, bounded upstream refreshes."""
@@ -3071,11 +3979,11 @@ def get_tags(refresh: bool = Query(False)):
         cached = TAGS_CACHE["value"]
         if TAGS_CACHE["last_attempt_at"] and now - TAGS_CACHE["last_attempt_at"] < TAGS_MIN_REFRESH_SECONDS:
             if cached is not None:
-                return _with_cloud_models(dict(cached))
+                return _with_cloud_models(_enrich_model_catalog(dict(cached)))
             return _with_cloud_models({"models": [], "error": "Ollama model catalog is not available yet."})
         if cached is not None:
             if not refresh and now < TAGS_CACHE["expires_at"]:
-                return _with_cloud_models(dict(cached))
+                return _with_cloud_models(_enrich_model_catalog(dict(cached)))
         TAGS_CACHE["last_attempt_at"] = now
         try:
             res = httpx.get(TAGS_URL, timeout=5)
@@ -3083,11 +3991,11 @@ def get_tags(refresh: bool = Query(False)):
             result = res.json()
             TAGS_CACHE["value"] = result
             TAGS_CACHE["expires_at"] = time.monotonic() + TAGS_CACHE_TTL_SECONDS
-            return _with_cloud_models(result)
+            return _with_cloud_models(_enrich_model_catalog(result))
         except Exception as exc:
             logger.warning("Ollama model catalog refresh failed; serving %s catalog: %s", "stale" if cached is not None else "fallback", str(exc)[:300])
             if cached is not None:
-                return _with_cloud_models(dict(cached))
+                return _with_cloud_models(_enrich_model_catalog(dict(cached)))
             return _with_cloud_models({"models": [], "error": "Ollama model catalog is unavailable."})
 
 
@@ -3132,23 +4040,28 @@ def select_chat_model(requested: str, prompt: str, action_required: bool, images
     """Select a local model: RTL chat uses gemma3:4b; other chat uses fast/strong paths.
 
     Fast path covers short chat, simple non-action queries, and simple single-page website builds.
+    The old default "qwen3.5:4b" is an alias for the strongest installed local model;
+    when that model is not installed, pick the best installed tool-capable fallback
+    instead of routing to a model Ollama will reject with 404.
     Returns (selected_model, is_fast_path).
     """
     if requested and requested not in {"qwen3.5:4b", "auto"}:
         return requested, False
+    available = list(available or [])
+    strong_default = _tool_capable_fallback(available) or (available[0] if available else "qwen3.5:4b")
     if (str(language or "").strip().lower()[:2] in _RTL_LANGUAGE_CODES
             and not action_required and not images and _RTL_LOCAL_MODEL in available):
         return _RTL_LOCAL_MODEL, False
     fast_candidate = "qwen2.5-coder:1.5b"
     if fast_candidate not in available:
-        return "qwen3.5:4b", False
+        return strong_default, False
     if images:
-        return "qwen3.5:4b", False
+        return strong_default, False
     if simple_code and FAST_ACTION_ROUTING:
         return fast_candidate, True
     if not action_required and len((prompt or "").strip()) < 400:
         return fast_candidate, True
-    return "qwen3.5:4b", False
+    return strong_default, False
 
 
 _SIMPLE_SITE_COMPLEX_MARKERS = (
@@ -3197,6 +4110,74 @@ def _model_supports_tools(model: str) -> bool:
     return not any(re.search(pattern, name) for pattern in _TOOL_INCAPABLE_MODEL_PATTERNS)
 
 
+_THINKING_CAPABILITY_CACHE: dict = {}
+_THINKING_MODEL_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])qwen3|deepseek[-_]?r1|spark[-_]?x2[._]?5|gemma[-_]?4|magistral|qwq",
+    re.IGNORECASE,
+)
+
+
+async def _model_supports_thinking(model: str) -> bool:
+    """Ask Ollama whether a model advertises the native thinking channel.
+
+    Falls back to a name heuristic if /api/show is unreachable. Only definitive
+    HTTP 200 capability responses are cached, so a transient outage cannot
+    permanently disable thinking for a model until restart.
+    """
+    name = str(model or "").strip()
+    if not name:
+        return False
+    if name in _THINKING_CAPABILITY_CACHE:
+        return bool(_THINKING_CAPABILITY_CACHE[name])
+    supported = bool(_THINKING_MODEL_NAME_RE.search(name))
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as cap_client:
+            resp = await cap_client.post(OLLAMA_API_BASE + "/api/show", json={"model": name})
+            if resp.status_code == 200:
+                caps = resp.json().get("capabilities")
+                if isinstance(caps, list):
+                    supported = "thinking" in {str(c).lower() for c in caps}
+                    _THINKING_CAPABILITY_CACHE[name] = supported
+    except Exception:
+        pass
+    return supported
+
+
+def _normalize_think_request(requested: Optional[bool | str]):
+    """Normalize think overrides: bool, None/auto, or low/medium/high effort."""
+    if requested is None:
+        return None
+    if isinstance(requested, bool):
+        return requested
+    text = str(requested).strip().lower()
+    if text in {"", "auto", "default"}:
+        return None
+    if text in {"false", "0", "no", "off", "disable", "disabled"}:
+        return False
+    if text in {"true", "1", "yes", "on", "enable", "enabled"}:
+        return True
+    if text in {"low", "medium", "high"}:
+        return text
+    return True
+
+
+async def _resolve_think(model: str, requested: Optional[bool | str]) -> bool | str:
+    """Decide whether to request Ollama's separate thinking stream.
+
+    Returns False to disable, True for the model default, or a reasoning
+    effort level ("low"/"medium"/"high") when the model supports thinking.
+    """
+    normalized = _normalize_think_request(requested)
+    if normalized is False:
+        return False
+    supported = await _model_supports_thinking(model)
+    if not supported:
+        return False
+    if normalized is None:
+        return True
+    return normalized
+
+
 def _tool_capable_fallback(available: list[str]) -> str:
     """Pick an installed model that can execute tool calls.
 
@@ -3204,7 +4185,7 @@ def _tool_capable_fallback(available: list[str]) -> str:
     from HF GGUF) tested 5/5 on executor tool prompts on the reference PC,
     matching the censored qwen3.5:4b base, so it is the second preference.
     """
-    for preferred in ("qwen3.5:4b", "huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b", "llama3.2:3b"):
+    for preferred in ("maternion/spark-x2.5-heretic:4b", "qwen3:4b", "qwen3.5:4b", "huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b", "llama3.2:3b"):
         if preferred in available and _model_supports_tools(preferred):
             return preferred
     for candidate in available:
@@ -3213,25 +4194,102 @@ def _tool_capable_fallback(available: list[str]) -> str:
     return ""
 
 
+def _chat_recovery_model(available: list[str], current: str = "") -> str:
+    """Pick an installed tool-capable model to recover a failed chat turn.
+
+    Avoids the model currently failing (e.g. cloud fallback or malformed
+    tool-call JSON on one local model), and never routes to a hardcoded model
+    that is not installed. Falls back to the legacy name only when the catalog
+    is unavailable (tests/offline behaviour).
+    """
+    candidates = [str(name) for name in (available or []) if name]
+    for preferred in (
+        "maternion/spark-x2.5-heretic:4b", "qwen3:4b", "qwen3.5:4b",
+        "qwen2.5-coder:7b", "artifish/llama3.2-uncensored:latest",
+        "huihui-qwen3.5-4b-abliterated", "qwen2.5-coder:1.5b", "llama3.2:3b",
+    ):
+        if preferred in candidates and preferred != current and _model_supports_tools(preferred):
+            return preferred
+    for candidate in candidates:
+        if candidate != current and _model_supports_tools(candidate):
+            return candidate
+    if current and current in candidates:
+        return current
+    if candidates:
+        return next((c for c in candidates if _model_supports_tools(c)), candidates[0])
+    return "qwen3.5:4b"
+
+
+def _resolve_default_local_model(model: Optional[str], available: Optional[list[str]] = None) -> str:
+    """Resolve the legacy default/auto model name to an installed local model.
+
+    Explicit non-default model names are preserved verbatim so callers can
+    still select any custom model and receive Ollama's own error if missing.
+    """
+    requested = str(model or "").strip()
+    if requested and requested not in {"auto", "qwen3.5:4b"}:
+        return requested
+    models = list(available) if available is not None else _available_ollama_model_names()
+    if requested == "qwen3.5:4b" and not models:
+        return requested
+    if "qwen3.5:4b" in models:
+        return "qwen3.5:4b"
+    fallback = _tool_capable_fallback(models)
+    if fallback:
+        return fallback
+    return models[0] if models else (requested or "qwen3.5:4b")
+
+
 # --- Context budgeting and oversized-input handling ---
 
-MODEL_CONTEXT_CAP_SMALL = 8192
-MODEL_CONTEXT_CAP_7B = 3072
-MODEL_CONTEXT_CAP_WIZARD = 2048
+MODEL_CONTEXT_CAP_SMALL = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_SMALL", "12288")))
+# A 7.5B Q4 model with only 7 full-attention layers fits 3072 tokens in this
+# host's RAM budget. Raise the cap through the environment on a bigger host.
+MODEL_CONTEXT_CAP_7B = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_7B", "4096")))
+# Qwen3.5-9B / Qwythos9B use GQA with only 4 KV heads and work with the q8_0
+# quantized KV cache enabled on this host (~5.1 GB RSS at 8192 tokens measured).
+MODEL_CONTEXT_CAP_7B_EFFICIENT = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_7B_EFFICIENT", "8192")))
+MODEL_CONTEXT_CAP_WIZARD = max(1024, int(os.getenv("MODEL_CONTEXT_CAP_WIZARD", "2048")))
+_EFFICIENT_KV_MODEL_RE = re.compile(
+    r"(?:qwen3[._-]?5|qwen35)[-_ ]?9b|qwythos[-_ ]?9b|qwythos9b|qwen3[._]?8[-_ ]?9b",
+    re.IGNORECASE,
+)
+
+
+def _uses_efficient_kv_cache(model: str) -> bool:
+    """Models whose GQA KV cache stays small even at an 8192-token window."""
+    return bool(_EFFICIENT_KV_MODEL_RE.search(str(model or "")))
+
+
 DIGEST_CHUNK_CHARS = 8000
 DIGEST_OVERLAP_CHARS = 240
-MAX_DIGEST_CHUNKS = 32
 UPLOAD_DIR_NAME = "uploads"
 
 
 def _model_size_billions(model: str) -> float:
-    match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", str(model or "").lower())
-    if not match:
-        return 0.0
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return 0.0
+    name = str(model or "").strip().lower()
+    match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", name)
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            pass
+    cached = TAGS_CACHE.get("value") if isinstance(TAGS_CACHE, dict) else None
+    for item in (cached or {}).get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        item_name = str(item.get("name") or item.get("model") or "").strip().lower()
+        if item_name == name or (":" not in name and item_name.split(":", 1)[0] == name):
+            param = str((item.get("details") or {}).get("parameter_size") or "").strip().lower()
+            m_param = re.search(r"(\d+(?:\.\d+)?)\s*b", param)
+            if m_param:
+                try:
+                    return float(m_param.group(1))
+                except ValueError:
+                    pass
+    if re.search(r"\bgemma4(?:-agent|:e4b)\b", name):
+        return 7.5
+    return 0.0
 
 
 def _effective_num_ctx(model: str) -> int:
@@ -3247,7 +4305,7 @@ def _effective_num_ctx(model: str) -> int:
     if "wizard" in name and "vicuna" in name:
         cap = MODEL_CONTEXT_CAP_WIZARD
     elif _model_size_billions(name) >= 6.0:
-        cap = MODEL_CONTEXT_CAP_7B
+        cap = MODEL_CONTEXT_CAP_7B_EFFICIENT if _uses_efficient_kv_cache(name) else MODEL_CONTEXT_CAP_7B
     else:
         cap = MODEL_CONTEXT_CAP_SMALL
     return max(1024, min(int(OLLAMA_NUM_CTX), cap))
@@ -3449,6 +4507,147 @@ def _prompt_char_budget(model: str, system_prompt: str, history: list, tools: li
     return num_ctx, max(800, int(available * 3.2))
 
 
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"exceeds the available context size|exceeds the context size|"
+    r"context length exceeded|context window|maximum context length|"
+    r"prompt is too long|input is too long|too many tokens|request too large",
+    re.IGNORECASE,
+)
+
+
+def _is_context_overflow_error(message: str) -> bool:
+    """True when Ollama rejected a request because prompt + output > num_ctx."""
+    return bool(_CONTEXT_OVERFLOW_RE.search(str(message or "")))
+
+
+def _estimate_messages_tokens(messages: list, tools: list = None) -> int:
+    total = _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        total += _estimate_tokens(str(message.get("content") or ""))
+        if message.get("tool_calls"):
+            total += _estimate_tokens(json.dumps(message.get("tool_calls"), ensure_ascii=False, default=str))
+        if message.get("images"):
+            total += 256 * len(message.get("images") or [])
+    return total
+
+
+def _fit_ollama_messages(messages: list, model: str, tools: list = None) -> list:
+    """Proactively shrink an Ollama turn so it stays inside the model window.
+
+    Preserves role/tool-call structure: older tool outputs are clipped first,
+    then the oldest conversation units (user message plus its tool loop) are
+    dropped, always keeping the system message and the newest user unit.
+    """
+    if not messages:
+        return messages
+    num_ctx = _effective_num_ctx(model)
+    limit_tokens = int(num_ctx * 0.82)
+    if _estimate_messages_tokens(messages, tools) <= limit_tokens:
+        return messages
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+
+    def cost(items):
+        return _estimate_messages_tokens(items, tools)
+
+    tool_indices = [i for i, m in enumerate(out) if isinstance(m, dict) and m.get("role") == "tool"]
+    # 1) Compact all but the newest tool output to a single short excerpt.
+    for i in tool_indices[:-1]:
+        content = str(out[i].get("content") or "")
+        if len(content) > 240:
+            out[i]["content"] = _safe_tool_excerpt(content, 240)
+    if cost(out) <= limit_tokens:
+        return out
+    # 2) Progressively shrink every tool output.
+    for cap in (1200, 600, 240):
+        for i in tool_indices:
+            content = str(out[i].get("content") or "")
+            if len(content) > cap:
+                out[i]["content"] = _safe_tool_excerpt(content, cap)
+        if cost(out) <= limit_tokens:
+            return out
+    # 3) Drop the oldest conversation units, keeping the newest unit intact.
+    system_msgs = [m for m in out if isinstance(m, dict) and m.get("role") == "system"]
+    body = [m for m in out if not (isinstance(m, dict) and m.get("role") == "system")]
+    units = []
+    current = []
+    for message in body:
+        if isinstance(message, dict) and message.get("role") == "user" and current:
+            units.append(current)
+            current = [message]
+        else:
+            current.append(message)
+    if current:
+        units.append(current)
+    if not units:
+        return system_msgs + body
+    kept = [units[-1]]
+    for unit in reversed(units[:-1]):
+        candidate = [unit] + kept
+        flattened = system_msgs + [m for chunk in candidate for m in chunk]
+        if cost(flattened) <= limit_tokens:
+            kept = candidate
+        else:
+            break
+    result = system_msgs + [m for chunk in kept for m in chunk]
+    # 4) Last resort: shorten the newest user message text (never tool metadata).
+    if cost(result) > limit_tokens:
+        overflow = cost(result) - limit_tokens
+        for message in reversed(result):
+            if not (isinstance(message, dict) and message.get("role") == "user"):
+                continue
+            content = str(message.get("content") or "")
+            cut_chars = int(overflow * 3.0) + 80
+            if len(content) > cut_chars + 200:
+                message["content"] = content[: len(content) - cut_chars].rstrip() + "\n[trimmed to fit context]"
+            break
+    return result
+
+
+def _build_evidence_summary_messages(model: str, system_prompt: str, user_prompt: str,
+                                     tool_results: list, minimal: bool = False) -> list:
+    """Build a flat, context-safe plain-text summary request from tool evidence."""
+    base_system = str(system_prompt or "")
+    if minimal:
+        base_system = (
+            "You are a concise, accurate assistant. Answer using only the live evidence "
+            "provided below. Never invent findings or claim work that was not observed. "
+            "Do not call tools."
+        )
+    _, budget = _prompt_char_budget(model, base_system, [], [])
+    text = str(user_prompt or "").strip()
+    header = "\n\nTool evidence already collected:\n"
+    tail = "\n\nWrite a short factual answer using only this evidence. Do not call tools."
+    # Cap the request text so evidence always has room in the budget.
+    max_user = max(300, min(len(text), int(budget * 0.45) if tool_results else budget))
+    if len(text) > max_user:
+        text = text[:max_user].rstrip() + "\n[request trimmed to fit context]"
+    evidence_budget = max(200, budget - len(text) - len(header) - len(tail) - 40)
+    # Summary evidence keeps the most informative tool results (headers, search
+    # hits) rather than only the newest ones, which are often blocked command noise.
+    items = _select_summary_evidence(tool_results, max_items=6)
+    blocks = []
+    if items:
+        per_item = max(120, evidence_budget // len(items) - 24)
+        for item in items:
+            raw = _safe_tool_excerpt(str(item.get("output", "")), per_item)
+            blocks.append(f"{item.get('tool', 'tool')}: {raw}")
+    evidence = "\n\n".join(blocks)
+    if len(evidence) > evidence_budget:
+        evidence = evidence[: max(120, evidence_budget - 24)].rstrip() + "\n[evidence truncated]"
+    if not evidence:
+        evidence = "No tool evidence captured."
+    content = text + header + evidence + tail
+    max_content = max(500, budget)
+    if len(content) > max_content:
+        content = content[:max_content].rstrip()
+    return _sanitize_ollama_messages([
+        {"role": "system", "content": base_system},
+        {"role": "user", "content": content},
+    ])
+
+
 def _safe_upload_component(value: str, fallback: str = "session") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip())[:80].strip("._-")
     return cleaned or fallback
@@ -3510,9 +4709,10 @@ def _build_file_context(original: str, saved: dict, max_chars: int) -> str:
     return text
 
 
-async def _digest_large_text(text: str, target_chars: int, on_progress=None) -> tuple[str, dict]:
+async def _digest_large_text(text: str, target_chars: int, on_progress=None, model: str = "") -> tuple[str, dict]:
     """Map-reduce a long chat/plan prompt into a bounded factual brief."""
-    chunks = _split_text(text, DIGEST_CHUNK_CHARS, DIGEST_OVERLAP_CHARS)
+    chunk_chars = context_policy.digest_chunk_size(_effective_num_ctx(model)) if model else DIGEST_CHUNK_CHARS
+    chunks = _split_text(text, chunk_chars, DIGEST_OVERLAP_CHARS)
     total_parts = len(chunks)
     omitted_parts = 0
     if total_parts > MAX_DIGEST_CHUNKS:
@@ -3525,10 +4725,14 @@ async def _digest_large_text(text: str, target_chars: int, on_progress=None) -> 
                 on_progress(f"Reading section {index}/{len(chunks)}")
             except Exception:
                 pass
+        carry = context_policy.carry_forward(notes)
+        user_text = f"[Section {index}]\n{chunk}"
+        if carry:
+            user_text += "\n\n[Prior section facts carry-over]\n" + carry
         note = await _small_model_text(
             "Extract only concrete facts, requirements, names, paths, commands, numbers, and "
             "open questions from this section. Do not answer the user. Keep it under 120 words.",
-            f"[Section {index}]\n{chunk}",
+            user_text,
             max_tokens=180,
         )
         notes.append(f"- Section {index}: {note.strip()}")
@@ -3547,6 +4751,8 @@ async def _digest_large_text(text: str, target_chars: int, on_progress=None) -> 
         "parts": len(chunks),
         "total_parts": total_parts,
         "omitted_parts": omitted_parts,
+        "chunk_chars": chunk_chars,
+        "carry_forward": True,
     }
 
 
@@ -3558,6 +4764,7 @@ async def _prepare_oversized_prompt(
     max_chars: int,
     allow_file: bool,
     on_progress=None,
+    model: str = "",
 ) -> tuple[str, dict]:
     """Fit a prompt to the model budget without silently losing the original."""
     text = str(prompt or "")
@@ -3576,7 +4783,7 @@ async def _prepare_oversized_prompt(
         meta["mode"] = "file"
         return wrapper, meta
     try:
-        digest, digest_meta = await _digest_large_text(text, max_chars, on_progress)
+        digest, digest_meta = await _digest_large_text(text, max_chars, on_progress, model=model)
         meta.update(digest_meta)
     except Exception as exc:
         logger.warning("Could not digest oversized prompt for %s: %s", request_id, str(exc)[:300])
@@ -3940,6 +5147,11 @@ def api_stats():
 
 @app.middleware("http")
 async def require_bridge_token(request: Request, call_next):
+    """Require X-Bridge-Token on /api/* and /v1/*, including /api/command and chat APIs.
+
+    /api/health stays open for portal health probes; /api/db/integrity is an
+    integrity probe. Enforcement is off when BRIDGE_API_TOKEN is empty.
+    """
     if BRIDGE_API_TOKEN and request.url.path.startswith(("/api/", "/v1/")) \
             and request.url.path not in {"/api/health", "/api/db/integrity"}:
         supplied = request.headers.get("X-Bridge-Token", "")
@@ -4073,6 +5285,103 @@ async def update_check():
     }
 
 
+@app.get("/")
+def api_root():
+    """Lightweight root probe endpoint so health/browser checks do not log 404s."""
+    return {"service": "agent-bridge", "status": "ok", "health": "/api/health"}
+
+
+PAIR_PORTAL_URL = os.getenv("PAIR_PORTAL_URL", "").strip().rstrip("/")
+
+
+def _pair_urls(request: Request) -> tuple[str, str]:
+    bridge = str(request.base_url).rstrip("/")
+    if not pairing.is_allowed_pair_url(bridge):
+        bridge = "http://127.0.0.1:8081"
+    portal = PAIR_PORTAL_URL or bridge.replace(":8081", ":8888")
+    if not pairing.is_allowed_pair_url(portal):
+        portal = bridge.replace(":8081", ":8888")
+    return bridge, portal
+
+
+def _pair_qr_svg(payload: dict) -> str:
+    if _qrcode is None:
+        return ""
+    qr = _qrcode.QRCode(box_size=8, border=3, error_correction=_qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(json.dumps(payload, separators=(",", ":")))
+    qr.make(fit=True)
+    buf = _qr_io.BytesIO()
+    qr.make_image(image_factory=_QrSvgImage).save(buf)
+    return buf.getvalue().decode("utf-8")
+
+
+@app.get("/api/pair/qr")
+def api_pair_qr(request: Request):
+    """Issue a short-lived, secret-free pairing QR for MYlocalAI."""
+    bridge, portal = _pair_urls(request)
+    code = pairing.create_pair_code()
+    payload = pairing.build_pair_payload(bridge, portal, code)
+    return {
+        "code": code,
+        "bridge": bridge,
+        "portal": portal,
+        "pair_payload": json.dumps(payload, separators=(",", ":")),
+        "svg": _pair_qr_svg(payload),
+        "expires_in": pairing.PAIR_TTL_SECONDS,
+    }
+
+
+@app.post("/api/pair/verify")
+def api_pair_verify(req: dict, request: Request):
+    """Redeem a one-time pairing code and return the endpoints to save."""
+    code = str((req or {}).get("code") or "")
+    ok, msg = pairing.verify_pair_code(code, request.client.host if request.client else "")
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    bridge, portal = _pair_urls(request)
+    return {"ok": True, "bridge": bridge, "portal": portal,
+            "pure_chat": bridge.replace(":8081", ":11434")}
+
+
+@app.get("/pair", response_class=HTMLResponse)
+def pair_page(request: Request):
+    """Human-friendly pairing page hosted by the bridge itself."""
+    data = api_pair_qr(request)
+    return """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0F172A">
+<title>Pair MYlocalAI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='32' height='32' fill='none' role='img' aria-label='MY local AI favicon'%3E%3Crect width='32' height='32' rx='7' fill='%230F172A'/%3E%3Cg transform='translate(3.5 3.5) scale(.390625)' stroke='%2322C55E' fill='none'%3E%3Crect x='6' y='6' width='52' height='52' rx='15' stroke-width='6'/%3E%3Cpath d='M24 21h-3a11 11 0 0 0 0 22h3' stroke-width='6' stroke-linecap='round'/%3E%3Cpath d='M40 21h3a11 11 0 0 1 0 22h-3' stroke-width='6' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2322C55E' stroke='none'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+:root{color-scheme:dark;--color-background:#0F172A;--color-surface:#1B2336;--color-surface-2:#272F42;--color-border:#475569;--color-border-strong:#64748B;--color-border-ui:#7A8CA6;--color-foreground:#F8FAFC;--color-muted-foreground:#CBD5E1;--color-accent:#22C55E;--color-accent-text:#4ADE80;--font-body:"Plus Jakarta Sans","Segoe UI",system-ui,sans-serif;--font-mono:"JetBrains Mono",Consolas,monospace;--radius-card:12px;--target-web-min:44px}
+*{box-sizing:border-box}
+body{background:var(--color-background);color:var(--color-foreground);font:16px/1.5 var(--font-body);margin:0;min-height:100dvh;padding:24px;display:flex;justify-content:center}
+main{max-width:420px;width:100%;background:var(--color-surface);border:1px solid var(--color-border-ui);border-radius:var(--radius-card);padding:24px}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+.mark{width:44px;height:44px;flex:none;color:var(--color-accent)}
+h1{font-size:22px;line-height:1.2;margin:0;min-width:0;overflow-wrap:anywhere}
+p{margin:.75rem 0}
+code{display:inline-block;direction:ltr;unicode-bidi:isolate;font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:1.1rem;letter-spacing:.15em;color:var(--color-accent-text);background:var(--color-surface-2);border:1px solid var(--color-border-ui);border-radius:8px;padding:8px 12px;min-height:var(--target-web-min)}
+.qr{background:#FFFFFF;border-radius:var(--radius-card);padding:12px;margin:16px 0}.qr svg{width:100%;height:auto;display:block}
+.small{color:var(--color-muted-foreground);font-size:13px}
+ul.small{padding-inline-start:20px;margin-block:12px 0}li{margin:.4rem 0;overflow-wrap:anywhere}
+:focus-visible{outline:3px solid var(--color-accent-text);outline-offset:2px}
+:lang(he){font-family:"Noto Sans Hebrew","Segoe UI",Arial,sans-serif}
+:lang(ar){font-family:"Noto Sans Arabic","Segoe UI",Tahoma,sans-serif}
+@media (max-width:420px){body{padding:12px}main{padding:16px}h1{font-size:20px}}
+@media (max-width:240px){body{padding:8px}main{padding:12px}.head{flex-wrap:wrap;gap:8px}h1{font-size:18px}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important}}
+</style>
+<main><div class="head"><svg class="mark" viewBox="0 0 64 64" width="44" height="44" fill="none" aria-hidden="true"><rect x="6" y="6" width="52" height="52" rx="15" stroke="currentColor" stroke-width="4.5"/><path d="M24 21h-3a11 11 0 0 0 0 22h3" stroke="currentColor" stroke-width="4.5" stroke-linecap="round"/><path d="M40 21h3a11 11 0 0 1 0 22h-3" stroke="currentColor" stroke-width="4.5" stroke-linecap="round"/><circle cx="32" cy="32" r="5.5" fill="currentColor"/></svg><h1>Pair MYlocalAI</h1></div>
+<p>Scan this QR in <b>MYlocalAI → Settings → Scan pairing QR</b>, or enter the code manually.</p>
+<div class="qr">__SVG__</div>
+<p>One-time code: <code dir="ltr">__CODE__</code></p>
+<p class="small">Valid 5 minutes. Contains only endpoint URLs and this code — no passwords or tokens.</p>
+<ul class="small"><li>Bridge: __BRIDGE__</li><li>Command Center: __PORTAL__</li></ul>
+</main></html>""".replace("__SVG__", data["svg"].replace("<svg ", '<svg role="img" aria-label="Pairing QR code" ', 1)).replace("__CODE__", data["code"]) \
+        .replace("__BRIDGE__", data["bridge"]).replace("__PORTAL__", data["portal"])
+
+
 @app.get("/api/health")
 def api_health():
     """Return lightweight bridge liveness, uptime, job counts, and configured capacity."""
@@ -4081,6 +5390,8 @@ def api_health():
         task_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM software_tasks GROUP BY status")}
         chat_counts = {row[0]: row[1] for row in conn.execute("SELECT status, COUNT(*) FROM chat_requests GROUP BY status")}
         stale_tasks = conn.execute("SELECT COUNT(*) FROM software_tasks WHERE status='running' AND heartbeat_at!='' AND julianday(heartbeat_at) < julianday('now','-5 minutes')").fetchone()[0]
+    chat_counts.setdefault("running", 0)
+    chat_counts.setdefault("queued", 0)
     return {
         "status": "ok",
         "uptime_seconds": round(time.monotonic() - SERVER_STARTED_MONOTONIC, 1),
@@ -4101,6 +5412,7 @@ def api_health():
         "memory": _host_memory_status(),
         "system": _host_resource_status(),
         "resources": {**_host_memory_status(), **_host_resource_status()},
+        "hermes": _hermes_agent_status(),
         "cleanup_policy": {"capture_retention_hours": CAPTURE_RETENTION_HOURS, "capture_max_files": CAPTURE_MAX_FILES, "terminal_job_history_days": JOB_HISTORY_DAYS},
     }
 
@@ -4409,6 +5721,214 @@ def reset_session_endpoint(session_id: str):
     clear_session_history(session_id)
     return {"session_id": session_id, "status": "cleared"}
 
+
+@app.post("/api/conversations/clear")
+def clear_all_conversations(confirm: bool = False, include_active: bool = False, dry_run: bool = False):
+    """Clear past server-side conversation history. Requires confirm=true unless dry_run=true."""
+    if not confirm and not dry_run:
+        raise HTTPException(status_code=409, detail="Set confirm=true to clear all past server-side conversations (or dry_run=true to preview counts).")
+    with _db() as conn:
+        active = conn.execute(
+            "SELECT COUNT(*) FROM chat_requests WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+        if active and not include_active and not dry_run:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{active} chat request(s) are still queued/running. Stop them first, or pass include_active=true.",
+            )
+        # Conversation/session history (past chats).
+        msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        session_state_count = conn.execute("SELECT COUNT(*) FROM session_state").fetchone()[0]
+        session_turns_count = conn.execute("SELECT COUNT(*) FROM session_turns").fetchone()[0]
+        session_turns_archive_count = conn.execute("SELECT COUNT(*) FROM session_turns_archive").fetchone()[0]
+        session_summaries_count = conn.execute("SELECT COUNT(*) FROM session_summaries").fetchone()[0]
+        # Request/event history: keep active queued/running rows unless explicitly included.
+        if include_active:
+            req_count = conn.execute("SELECT COUNT(*) FROM chat_requests").fetchone()[0]
+            evt_count = conn.execute("SELECT COUNT(*) FROM chat_request_events").fetchone()[0]
+        else:
+            req_count = conn.execute(
+                "SELECT COUNT(*) FROM chat_requests WHERE status NOT IN ('queued','running')"
+            ).fetchone()[0]
+            evt_count = conn.execute(
+                "SELECT COUNT(*) FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests WHERE status NOT IN ('queued','running'))"
+            ).fetchone()[0]
+        result = {
+            "cleared": False if dry_run else True,
+            "dry_run": dry_run,
+            "messages_deleted": int(msg_count),
+            "session_state_deleted": int(session_state_count),
+            "session_turns_deleted": int(session_turns_count),
+            "session_turns_archive_deleted": int(session_turns_archive_count),
+            "session_summaries_deleted": int(session_summaries_count),
+            "chat_requests_deleted": int(req_count),
+            "chat_request_events_deleted": int(evt_count),
+            "active_requests_preserved": 0 if include_active else int(active),
+        }
+        if dry_run:
+            return result
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM session_state")
+        conn.execute("DELETE FROM session_turns")
+        conn.execute("DELETE FROM session_turns_archive")
+        conn.execute("DELETE FROM session_summaries")
+        if include_active:
+            conn.execute("DELETE FROM chat_request_events")
+            conn.execute("DELETE FROM chat_requests")
+        else:
+            conn.execute(
+                "DELETE FROM chat_request_events WHERE request_id IN (SELECT request_id FROM chat_requests WHERE status NOT IN ('queued','running'))"
+            )
+            conn.execute("DELETE FROM chat_requests WHERE status NOT IN ('queued','running')")
+        conn.commit()
+    return result
+
+
+_YOLO_SESSION = None
+_YOLO_NAMES = ["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"]
+YOLO_MODEL_PATH = os.environ.get("YOLO_MODEL_PATH", "/home/snow/.local/share/models/yolov8n.onnx")
+
+
+def _get_yolo_session():
+    global _YOLO_SESSION
+    if _YOLO_SESSION is not None:
+        return _YOLO_SESSION
+    if not os.path.exists(YOLO_MODEL_PATH):
+        raise HTTPException(status_code=503, detail=f"YOLO model not found at {YOLO_MODEL_PATH}. Download a YOLOv8n ONNX model to enable detection.")
+    try:
+        import onnxruntime as ort
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"onnxruntime unavailable: {exc}")
+    _YOLO_SESSION = ort.InferenceSession(YOLO_MODEL_PATH, providers=["CPUExecutionProvider"])
+    return _YOLO_SESSION
+
+
+class VisionDetectReq(BaseModel):
+    image: Optional[str] = None
+    images: Optional[List[str]] = Field(default=None, max_length=4)
+    confidence: float = 0.35
+    max_detections: int = 20
+
+
+@app.post("/api/vision/detect")
+def vision_detect(req: VisionDetectReq):
+    """Run lightweight YOLO object detection on base64 image(s). Optional/local evidence; no external calls."""
+    import base64 as _b64
+    import io as _io
+    imgs = []
+    if req.image:
+        imgs.append(req.image)
+    if req.images:
+        imgs.extend([i for i in req.images if isinstance(i, str) and i])
+    if not imgs:
+        raise HTTPException(status_code=400, detail="Provide image or images (base64).")
+    if len(imgs) > 4:
+        raise HTTPException(status_code=400, detail="At most 4 images.")
+    if sum(len(i) for i in imgs) > 16 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
+    sess = _get_yolo_session()
+    inp = sess.get_inputs()[0]
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Image detection dependencies unavailable: {exc}")
+    results = []
+    for idx, b64img in enumerate(imgs[:4]):
+        try:
+            raw = _b64.b64decode(b64img, validate=False)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Image {idx} is not valid base64.")
+        try:
+            im = Image.open(_io.BytesIO(raw)).convert("RGB")
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Image {idx} could not be decoded.")
+        orig_w, orig_h = im.size
+        arr = np.asarray(im.resize((640, 640))).astype(np.float32) / 255.0
+        arr = np.transpose(arr, (2, 0, 1))[None, ...]
+        out = sess.run(None, {inp.name: arr})[0]
+        pred = np.squeeze(out)
+        if pred.ndim == 2 and pred.shape[0] == 84:
+            pred = pred.T
+        boxes = pred[:, :4]
+        scores = pred[:, 4:]
+        cls_ids = np.argmax(scores, axis=1)
+        confs = scores[np.arange(scores.shape[0]), cls_ids]
+        keep = confs >= float(req.confidence)
+        boxes, cls_ids, confs = boxes[keep], cls_ids[keep], confs[keep]
+        dets = []
+        for (cx, cy, w, h), cid, conf in zip(boxes, cls_ids, confs):
+            x1 = max(0.0, float(cx - w / 2)); y1 = max(0.0, float(cy - h / 2))
+            x2 = min(640.0, float(cx + w / 2)); y2 = min(640.0, float(cy + h / 2))
+            dets.append({
+                "label": _YOLO_NAMES[int(cid)] if int(cid) < len(_YOLO_NAMES) else str(int(cid)),
+                "confidence": round(float(conf), 4),
+                "box_xyxy_px": [round(x1 * orig_w / 640, 1), round(y1 * orig_h / 640, 1), round(x2 * orig_w / 640, 1), round(y2 * orig_h / 640, 1)],
+            })
+        dets.sort(key=lambda d: d["confidence"], reverse=True)
+        final = []
+        def _iou(a, b):
+            ax1, ay1, ax2, ay2 = a; bx1, by1, bx2, by2 = b
+            inter = max(0, min(ax2, bx2) - max(ax1, bx1)) * max(0, min(ay2, by2) - max(ay1, by1))
+            aa = max(0, ax2 - ax1) * max(0, ay2 - ay1); bb = max(0, bx2 - bx1) * max(0, by2 - by1)
+            return inter / (aa + bb - inter + 1e-9)
+        for d in dets:
+            if all(_iou(d["box_xyxy_px"], f["box_xyxy_px"]) < 0.45 for f in final):
+                final.append(d)
+            if len(final) >= max(1, min(int(req.max_detections), 100)):
+                break
+        results.append({"image_index": idx, "width": orig_w, "height": orig_h, "detections": final, "count": len(final)})
+    return {"model": os.path.basename(YOLO_MODEL_PATH), "results": results}
+
+
+def _yolo_evidence_text(images: list, max_images: int = 2) -> str:
+    if not images or not os.path.exists(YOLO_MODEL_PATH):
+        return ""
+    try:
+        req = VisionDetectReq(images=[i for i in images if isinstance(i, str) and i][:max_images], confidence=0.35, max_detections=12)
+        res = vision_detect(req)
+        lines = []
+        for r in res.get("results", []):
+            dets = r.get("detections", [])
+            if not dets:
+                lines.append(f"image {r.get('image_index')}: no confident COCO objects detected")
+            else:
+                items = ", ".join(f"{d['label']} {d['confidence']:.2f}" for d in dets[:12])
+                lines.append(f"image {r.get('image_index')}: {items}")
+        if not lines:
+            return ""
+        return "Local YOLOv8n detection evidence (optional, may miss objects; use image understanding too): " + " | ".join(lines)
+    except Exception as exc:
+        logger.warning("YOLO evidence skipped: %s", exc)
+        return ""
+
+
+def detect_objects_tool(args: dict) -> dict:
+    path = str(args.get("path") or "").strip()
+    url = str(args.get("url") or "").strip()
+    confidence = float(args.get("confidence", 0.35) or 0.35)
+    max_detections = int(args.get("max_detections", 20) or 20)
+    if not path and not url:
+        return {"error": "Provide 'path' (local image file) or 'url' (image URL)."}
+    try:
+        if path:
+            p = expand_path(path)
+            if not os.path.exists(p) or not os.path.isfile(p):
+                return {"error": f"Image file not found: {p}"}
+            with open(p, "rb") as f:
+                raw = f.read()
+        else:
+            r = requests.get(url, timeout=15, headers=HEADERS, stream=True)
+            r.raise_for_status()
+            raw = r.content[:10 * 1024 * 1024]
+        import base64 as _b64
+        b64 = _b64.b64encode(raw).decode("ascii")
+        return vision_detect(VisionDetectReq(image=b64, confidence=confidence, max_detections=max_detections))
+    except HTTPException as exc:
+        return {"error": exc.detail}
+    except Exception as exc:
+        return {"error": f"detect_objects failed: {exc}"}
+
 @app.get("/api/logs")
 def get_server_logs(lines: int = Query(50, ge=1, le=500)):
     try:
@@ -4418,9 +5938,475 @@ def get_server_logs(lines: int = Query(50, ge=1, le=500)):
     except Exception as e:
         return {"logs": f"Error reading logs: {str(e)}"}
 
+class PaperJobReq(BaseModel):
+    session_id: str = "default_session"
+    prompt: str = Field(min_length=20, max_length=400000)
+    model: str = "qwen3.5:4b"
+    title: str = Field(default="", max_length=200)
+
+
+def _split_paper_sections(prompt: str) -> list:
+    """Split a long document request into small, independently answerable sections."""
+    lines = str(prompt or "").splitlines()
+    heading_re = re.compile(
+        r"^\s*(?:(\d{1,2})\.\s+([A-Z][A-Za-z0-9 /&'\-]{2,80})|#{1,3}\s+([^\n]{2,80}))\s*$")
+    sections: list = []
+    current = None
+    for line in lines:
+        match = heading_re.match(line)
+        if match:
+            if current is not None:
+                sections.append(current)
+            title = str(match.group(2) or match.group(3) or "").strip()
+            current = {"title": title[:120], "instructions": []}
+        elif current is not None:
+            current["instructions"].append(line)
+    if current is not None:
+        sections.append(current)
+    if not sections:
+        buffer = ""
+        for paragraph in re.split(r"\n\s*\n", str(prompt or "")):
+            if len(buffer) + len(paragraph) > 900 and buffer.strip():
+                sections.append({"title": f"Part {len(sections) + 1}", "instructions": [buffer]})
+                buffer = ""
+            buffer += (paragraph or "") + "\n\n"
+        if buffer.strip():
+            sections.append({"title": f"Part {len(sections) + 1}", "instructions": [buffer]})
+    result = []
+    for section in sections:
+        text = "\n".join(str(line) for line in section["instructions"]).strip()
+        title = str(section.get("title") or "").strip()
+        if not text and len(title) < 3:
+            continue
+        result.append({"title": title[:120] or "Section", "instructions": text[:6000]})
+    return result[:60]
+
+
+_PAPER_NUMBER_PREFIX = re.compile(r"^\d+(?:\.\d+)*\.?\s*")
+_PAPER_OUTLINE_ECHO = re.compile(r"(?i)^\s*(?:document\s+)?outline\s*:")
+
+
+def _paper_heading_key(line: str) -> str:
+    """Normalized identity of a Markdown heading line ('' when not a heading)."""
+    match = re.match(r"^\s{0,3}#{1,6}\s*(.+?)\s*#*\s*$", str(line or ""))
+    if not match:
+        return ""
+    text = _PAPER_NUMBER_PREFIX.sub("", match.group(1)).strip(" .:-")
+    return text.lower()
+
+
+def _clean_paper_section_text(title: str, text: str) -> str:
+    """Strip echoed headings/outline from a chunk answer; keep real structure."""
+    title_key = _PAPER_NUMBER_PREFIX.sub("", str(title or "")).strip(" .:-").lower()
+    kept = []
+    in_leading_block = True
+    for line in str(text or "").splitlines():
+        if in_leading_block:
+            heading_key = _paper_heading_key(line)
+            if heading_key and (heading_key == title_key or title_key in heading_key):
+                continue
+            if _PAPER_OUTLINE_ECHO.match(line):
+                continue
+            if not line.strip():
+                continue
+            in_leading_block = False
+        if _PAPER_OUTLINE_ECHO.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _paper_eta(section_seconds: list, remaining: int) -> Optional[int]:
+    """Rough seconds left, from the average time of finished sections."""
+    if remaining <= 0 or not section_seconds:
+        return None
+    average = sum(section_seconds) / len(section_seconds)
+    return int(round(average * remaining))
+
+
+def _paper_mem_available() -> Optional[int]:
+    try:
+        with open(MEMINFO_FILE, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _paper_memory_low() -> bool:
+    available = _paper_mem_available()
+    return available is not None and available < PAPER_MIN_FREE_BYTES
+
+
+def _paper_artifact_path(job_id: str, title: str) -> Path:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(title or "")).strip("-").lower()[:40] or "long-answer"
+    return Path(PAPER_ARTIFACT_DIR) / f"paper-{slug}-{job_id[:8]}.md"
+
+
+def _write_paper_artifact(job_id: str, title: str, answer: str) -> Optional[str]:
+    try:
+        path = _paper_artifact_path(job_id, title)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(answer, encoding="utf-8")
+        return str(path)
+    except OSError as exc:
+        logger.warning("Could not save paper artifact for %s: %s", job_id, exc)
+        return None
+
+
+def _paper_event(job_id: str, event_type: str, message: str, data: Optional[dict] = None):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO paper_job_events(job_id,event_type,message,data_json,created_at) VALUES(?,?,?,?,?)",
+            (job_id, event_type[:80], _redact_task_text(message)[:2000],
+             json.dumps(data or {}, ensure_ascii=False, default=str)[:12000],
+             datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    logger.info("Paper job %s | %s | %s", job_id, event_type, message[:240])
+
+
+def _paper_public(job_id: str) -> Optional[dict]:
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result.pop("idempotency_key", None)
+    try:
+        sections = json.loads(result.get("sections_json") or "[]")
+    except (TypeError, ValueError):
+        sections = []
+    try:
+        results = json.loads(result.get("results_json") or "[]")
+    except (TypeError, ValueError):
+        results = []
+    result["sections"] = [{"index": index, "title": str(item.get("title") or ""),
+                           "done": index < len(results)}
+                          for index, item in enumerate(sections)]
+    result["section_count"] = len(sections)
+    result["sections_done"] = min(len(results), len(sections))
+    seconds = [float(item.get("seconds") or 0.0) for item in results if item.get("seconds")]
+    result["eta_seconds"] = _paper_eta(seconds, max(0, len(sections) - len(results)))
+    result.pop("sections_json", None)
+    result.pop("results_json", None)
+    try:
+        result["response"] = json.loads(result.pop("response_json")) if result.get("response_json") else None
+    except (TypeError, ValueError):
+        result["response"] = None
+    created = _parse_timestamp(result.get("created_at"))
+    updated = _parse_timestamp(result.get("updated_at"))
+    if created:
+        result["elapsed_seconds"] = round(max(0.0, (updated or created) - created), 1)
+    return result
+
+
+async def _run_paper_job(job_id: str):
+    try:
+        with _db() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM paper_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not row:
+            return
+        if row["status"] == "cancelled":
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='running',updated_at=? WHERE job_id=? AND status IN ('queued','running')",
+                         (now, job_id))
+            conn.commit()
+        sections = json.loads(row["sections_json"] or "[]")
+        results = json.loads(row["results_json"] or "[]")
+        model = str(row["model"] or "qwen3.5:4b")
+        titles = "\n".join(f"{index + 1}. {item.get('title', '')}" for index, item in enumerate(sections))
+        begun = time.monotonic()
+        _paper_event(job_id, "started", "Long answer started in chunks.",
+                     {"sections": len(sections), "model": model})
+        for index, section in enumerate(sections):
+            if index < len(results):
+                continue
+            if job_id in PAPER_CANCEL_REQUESTS:
+                break
+            title = str(section.get("title") or f"Part {index + 1}")
+            brief = str(section.get("instructions") or "")
+            _paper_event(job_id, "section_started", f"Writing {index + 1}/{len(sections)}: {title}",
+                         {"index": index, "title": title})
+            text = ""
+            section_started = time.monotonic()
+            for pass_number in range(PAPER_MAX_PASSES_PER_SECTION):
+                if job_id in PAPER_CANCEL_REQUESTS:
+                    break
+                # One lane for every Ollama generation on this 8 GB host: wait
+                # while a Hermes agent run holds the model or free memory is low.
+                noted = set()
+                while True:
+                    if job_id in PAPER_CANCEL_REQUESTS:
+                        break
+                    agent_busy = bool(hb.ACTIVE_RUNS)
+                    memory_low = _paper_memory_low()
+                    if not agent_busy and not memory_low:
+                        break
+                    if agent_busy and "agent" not in noted:
+                        _paper_event(job_id, "waiting_for_agent",
+                                     "An agent run is using the model; this section starts when it finishes.",
+                                     {"index": index})
+                        noted.add("agent")
+                    if memory_low and "memory" not in noted:
+                        _paper_event(job_id, "waiting_for_memory",
+                                     "Free memory is low; waiting before starting this section.",
+                                     {"index": index, "min_free_bytes": PAPER_MIN_FREE_BYTES})
+                        noted.add("memory")
+                    await asyncio.sleep(PAPER_MEMORY_POLL_SECONDS)
+                if job_id in PAPER_CANCEL_REQUESTS:
+                    break
+                if pass_number:
+                    user = (
+                        "Continue the same section exactly where you stopped. "
+                        "Write only the continuation in Markdown; do not repeat earlier text.\n\n"
+                        + brief[:1200])
+                else:
+                    user = (
+                        f"Write ONLY the section titled '{title}' of this document, complete and detailed, "
+                        "in Markdown. Start directly with the body: do not repeat the document outline, "
+                        "do not restate or renumber the section heading, no preamble, no closing summary.\n\n"
+                        f"Section brief:\n{brief}")
+                context = f"Document outline:\n{titles}\n\n"
+                if text.strip():
+                    context += "What you wrote so far (continue from here):\n" + text[-700:] + "\n\n"
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content":
+                         "You are a meticulous long-form technical writer. Follow the brief exactly, "
+                         "use tables and numbered lists where useful, and never claim facts you do not have."},
+                        {"role": "user", "content": context + user},
+                    ],
+                    "stream": True,
+                    "think": False,
+                    "options": {
+                        "num_ctx": PAPER_SECTION_NUM_CTX,
+                        "num_predict": PAPER_SECTION_NUM_PREDICT,
+                        "temperature": OLLAMA_TEMPERATURE,
+                    },
+                }
+                emitted = {"chars": 0}
+                def on_token(piece: str):
+                    emitted["chars"] += len(piece)
+                    if emitted["chars"] >= 300 or "\n" in piece:
+                        _paper_event(job_id, "token", piece, {"index": index, "pass": pass_number + 1})
+                        emitted["chars"] = 0
+                async with OLLAMA_INFERENCE_SEMAPHORE:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(PAPER_SECTION_TIMEOUT_SECONDS, connect=10.0)) as client:
+                        message, stats, error = await _post_ollama_stream(client, payload, on_token)
+                if error:
+                    raise RuntimeError(error)
+                piece = str((message or {}).get("content") or "")
+                if not piece.strip():
+                    break
+                text += ("\n" if text and not text.endswith("\n") else "") + piece.strip()
+                # Continue only when Ollama says the answer was cut by the
+                # token limit; a clean stop is a finished section.
+                if str((stats or {}).get("done_reason") or "") != "length":
+                    break
+                if len(text) >= PAPER_SECTION_NUM_PREDICT * 3:
+                    break
+            cleaned = _clean_paper_section_text(title, text)
+            result_row = {"index": index, "title": title, "text": cleaned,
+                          "chars": len(cleaned),
+                          "seconds": round(time.monotonic() - section_started, 1)}
+            results.append(result_row)
+            now = datetime.now(timezone.utc).isoformat()
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE paper_jobs SET results_json=?,current_index=?,updated_at=? WHERE job_id=?",
+                    (json.dumps(results, ensure_ascii=False), index + 1, now, job_id),
+                )
+                conn.commit()
+            _paper_event(job_id, "section_completed",
+                         f"Finished {index + 1}/{len(sections)}: {title} ({result_row['chars']} chars)",
+                         {"index": index, "chars": result_row["chars"]})
+        if job_id in PAPER_CANCEL_REQUESTS:
+            now = datetime.now(timezone.utc).isoformat()
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='cancelled',error=?,updated_at=?,completed_at=? WHERE job_id=?",
+                             ("Cancelled by client.", now, now, job_id))
+                conn.commit()
+            _paper_event(job_id, "cancelled", "Long answer cancelled.")
+            return
+        answer = "\n\n".join(
+            f"## {item.get('title') or 'Section'}\n\n{str(item.get('text') or '').strip()}"
+            for item in results if str(item.get("text") or "").strip()
+        )
+        response = {
+            "job_id": job_id,
+            "answer": answer,
+            "sections": [{"index": item.get("index"), "title": item.get("title"),
+                          "chars": item.get("chars")} for item in results],
+            "elapsed_seconds": round(time.monotonic() - begun, 1),
+            "model": model,
+        }
+        artifact_path = _write_paper_artifact(job_id, str(row["title"] or ""), answer)
+        if artifact_path:
+            response["artifact_path"] = artifact_path
+        session_id = str(row["session_id"] or "").strip()
+        if session_id and answer:
+            orig_prompt = str(row["original_prompt"] or "")
+            save_message_to_db(session_id, "user", _clip_history_message(orig_prompt, HISTORY_USER_MESSAGE_CAP))
+            saved_note = f"\n\nSaved on the PC: {artifact_path}" if artifact_path else ""
+            assistant_hist = _clip_history_message(
+                answer, max(400, HISTORY_ASSISTANT_MESSAGE_CAP - len(saved_note))
+            ) + saved_note
+            save_message_to_db(session_id, "assistant", assistant_hist)
+            _update_session_state(
+                session_id,
+                orig_prompt,
+                {
+                    "assistant_text": (f"Saved on the PC: {artifact_path}\n" if artifact_path else "") + answer[:400],
+                    "execution_status": "not_needed",
+                    "tool_results": [],
+                },
+                request_id=job_id,
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE paper_jobs SET status='completed',response_json=?,updated_at=?,completed_at=? WHERE job_id=?",
+                (json.dumps(response, ensure_ascii=False), now, now, job_id),
+            )
+            conn.commit()
+        _paper_event(job_id, "completed", "Long answer completed.",
+                     {"sections": len(results), "chars": len(answer)})
+    except asyncio.CancelledError:
+        now = datetime.now(timezone.utc).isoformat()
+        if job_id in PAPER_CANCEL_REQUESTS:
+            # A user cancel also cancels the runner task; that is not a restart.
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='cancelled',error=?,updated_at=?,completed_at=? "
+                             "WHERE job_id=? AND status IN ('queued','running')",
+                             ("Cancelled by client.", now, now, job_id))
+                conn.commit()
+            _paper_event(job_id, "cancelled", "Long answer cancelled.")
+        else:
+            with _db() as conn:
+                conn.execute("UPDATE paper_jobs SET status='interrupted',error=?,updated_at=? WHERE job_id=? AND status='running'",
+                             ("Bridge stopped while writing; finished sections are saved and will resume.", now, job_id))
+                conn.commit()
+            _paper_event(job_id, "interrupted", "Bridge stopped; finished chunks are saved.")
+        raise
+    except Exception as exc:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='failed',error=?,updated_at=?,completed_at=? WHERE job_id=?",
+                         (str(exc)[:2000], now, now, job_id))
+            conn.commit()
+        _paper_event(job_id, "failed", str(exc))
+        logger.exception("Paper job %s failed", job_id)
+    finally:
+        PAPER_JOB_RUNNERS.pop(job_id, None)
+        PAPER_CANCEL_REQUESTS.discard(job_id)
+
+
+@app.post("/api/paper/jobs", status_code=202)
+async def create_paper_job(req: PaperJobReq,
+                           idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    """Split a large prompt into small chunks and answer them one at a time, durably."""
+    if idempotency_key and (len(idempotency_key) > 160 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key)):
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header.")
+    sections = _split_paper_sections(req.prompt)
+    if not sections:
+        raise HTTPException(status_code=400, detail="Could not split this prompt into sections.")
+    fingerprint = hashlib.sha256(json.dumps(req.model_dump(), sort_keys=True).encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc).isoformat()
+    job_id = str(uuid.uuid4())
+    try:
+        with _db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if idempotency_key:
+                existing = conn.execute("SELECT job_id,payload_hash FROM paper_jobs WHERE idempotency_key=?",
+                                        (idempotency_key,)).fetchone()
+                if existing:
+                    if existing[1] != fingerprint:
+                        conn.rollback()
+                        raise HTTPException(status_code=409, detail="Idempotency-Key reused for a different prompt.")
+                    job_id = existing[0]
+                    conn.commit()
+                    row = _paper_public(job_id)
+                    return {"job_id": job_id, "status": row["status"], "reused": True,
+                            "status_url": f"/api/paper/jobs/{job_id}",
+                            "events_url": f"/api/paper/jobs/{job_id}/events"}
+            conn.execute(
+                "INSERT INTO paper_jobs(job_id,idempotency_key,payload_hash,session_id,title,original_prompt,sections_json,model,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,'queued',?,?)",
+                (job_id, idempotency_key or f"paper-{job_id}", fingerprint, req.session_id, req.title[:200],
+                 req.prompt, json.dumps(sections, ensure_ascii=False), req.model, now, now),
+            )
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(status_code=503, detail=f"Request storage is busy: {exc}") from exc
+    _paper_event(job_id, "accepted", "Long prompt accepted and split into chunks.",
+                 {"sections": len(sections)})
+    PAPER_JOB_RUNNERS[job_id] = asyncio.create_task(_run_paper_job(job_id))
+    return {"job_id": job_id, "status": "queued", "reused": False,
+            "sections": len(sections), "status_url": f"/api/paper/jobs/{job_id}",
+            "events_url": f"/api/paper/jobs/{job_id}/events"}
+
+
+@app.get("/api/paper/jobs/{job_id}")
+def get_paper_job(job_id: str):
+    row = _paper_public(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    return row
+
+
+@app.get("/api/paper/jobs/{job_id}/events")
+def get_paper_job_events(job_id: str, after_id: int = Query(0, ge=0),
+                         limit: int = Query(100, ge=1, le=500)):
+    if not _paper_public(job_id):
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM paper_job_events WHERE job_id=? AND event_id>? ORDER BY event_id LIMIT ?",
+            (job_id, after_id, limit),
+        ).fetchall()
+    events = [dict(row) for row in rows]
+    for item in events:
+        item["data"] = json.loads(item.pop("data_json") or "{}")
+    return {"job_id": job_id, "events": events,
+            "next_after_id": events[-1]["event_id"] if events else after_id}
+
+
+@app.delete("/api/paper/jobs/{job_id}")
+async def cancel_paper_job(job_id: str):
+    row = _paper_public(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Paper job not found.")
+    if row["status"] in {"completed", "cancelled", "failed", "interrupted"}:
+        return {"job_id": job_id, "status": row["status"], "cancelled": False}
+    PAPER_CANCEL_REQUESTS.add(job_id)
+    runner = PAPER_JOB_RUNNERS.get(job_id)
+    if runner and not runner.done():
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    else:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute("UPDATE paper_jobs SET status='cancelled',error='Cancelled by client.',updated_at=?,completed_at=? WHERE job_id=? AND status IN ('queued','running')",
+                         (now, now, job_id))
+            conn.commit()
+        _paper_event(job_id, "cancelled", "Long answer cancelled.")
+    return {"job_id": job_id, "status": "cancelled", "cancelled": True}
+
+
 class ChatReq(BaseModel):
     session_id: str = "default_session"
     model: str = "qwen3.5:4b"
+    # "ollama" (default) or "hermes". Hermes only serves job_kind="chat".
+    backend: str = Field(default="ollama", max_length=32)
     # "plan" runs the planning pipeline inside a durable job; "chat" is normal.
     job_kind: str = "chat"
     # Direct mode keeps work inline in the conversation; full is opt-in delegation.
@@ -4432,6 +6418,9 @@ class ChatReq(BaseModel):
     allowed_tools: Optional[List[str]] = Field(default=None, max_length=64)
     plan_approved: bool = False
     language: str = ""
+    # None = auto (on for reasoning-capable models), False = disable, True = request,
+    # or a reasoning effort level: "low" / "medium" / "high".
+    think: Optional[bool | str] = None
 
 
 class PureChatReq(BaseModel):
@@ -4441,6 +6430,8 @@ class PureChatReq(BaseModel):
     system_prompt: str = Field(default="", max_length=100_000)
     messages: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
     prompt: Optional[str] = Field(default=None, max_length=1_000_000)
+    images: Optional[List[str]] = Field(default=None, max_length=10)
+    think: Optional[bool | str] = None
 
 
 class AgentNoteReq(BaseModel):
@@ -4478,33 +6469,101 @@ def add_agent_note(req: AgentNoteReq):
     return {"status": "stored", "note_id": note_id, "source": source, "category": category}
 
 
+def _is_read_only_action_request(prompt: str) -> bool:
+    text = prompt.strip().lower()
+    if re.search(r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrade|replace|add|append|prepend|set|put|generate|produce|rename|overwrite|configure|install|uninstall|delete|remove|move|copy|save|write|download|upload|launch|execute|run)\b", text):
+        return False
+    return bool(re.search(r"\b(read|open|show|cat|list|find|search|grep|tail|head|inspect|check|verify|monitor|probe|scan|get|fetch)\b", text))
+
+
+def _is_vague_action_prompt(prompt: str) -> bool:
+    """True for improvement requests with no concrete target (ask a question instead of reading for minutes)."""
+    text = (prompt or "").strip().lower()
+    if not text or len(text) > 240:
+        return False
+    if not re.search(
+        r"\b(?:better|improve|improved|improvements|clean(?:up)?|optimize|faster|properly|polish|nicer)\b",
+        text,
+    ):
+        return False
+    if not re.search(r"\b(?:update|change|edit|modify|improve|fix|configure|adjust|make)\b", text):
+        return False
+    # Any concrete path, filename, URL, tool name or referential pronoun makes it actionable.
+    if re.search(
+        r"/[a-zA-Z0-9_.-]+|[a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,8}\b|https?://"
+        r"|\b(?:run_command|write_file|read_file|list_files|start_software_task)\b"
+        r"|\b(?:this|that|them|those)\b|(?:fix|update|change|edit|improve|make)\s+it\b",
+        text,
+    ):
+        return False
+    return True
+
+
 def _requires_pc_action(prompt: str) -> bool:
     text = prompt.strip().lower()
-    if re.match(r"^(start|continue|finish)\s+(building|creating|making|implementing|coding)\b|^(build|create|make|finish)\s+it\b|^go ahead\b|^do it\b", text):
+    if _is_vague_action_prompt(text):
+        return False
+    # Explicit prose-only instructions must never enter the mutation-recovery loop.
+    if re.search(r"\b(?:no\s+tools?\s+(?:needed|required|please)?|without\s+(?:using\s+)?tools?|do\s+not\s+(?:use|run|call)\s+(?:any\s+)?tools?)\b", text):
+        return False
+    if re.match(
+        r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working|doing|executing|running)\b"
+        r"|^(build|create|make|finish|do|execute|run|implement)\s+(it|this|that)\b"
+        r"|^start\s+(it|this|now)\b|^go ahead\b"
+        r"|^(follow|execute|run|do)\s+(the\s+)?(file|instructions|steps|plan|script)\b",
+        text,
+    ):
         return True
+    # Explicit tool names or shell/network actions mean the user expects tool use.
+    if re.search(r"\b(run_command|write_file|read_file|list_files|transfer_file|web_search|fetch_url|manage_service|start_software_task|desktop_control|get_system_status|network_diagnostics)\b", text):
+        return True
+    if re.search(r"\b(curl|wget|bash|sh|python3?|node|npm|pip|git|docker|systemctl|journalctl|grep|sed|awk)\b", text):
+        return True
+    if re.search(r"https?://", text) and re.search(r"\b(check|test|probe|fetch|call|hit|get|post|curl|open|read|verify|monitor)\b", text):
+        return True
+    # Deterministic live-status queries (e.g. "show recent server logs") are
+    # answered by grounded host tools, not model-driven PC action turns. Keep
+    # mixed prompts that ask for mutations classified as actions.
+    if _is_live_system_status_request(text) and not re.search(
+        r"\b(fix|create|build|write|edit|modify|change|update|delete|remove|install|restart|save|generate)\b",
+        text,
+    ):
+        return False
     if re.match(r"^(how|what|why|when|where|who|explain|suggest|recommend|plan)\b", text):
         return False
     if re.match(r"^(write|make)\s+(me\s+)?a\s+plan\b", text):
         return False
+    # Security scan/audit requests with a concrete target should use tools (curl/fetch) and produce evidence.
+    if re.search(r"\b(scan|audit|pentest|pen test|check|test)\b", text) and re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b", text) and re.search(r"\b(xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|vulnerabilit(?:y|ies)|security|bug(?:s)?|exploit|headers?|ports?)\b", text):
+        return True
     action = re.search(
         r"\b(make|create|build|implement|fix|edit|modify|change|update|upgrades?|replace|add|append|"
         r"prepend|set|put|generate|produce|rename|overwrite|configure|include|improve|enhance|refactor|"
         r"wire|integrate|design|style|install|uninstall|delete|remove|launch|execute|run|download|"
-        r"upload|move|copy|save|write)\b", text)
+        r"upload|move|copy|save|write|read|open|show|cat|list|find|search|grep|tail|head|"
+        r"test|check|verify|inspect|monitor|probe|scan)\b", text)
     if not action:
         return False
     target = re.search(
         r"\b(files?|folders?|director(?:y|ies)|websites?|web\s*sites?|sites?|apps?|applications?|"
         r"projects?|code|scripts?|software|desktop|computer|ubuntu|services?|packages?|system|pages?|"
         r"buttons?|logins?|forms?|json|css|html|javascript|styles?|themes?|menus?|nav|routes?|routing|"
-        r"ui|layout|api|backend|database|readme|docs?|documentation|markdown)\b|/[a-zA-Z0-9_.-]+|\b[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,6}\b",
+        r"ui|layout|api|backend|database|readme|docs?|documentation|markdown|commands?|curl|url|https?|endpoints?|reports?|logs?)\b|/[a-zA-Z0-9_.-]+|\b[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,6}\b",
         text)
-    return bool(target or action.group(0) in {"fix", "install", "uninstall", "delete", "remove", "launch", "execute", "run"})
+    return bool(target or action.group(0) in {"fix", "install", "uninstall", "delete", "remove", "launch", "execute", "run", "test", "check", "verify", "inspect", "monitor", "probe", "scan"})
 
 
 def _is_website_build_request(prompt: str) -> bool:
     """Identify explicit website builds so a weak model cannot silently stop after inspection."""
     text = prompt.strip().lower()
+    # A request to check/audit an existing external site for vulnerabilities is a
+    # read-only security check, not a request to build or edit a website, even when
+    # it contains words like "fix", "update" or "website".
+    if _extract_target_urls(text) and re.search(
+        r"\b(scan|audit|pentest|pen test|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|exploit|exploits|security)\b",
+        text,
+    ):
+        return False
     asks_to_build = re.search(
         r"\b(make|create|build|implement|write|enhance|improve|update|upgrade|redesign|add|fix)\b", text)
     asks_for_site = re.search(r"\b(website|web\s*site|full[- ]stack|web\s*app)\b", text)
@@ -4534,14 +6593,112 @@ def _auto_queue_workspace(prompt: str) -> str:
     return candidates[0] if candidates else os.path.join(desktop, "website")
 
 
+def _writable_dir(path: str) -> bool:
+    try:
+        return bool(path) and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+# Only paths that begin at a real filesystem root are treated as directory
+# candidates. The prompt text also contains prose like "tool/JSON",
+# "coding/debugging" and URL paths such as `/api/tags`; an unanchored
+# "/segment" match turned those into bogus workspaces (a prompt mentioning
+# "mixed-script/RTL" produced a workspace literally named /RTL).
+_PATH_ROOT_PREFIXES = (
+    "/home/", "/tmp/", "/var/", "/etc/", "/opt/", "/usr/", "/srv/", "/root/",
+    "/mnt/", "/media/", "/workspace/", "/workspaces/", "/data/", "/projects/",
+)
+_PATH_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/~])"
+    r"([A-Za-z]:/[A-Za-z0-9_.\-/~]+|~/[A-Za-z0-9_.\-/~]+|"
+    r"~?/(?:home|tmp|var|etc|opt|usr|srv|root|mnt|media|"
+    r"workspace|workspaces|data|projects)(?:/[A-Za-z0-9_.\-/~]*)?)"
+)
+
+
+def _named_prompt_paths(prompt: str) -> list:
+    """Absolute filesystem directories named in the prompt.
+
+    Prose fragments and URL paths are ignored: a candidate must be anchored at
+    a word boundary and start at a plausible filesystem root.
+    """
+    named = []
+    text = (prompt or "").replace("\\", "/")
+    for match in _PATH_CANDIDATE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        probe = "/" + path[2:] if path.startswith("~/") else path
+        if os.path.splitext(path)[1]:
+            path = os.path.dirname(path)
+            probe = os.path.dirname(probe)
+        if not path or probe.rstrip("/") in _UNMAPPABLE_ROOTS:
+            continue
+        if not probe.startswith(_PATH_ROOT_PREFIXES) and not re.match(r"^[A-Za-z]:/", probe):
+            continue
+        if path.startswith("~/"):
+            path = os.path.join(HOME_DIR, path[2:])
+        if path not in named:
+            named.append(path)
+    return named
+
+
+# Top-level system directories are never remapped into the workspace: a prompt
+# that merely mentions /home or /etc should not turn into a new project folder.
+_UNMAPPABLE_ROOTS = {
+    "/", "/home", "/etc", "/usr", "/var", "/root", "/opt", "/bin", "/sbin",
+    "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/run", "/srv",
+    "/mnt", "/media", "/snap",
+}
+
+
+def _resolve_task_workspace(prompt: str) -> tuple[str, str]:
+    """Choose a writable durable-task workspace and return (workspace, prompt).
+
+    Desktop paths keep their historical behavior. A directory the user names
+    elsewhere is used when the bridge account can write there; a root-owned
+    (unwritable) directory is mapped to a writable folder under
+    DEFAULT_WORKSPACE and the request text is rewritten to match, so a
+    week-long task does not burn its step budget on permission errors.
+    """
+    text = str(prompt or "")
+    desktop_workspace = _auto_queue_workspace(text)
+    desktop = os.path.realpath(os.path.join(HOME_DIR, "Desktop"))
+    if os.path.realpath(desktop_workspace) != os.path.realpath(os.path.join(desktop, "website")):
+        return desktop_workspace, text
+    named = sorted({path for path in _named_prompt_paths(text) if path.rstrip("/") not in _UNMAPPABLE_ROOTS},
+                   key=lambda path: (path.rstrip("/").count("/"), len(path)))
+    for path in named:
+        if _writable_dir(os.path.realpath(path)):
+            return os.path.realpath(path), text
+    for path in named:
+        parent = os.path.dirname(path.rstrip("/"))
+        if parent and _writable_dir(parent) and not os.path.exists(path):
+            try:
+                os.makedirs(path, exist_ok=True)
+            except OSError:
+                continue
+            return os.path.realpath(path), text
+    for path in named:
+        if os.path.isdir(path):
+            base = os.path.join(DEFAULT_WORKSPACE, os.path.basename(path.rstrip("/")) or "project")
+            try:
+                os.makedirs(base, exist_ok=True)
+            except OSError:
+                continue
+            if _writable_dir(base):
+                return os.path.realpath(base), text.replace(path, base)
+    return desktop_workspace, text
+
+
 _REQUESTED_FILE_EXTENSIONS = {
     ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".sh", ".md",
-    ".json", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
+    ".json", ".jsonl", ".txt", ".yml", ".yaml", ".toml", ".sql", ".xml", ".csv",
 }
 # Workspace-relative paths such as opsec/secrets.py or static/app.js. The
 # lookbehind keeps the tail of an absolute path or a URL out of this pass.
 _RELATIVE_FILE_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-/])([A-Za-z_][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.\-]+)+)")
+_BARE_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./\-])([A-Za-z_][A-Za-z0-9_.\-]*\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_./\-])")
 
 
 def _auto_queue_files(prompt: str, workspace: str) -> list:
@@ -4581,6 +6738,13 @@ def _auto_queue_files(prompt: str, workspace: str) -> list:
         native = os.path.join(workspace, *path.split("/")) if base else path
         if native not in files:
             files.append(native)
+    for match in _BARE_FILE_RE.findall(text):
+        path = match.rstrip(".,;:)")
+        if os.path.splitext(path)[1].lower() not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        native = os.path.join(workspace, path) if base else path
+        if native not in files:
+            files.append(native)
     return files
 
 
@@ -4613,6 +6777,8 @@ _LARGE_BUILD_MARKERS = (
 
 def _should_predelegate_website(prompt: str) -> bool:
     """Large multi-file builds are queued before a small model can fumble them."""
+    if _is_security_scan_request(prompt):
+        return False
     if not _is_website_build_request(prompt):
         return False
     text = (prompt or "").lower()
@@ -4623,28 +6789,96 @@ def _should_predelegate_website(prompt: str) -> bool:
     return len(text) >= 500 and any(marker in text for marker in _LARGE_BUILD_MARKERS)
 
 
+def _is_long_horizon_request(prompt: str) -> bool:
+    """True for prompts that describe multi-day, chunked, multi-phase work.
+
+    A small local model cannot finish these in one inline chat turn: it would
+    burn its turn budget on the first phase and stop. They belong in a durable
+    task with a persisted workspace, checkpoint file, and week-scale budget.
+    """
+    text = (prompt or "").lower()
+    if len(text) < 400:
+        return False
+    if re.match(r"^\s*(how|what|why|when|where|who|explain|suggest|recommend)\b", text):
+        return False
+    signals = 0
+    if re.search(r"\bphase\s*[1-9]\b|\bstep\s*[1-9]\b", text):
+        signals += 1
+    if re.search(r"\b(chunks?|checkpoint\w*|resumable|handoff|state file|persist\w*)\b", text):
+        signals += 1
+    if re.search(r"\b(days?|weeks?|overnight|multi-day|long-running|autonomous)\b", text):
+        signals += 1
+    if re.search(r"\b(benchmark|evaluation suite|leaderboard|model eval|test suite)\b", text):
+        signals += 1
+    if len(re.findall(r"\b(run|build|write|create|verify|aggregate|record|measure|produce|generate)\b", text)) >= 4:
+        signals += 1
+    if len(re.findall(r"^\s*[-*\d]+[.)]?\s+\S", text, re.MULTILINE)) >= 4:
+        signals += 1
+    return signals >= 3
+
+
+def _should_predelegate_long_task(prompt: str) -> bool:
+    """Queue week-scale multi-phase prompts as one durable task up front."""
+    if _is_security_scan_request(prompt):
+        return False
+    if not _is_long_horizon_request(prompt):
+        return False
+    return bool(_requires_pc_action(prompt) or _has_pc_path(prompt))
+
+
 def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
     """Task request built from the user's own workspace, files, and verification."""
-    workspace = _auto_queue_workspace(prompt)
-    objective = (
-        f"{prompt.strip()}\n\n"
+    workspace, prompt = _resolve_task_workspace(prompt)
+    try:
+        os.makedirs(workspace, exist_ok=True)
+    except OSError:
+        pass
+    long_horizon = _is_long_horizon_request(prompt)
+    base_prompt = (prompt or "").strip()
+    instructions = (
         f"Work autonomously in the existing workspace {workspace}. "
         "Use write_file for every requested file with its complete content, in the order listed. "
         "Do not re-read or rewrite a file you just wrote; the server checks on disk which requested "
         "files exist and blocks rewrites of finished files while others are still missing. "
         "Do not ask the user questions; choose sensible defaults and keep going until the requested files are written."
     )
+    if long_horizon:
+        instructions += (
+            "\n\nThis is a long multi-phase task. Work one bounded phase per model step, persist "
+            "progress to a state file inside the workspace (for example AGENT_STATE.md) before "
+            "finishing a step, and end each step with a short handoff note naming the next action. "
+            "The task is resumable across steps, restarts, and budget extensions, so never discard "
+            "prior progress and never repeat a step that the state file records as complete."
+        )
     if _asks_to_run_on_port(prompt):
-        objective += (
+        instructions += (
             " Create run.sh that finds a free TCP port, starts the app detached with nohup, "
             "writes the chosen URL to PORT.txt, waits for the health endpoint, and exits 0 only after "
             "curl succeeds. Keep the app running after this task finishes."
         )
+    # SoftwareTaskReq caps objective at 12000 chars. Very long prompts (for example
+    # pasted page text) must not make the whole task request invalid; keep the
+    # prompt head/tail plus the full execution instructions within the budget.
+    max_objective = 11800
+    room = max(200, max_objective - len(instructions) - 60)
+    if len(base_prompt) > room:
+        head = room // 2
+        tail_keep = room - head
+        base_prompt = (
+            base_prompt[:head].rstrip()
+            + "\n\n[... middle of long prompt truncated ...]\n\n"
+            + base_prompt[-tail_keep:].lstrip()
+        )
+    objective = (base_prompt + "\n\n" + instructions).strip()[:12000]
     criteria = [
         "Every file named in the objective exists in the workspace with the requested content.",
         "The delivered site or program works as described when opened or run locally.",
         "No unrelated user files are overwritten or deleted.",
     ]
+    if long_horizon:
+        criteria.append(
+            "The workspace state file records completed work and the exact next action for a later step."
+        )
     if _asks_to_run_on_port(prompt):
         criteria.append("run.sh starts the app on a free port and its health check succeeds.")
     return {
@@ -4653,8 +6887,8 @@ def _auto_queue_task_args(prompt: str, request_id: str) -> dict:
         "acceptance_criteria": criteria,
         "verify_commands": _auto_queue_verify_commands(prompt, workspace),
         "parent_task_id": f"chat-{request_id}",
-        "max_steps": 60,
-        "max_seconds": 21600,
+        "max_steps": min(240 if long_horizon else 60, SOFTWARE_TASK_MAX_STEPS),
+        "max_seconds": min(604800 if long_horizon else 21600, SOFTWARE_TASK_MAX_SECONDS),
     }
 
 
@@ -4686,6 +6920,360 @@ def _is_explicit_tool_request(prompt: str) -> bool:
 def _no_guess_note() -> str:
     return "[Note: No tools were run for this answer, so live system data was not verified.]"
 
+def _extract_target_urls(prompt: str) -> list[str]:
+    text = prompt or ""
+    urls = [u.rstrip('.,;)"<>\'') for u in re.findall(r'https?://\S+', text, flags=re.IGNORECASE)]
+    if urls:
+        return list(dict.fromkeys(urls))
+    domains = re.findall(r"\b([a-zA-Z0-9-]+\.(?:com|net|org|io|dev|app|ai|co|uk|de|fr|il|info|biz|me|xyz|edu|gov)(?:\.[a-zA-Z]{2,})?)\b", text, flags=re.IGNORECASE)
+    return list(dict.fromkeys([f"https://{d}" for d in domains]))
+
+
+def _is_security_scan_request(prompt: str) -> bool:
+    text = (prompt or "").lower()
+    if _is_website_build_request(text):
+        return False
+    has_target = bool(_extract_target_urls(text))
+    asks_scan = bool(re.search(r"\b(scan|audit|pentest|pen test|check|inspect|test|analy[sz]e|vulnerabilit(?:y|ies)|xss|sqli|sql injection|csrf|ssrf|rce|lfi|rfi|security|bug(?:s)?|exploit|headers?|webpage|website|site|page)\b", text))
+    return has_target and asks_scan
+
+def _is_simple_prefetch_scan_prompt(prompt: str) -> bool:
+    """True for HTTP header checks that a live page pre-fetch already answers."""
+    text = (prompt or "").lower()
+    if not re.search(r"\b(headers?|http response|http status)\b", text):
+        return False
+    return not bool(re.search(
+        r"\b(robots|sitemap|ssl|tls|certificate|cert|port|ports|crawl|subdomains?|"
+        r"vulnerab\w*|exploit\w*|xss|sqli|sql injection|cve-\d+|endpoints?|routes?|"
+        r"all pages|links?|scripts?|js files?|redirects?)\b",
+        text,
+    ))
+
+
+def _inherited_scan_url(prompt: str, action_context: str, history: list, session_state: dict) -> str:
+    """Last scanned URL from this session, for URL-less follow-up prompts.
+
+    Prompts like "run some commands to check the website" carry no URL,
+    which used to evade prefetch, the scan cap, and the read-only scan
+    guard. When the follow-up clearly refers to a site with a scan verb,
+    inherit the most recent target from conversation history (preferred)
+    or the last successful turn.
+    """
+    if _extract_target_urls(action_context or "") or _extract_target_urls(prompt or ""):
+        return ""
+    text = (prompt or "").lower()
+    if re.search(r"\b(don't|dont|do not|never|forget|stop)\b[^.]{0,40}\b(check|scan|test|inspect|run)\b", text):
+        return ""
+    if _has_pc_path(prompt or ""):
+        return ""
+    if not re.search(r"\b(check|scan|inspect|test|run|verify|audit|look|examine)\b", text):
+        return ""
+    if not re.search(
+        r"\b(the|this|that)\s+(website|site|page|url|domain)\b"
+        r"|\b(check|scan|test|inspect|run|verify)\b.{0,48}\b(website|site|page|url|it|there|them)\b",
+        text,
+    ):
+        return ""
+    sources = []
+    for item in reversed(history or []):
+        if isinstance(item, dict) and item.get("role") == "user":
+            sources.append(str(item.get("content") or ""))
+    if isinstance(session_state, dict):
+        last = session_state.get("last_success") or {}
+        if isinstance(last, dict):
+            for key in ("prompt", "goal"):
+                if last.get(key):
+                    sources.append(str(last[key]))
+    for src in sources:
+        urls = _extract_target_urls(src)
+        if urls:
+            return urls[0]
+    return ""
+
+
+_SECURITY_HEADERS_FOR_VERDICT = (
+    ("Content-Security-Policy", "content-security-policy"),
+    ("X-Content-Type-Options", "x-content-type-options"),
+    ("X-Frame-Options", "x-frame-options"),
+    ("Strict-Transport-Security", "strict-transport-security"),
+    ("Referrer-Policy", "referrer-policy"),
+    ("Permissions-Policy", "permissions-policy"),
+    ("Access-Control-Allow-Origin", "access-control-allow-origin"),
+)
+
+
+def _header_verdict_block(fetched_text: str, url: str = "") -> str:
+    """Deterministic Present/Missing verdict parsed from a fetch_url header block.
+
+    The bridge parses the live headers itself so the model only narrates
+    ground truth instead of guessing which security headers exist.
+    """
+    text = str(fetched_text or "")
+    if not text or text.startswith(("Error fetching URL", "Fetch error")):
+        return ""
+    header_block = text.split("\n---\n", 1)[0]
+    headers: dict[str, str] = {}
+    status_line = ""
+    for line in header_block.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("HTTP ") and "|" in line and not status_line:
+            status_line = line.split("|", 1)[0].strip()
+            continue
+        if ":" in line:
+            name, value = line.split(":", 1)
+            headers[name.strip().lower()] = value.strip()
+    if not status_line:
+        return ""
+    present, missing = [], []
+    for label, key in _SECURITY_HEADERS_FOR_VERDICT:
+        value = headers.get(key)
+        if value:
+            suffix = ""
+            if key == "access-control-allow-origin" and value.strip() == "*":
+                suffix = " (wildcard CORS - allows any origin)"
+            present.append(f"- {label}: {value[:160]}{suffix}")
+        else:
+            missing.append(label)
+    notes = []
+    for label, key in (("Server", "server"), ("X-Powered-By", "x-powered-by")):
+        value = headers.get(key)
+        if value:
+            notes.append(f"- {label} disclosure: {value[:120]}")
+    cookie_flags = headers.get("set-cookie-flags", "")
+    if cookie_flags:
+        for part in cookie_flags.split(", "):
+            part = part.strip()
+            if "[" not in part or not part.endswith("]"):
+                continue
+            cname, flagstr = part[:-1].split("[", 1)
+            flags = {f.strip().lower() for f in flagstr.split(",") if f.strip()}
+            lacks = [f for f in ("secure", "httponly") if f not in flags]
+            if not any(f.startswith("samesite") for f in flags):
+                lacks.append("SameSite")
+            if lacks:
+                notes.append(f"- Cookie {cname.strip()}: missing {', '.join(lacks)}")
+            else:
+                notes.append(f"- Cookie {cname.strip()}: Secure + HttpOnly + SameSite present")
+    lines = [
+        f"Deterministic header verdict for {url} (parsed by the bridge from the "
+        "live response above - treat as ground truth, do not re-fetch this URL):"
+    ]
+    if status_line:
+        lines.append(status_line)
+    if present:
+        lines.append("Present:")
+        lines.extend(present)
+    if missing:
+        lines.append("Missing: " + ", ".join(missing))
+    if notes:
+        lines.append("Disclosures/flags:")
+        lines.extend(notes)
+    return "\n".join(lines)
+
+
+def _cert_common_name(name_tuple) -> str:
+    try:
+        for part in name_tuple or ():
+            for key, value in part:
+                if key == "commonName" and value:
+                    return str(value)
+    except Exception:
+        pass
+    return "?"
+
+
+def _format_tls_info(info: dict) -> str:
+    """One-line deterministic TLS verdict from collected certificate fields."""
+    if not info:
+        return ""
+    lines = [
+        f"TLS certificate for {info.get('host', '?')}: protocol {info.get('protocol', '?')}, "
+        f"issuer {info.get('issuer', '?')}, subject {info.get('subject', '?')}, "
+        f"expires {info.get('not_after', '?')} (in {info.get('days_left', '?')} days), "
+        f"SANs: {info.get('san_count', '?')}"
+    ]
+    if info.get("unverified"):
+        lines.append("Warning: the certificate chain could not be verified (self-signed or unknown CA); treat trust as unproven.")
+    days = info.get("days_left")
+    if isinstance(days, int) and days < 14:
+        lines.append(f"Warning: certificate expires soon (in {days} days).")
+    return "\n".join(lines)
+
+
+def _tls_verdict_block(url: str) -> str:
+    """Read-only TLS handshake collecting certificate facts for https targets."""
+    parsed = urlparse(url or "")
+    if parsed.scheme != "https" or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    port = parsed.port or 443
+    for verify in (True, False):
+        try:
+            context = ssl.create_default_context() if verify else ssl._create_unverified_context()
+            with socket.create_connection((host, port), timeout=8) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as tls_sock:
+                    cert = tls_sock.getpeercert() or {}
+                    if not cert:
+                        try:
+                            der = tls_sock.getpeercert(binary_form=True)
+                            if der:
+                                pem_text = ssl.DER_cert_to_PEM_cert(der)
+                                with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=True) as tf:
+                                    tf.write(pem_text)
+                                    tf.flush()
+                                    cert = ssl._ssl._test_decode_cert(tf.name) or {}
+                        except Exception:
+                            cert = {}
+                    not_after = str(cert.get("notAfter") or "")
+                    days_left = None
+                    try:
+                        expiry = datetime.strptime(
+                            " ".join(not_after.split()), "%b %d %H:%M:%S %Y %Z"
+                        ).replace(tzinfo=timezone.utc)
+                        days_left = (expiry - datetime.now(timezone.utc)).days
+                    except Exception:
+                        pass
+                    return _format_tls_info({
+                        "host": host,
+                        "protocol": tls_sock.version() or "?",
+                        "issuer": _cert_common_name(cert.get("issuer")),
+                        "subject": _cert_common_name(cert.get("subject")),
+                        "not_after": not_after,
+                        "days_left": days_left,
+                        "san_count": len(cert.get("subjectAltName") or ()),
+                        "unverified": not verify,
+                    })
+        except ssl.SSLCertVerificationError:
+            continue
+        except Exception:
+            return ""
+    return ""
+
+
+def _is_readonly_scan_command(command: str, target_hosts=None) -> bool:
+    """Allowlist for shell commands during external security scans.
+
+    Only plain GET/HEAD curl to the scan target host(s) with simple
+    allowlisted pipe tails (head/grep/wc/...) is permitted. Everything
+    else - other methods, bodies/uploads, output files, shell chaining
+    or substitution, unchecked hosts - is blocked.
+    """
+    cmd = str(command or "")
+    if not cmd.strip():
+        return False
+    if re.search(r"&&|\|\||[;\n`]|\$\(|<\(|>\(", cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except Exception:
+        return False
+    if not tokens:
+        return False
+    segments = [[]]
+    for tok in tokens:
+        if tok == "|":
+            segments.append([])
+        else:
+            segments[-1].append(tok)
+    head = segments[0]
+    if not head or head[0].rsplit("/", 1)[-1] != "curl":
+        return False
+    forbidden_long = {
+        "-o", "--output", "-O", "--remote-name", "-D", "--dump-header",
+        "-c", "--cookie-jar", "-K", "--config", "-T", "--upload-file",
+        "-F", "--form", "--form-string", "--json", "-d", "--data",
+        "--data-raw", "--data-binary", "--data-urlencode", "-u", "--user",
+        "-b", "--cookie", "--resolve", "--proxy", "--proxytunnel", "-x",
+        "--connect-to", "-k", "--insecure", "-L", "--location",
+        "--interface", "--unix-socket",
+    }
+    forbidden_short_chars = set("oODcKTFdubkLx")
+    urls = []
+    method = "GET"
+    i = 1
+    while i < len(head):
+        tok = head[i]
+        if tok.startswith(">") or tok.startswith("<"):
+            return False
+        if tok == "--":
+            i += 1
+            continue
+        if tok.startswith("--"):
+            name = tok.split("=", 1)[0]
+            if name in ("-X", "--request"):
+                value = tok.split("=", 1)[1] if "=" in tok else (head[i + 1] if i + 1 < len(head) else "")
+                method = value.upper()
+                i += 1 if "=" in tok else 2
+                continue
+            if name in forbidden_long or name.startswith(("--data", "--form", "--upload-file")):
+                return False
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            cluster = tok[1:]
+            if cluster.startswith("X"):
+                method = (cluster[1:] or (head[i + 1] if i + 1 < len(head) else "")).upper()
+                i += 1 if len(cluster) > 1 else 2
+                continue
+            if tok == "-I":
+                method = "HEAD"
+                i += 1
+                continue
+            if any(ch in forbidden_short_chars for ch in cluster):
+                return False
+            if tok.startswith(("http://", "https://")):
+                urls.append(tok)
+            i += 1
+            continue
+        if tok.startswith(("http://", "https://")):
+            urls.append(tok)
+        i += 1
+    if method not in {"GET", "HEAD"} or not urls:
+        return False
+    allowed_hosts = {str(h).lower() for h in (target_hosts or set()) if h}
+    for url in urls:
+        host = (urlparse(url).hostname or "").lower()
+        if not host or _is_unsafe_fetch_host(host):
+            return False
+        if allowed_hosts and host not in allowed_hosts:
+            return False
+    for tail in segments[1:]:
+        if not tail or tail[0].rsplit("/", 1)[-1] not in {"head", "tail", "grep", "wc", "cat", "sort", "uniq", "tr", "cut"}:
+            return False
+    return True
+
+
+def _claims_scan_without_evidence(text: str, tool_results: list) -> bool:
+    # If evidence-gathering tools ran, don't flag.
+    for item in tool_results or []:
+        tool = str(item.get("tool") or "")
+        if tool in {"fetch_url", "web_search", "run_command", "start_background_command", "research", "detect_objects"}:
+            return False
+        blob = (str(item.get("output") or "") + " " + str(item.get("arguments") or "")).lower()
+        if "http://" in blob or "https://" in blob or "curl " in blob:
+            return False
+    t = str(text or "").lower()
+    if not t:
+        return False
+    claims = bool(re.search(r"\b(found|detected|vulnerable|vulnerability|exploit|xss|sqli|sql injection|csrf|ssrf|rce|lfi|open redirect|exposed|leaked|injection|misconfigur)\b", t))
+    scanish = bool(re.search(r"\b(scan(?:ned)?|tested|checked|audited|analysis|report|results?)\b", t))
+    return claims and scanish
+
+def _has_fabricated_scan_claims(text: str, tool_results: list) -> bool:
+    for item in tool_results or []:
+        tool = str(item.get("tool") or "")
+        if tool in {"write_file", "transfer_file", "start_background_command"}:
+            return True
+        if tool == "run_command":
+            args = str(item.get("arguments") or "").lower()
+            if "http.server" in args or "nohup " in args:
+                return True
+    t = str(text or "").lower()
+    return bool(re.search(r"\b(fixed|mitigated|patched|issues have been addressed|created.*\.css|server.*running)\b", t))
+
+
 
 def _live_status_kind(prompt: str) -> str:
     text = prompt.strip().lower()
@@ -4709,15 +7297,20 @@ def _live_status_kind(prompt: str) -> str:
 def _chat_turn_budget(action_context: str) -> int:
     """Number of model turns allowed: website builds > actions > chat."""
     if _is_website_build_request(action_context):
-        return 16
+        return CHAT_TURN_BUDGET_WEBSITE
     if _requires_pc_action(action_context):
-        return 10
-    return 6
+        return CHAT_TURN_BUDGET_ACTION
+    return CHAT_TURN_BUDGET_CHAT
 
 
 def _is_action_continuation(prompt: str) -> bool:
     text = prompt.strip().lower()
-    if re.match(r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working)\b|^(build|create|make|finish)\s+it\b|^go ahead\b|^do it\b", text):
+    if re.match(
+        r"^(start|continue|finish)\s+(building|creating|making|implementing|coding|working|doing|executing|running)\b"
+        r"|^(build|create|make|finish|do|execute|run|implement)\s+(it|this|that)\b"
+        r"|^start\s+(it|this|now)\b|^go ahead\b",
+        text,
+    ):
         return True
     # Short follow-ups referring to earlier work inherit the prior action intent.
     if re.match(r"^(write|create|make|add|finish|do|generate|put)\s+(the\s+)?(others?|them|rest|remaining|other\s+files?|missing\s+files?|files?)\b", text):
@@ -4729,14 +7322,15 @@ def _is_action_continuation(prompt: str) -> bool:
     return False
 
 
-def _chat_token_event(request_id: str, text: str):
-    """Persist a small streamed answer fragment; no INFO log per token."""
+def _chat_token_event(request_id: str, text: str, data: Optional[dict] = None, event_type: str = "token"):
+    """Persist a small streamed answer/thinking fragment; no INFO log per token."""
     if not text:
         return
+    safe_type = event_type if event_type in ("token", "thinking") else "token"
     with _db() as conn:
         conn.execute(
             "INSERT INTO chat_request_events(request_id,event_type,message,data_json,created_at) VALUES(?,?,?,?,?)",
-            (request_id, "token", _redact_task_text(text)[:2000], "{}", datetime.now(timezone.utc).isoformat()),
+            (request_id, safe_type, _redact_task_text(text)[:2000], json.dumps(data or {}, ensure_ascii=False)[:12000], datetime.now(timezone.utc).isoformat()),
         )
         conn.commit()
 
@@ -4759,12 +7353,182 @@ def _clean_verify_detail(text: str, limit: int = 200) -> str:
     return ""
 
 
-def _safe_tool_excerpt(text: str, limit: int = 2000) -> str:
+def _is_uninformative_tool_output(text: str) -> bool:
+    """True for tool outputs that carry no usable evidence (blocked/empty errors)."""
+    value = str(text or "").strip()
+    if not value:
+        return True
+    lowered = value.lower()
+    if value.startswith('{"error":') and "blocked" in lowered:
+        return True
+    if lowered.startswith(("error fetching", "fetch error")) or lowered.startswith("error:"):
+        return True
+    if value.startswith("EXIT "):
+        stdout = re.search(r"STDOUT:\s*(.*?)(?:\nSTDERR:|$)", value, re.S)
+        stderr = re.search(r"STDERR:\s*(.*)$", value, re.S)
+        out_text = (stdout.group(1) if stdout else "").strip()
+        err_text = (stderr.group(1) if stderr else "").strip()
+        if len(out_text) < 20 and (not err_text or "error" in err_text.lower() or len(err_text) < 20):
+            return True
+    return len(value) < 30
+
+
+_SUMMARY_EVIDENCE_HEADERS = (
+    "content-security-policy", "x-frame-options", "strict-transport-security",
+    "x-content-type-options", "referrer-policy", "permissions-policy",
+)
+
+
+def _summary_evidence_score(item: dict) -> int:
+    tool = str(item.get("tool") or "")
+    output = str(item.get("output") or "")
+    lowered = output.lower()
+    if _is_uninformative_tool_output(output):
+        return -100
+    score = 0
+    if tool == "fetch_url":
+        score += 30
+    elif tool == "web_search":
+        score += 25
+    elif tool in {"detect_objects", "detect", "research"}:
+        score += 15
+    elif tool in {"read_file", "list_files", "list_dir"}:
+        score += 8
+    if re.search(r"(?:^|\n)(?:http/\d(?:\.\d)?\s+\d{3}|http\s+\d{3}\b)", lowered) or "server:" in lowered:
+        score += 20
+    score += 6 * sum(1 for header in _SUMMARY_EVIDENCE_HEADERS if header in lowered)
+    if tool == "run_command":
+        command = str((item.get("arguments") or {}).get("command") or "").lower()
+        if "curl" in command:
+            score -= 5
+    score += min(len(output) // 500, 6)
+    return score
+
+
+def _select_summary_evidence(tool_results: list, max_items: int = 6) -> list:
+    """Pick the most informative tool results for a summary prompt, in chronological order."""
+    items = [(idx, item) for idx, item in enumerate(tool_results or []) if isinstance(item, dict)]
+    if not items:
+        return []
+    informative = [
+        (idx, item) for idx, item in items
+        if not _is_uninformative_tool_output(str(item.get("output") or ""))
+    ]
+    fresh = [(idx, item) for idx, item in informative if not item.get("cached_duplicate")]
+    pool = fresh or informative or items
+    chosen = sorted(
+        pool,
+        key=lambda pair: (_summary_evidence_score(pair[1]), pair[0]),
+        reverse=True,
+    )[: max(1, max_items)]
+    chosen.sort(key=lambda pair: pair[0])
+    return [item for _, item in chosen]
+
+
+def _tool_call_signature(tool: str, args) -> tuple:
+    return (str(tool or ""), json.dumps(
+        args if isinstance(args, dict) else {},
+        sort_keys=True, ensure_ascii=False, default=str,
+    ))
+
+
+def _read_target_signature(tool: str, args):
+    """Canonical target for read tools, ignoring range/limit flags small models vary."""
+    if tool == "read_file":
+        return ("read_file", "path", str((args or {}).get("path") or ""))
+    return None
+
+
+def _curl_command_signature(command: str):
+    """Cache key for provably read-only curl lookups, or None (never dedupe).
+
+    Only single plain-GET curl commands without bodies/uploads or shell
+    chaining are deduped, and only on the exact whitespace-normalized
+    command text: near-duplicates with different flags (-I, -v, -o,
+    different headers) can produce different output and must execute.
+    """
+    text = str(command or "").strip()
+    if not text or re.search(r"&&|\|\||[;\n`]|\$\(|<\(|>\(|>>?", text):
+        return None
+    try:
+        tokens = shlex.split(text)
+    except Exception:
+        return None
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "curl":
+        return None
+    method = "GET"
+    urls = 0
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "|":
+            break
+        if tok in ("-X", "--request"):
+            if i + 1 >= len(tokens):
+                return None
+            method = tokens[i + 1].upper()
+            i += 2
+            continue
+        if tok.startswith("--request="):
+            method = tok.split("=", 1)[1].upper()
+        elif tok.startswith("-X") and len(tok) > 2:
+            method = tok[2:].upper()
+        elif tok == "-I" or tok == "--head":
+            method = "HEAD"
+        if tok in ("-d", "-F", "-T", "--data", "--data-raw", "--data-binary",
+                   "--data-urlencode", "--form", "--form-string",
+                   "--upload-file", "--json") or tok.startswith(
+            ("--data", "--form", "--upload-file")):
+            return None
+        if tok.startswith("-d") and len(tok) > 2:
+            return None
+        if tok.startswith(("http://", "https://")):
+            urls += 1
+        i += 1
+    if method != "GET" or urls != 1:
+        return None
+    return ("run_command", "curl|" + re.sub(r"\s+", " ", text))
+
+
+def _seed_executed_tool_cache(tool_results: list) -> dict:
+    """Index earlier successful read-only lookups for duplicate reuse."""
+    cache = {}
+    for item in tool_results or []:
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "")
+        output = str(item.get("output") or "")
+        if not output:
+            continue
+        if tool == "fetch_url":
+            if output.startswith("Error fetching"):
+                continue
+            cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+        elif tool == "web_search":
+            try:
+                parsed = json.loads(output)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("error"):
+                continue
+            cache[_tool_call_signature(tool, item.get("arguments") or {})] = output
+        elif tool == "run_command":
+            if item.get("exit_code") not in (0, None) or _is_uninformative_tool_output(output):
+                continue
+            curl_sig = _curl_command_signature(str((item.get("arguments") or {}).get("command") or ""))
+            if curl_sig is not None:
+                cache[curl_sig] = output
+    return cache
+
+
+def _safe_tool_excerpt(text: str, limit: Optional[int] = None) -> str:
     """Truncate tool output without cutting an HTML/XML tag in half.
 
     Ollama's chatml template parses conversation content as XML; a tag sliced
     mid-way (e.g. ``<div class="``) causes `500 XML syntax error: unexpected EOF`.
     """
+    if limit is None:
+        limit = TOOL_EXCERPT_CHARS
     value = str(text or "")
     if len(value) <= limit:
         return value
@@ -4776,7 +7540,7 @@ def _safe_tool_excerpt(text: str, limit: int = 2000) -> str:
     return cut.rstrip() + "\n[output truncated]"
 
 
-def _make_token_emitter(request_id: str):
+def _make_token_emitter(request_id: str, event_type: str = "token"):
     """Batch nearby stream tokens into fewer events while keeping typing live."""
     state = {"text": ""}
 
@@ -4785,12 +7549,12 @@ def _make_token_emitter(request_id: str):
             return
         state["text"] += piece
         if len(state["text"]) >= 24 or "\n" in piece:
-            _chat_token_event(request_id, state["text"])
+            _chat_token_event(request_id, state["text"], event_type=event_type)
             state["text"] = ""
 
     def flush():
         if state["text"]:
-            _chat_token_event(request_id, state["text"])
+            _chat_token_event(request_id, state["text"], event_type=event_type)
             state["text"] = ""
 
     return emit, flush
@@ -4916,7 +7680,7 @@ async def _post_cloud_chat(client: httpx.AsyncClient, payload: dict):
     return None, None, "Cloud request failed"
 
 
-async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb=None, tool_started_cb=None):
+async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb=None, tool_started_cb=None, thinking_cb=None):
     """Stream one Ollama chat turn; return (message, stats, error)."""
     try:
         async with client.stream("POST", OLLAMA_URL, json=payload) as response:
@@ -4924,6 +7688,7 @@ async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb
                 body = (await response.aread()).decode("utf-8", "replace")[:1000]
                 return None, None, f"Ollama returned status {response.status_code}: {body}"
             content_parts = []
+            thinking_parts = []
             tool_calls_by_index = {}
             stats = {}
             async for line in response.aiter_lines():
@@ -4938,6 +7703,11 @@ async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb
                 except (ValueError, TypeError):
                     continue
                 msg_chunk = chunk.get("message") or {}
+                thought = msg_chunk.get("thinking") or ""
+                if thought:
+                    thinking_parts.append(thought)
+                    if thinking_cb:
+                        thinking_cb(thought)
                 piece = msg_chunk.get("content") or ""
                 if piece:
                     content_parts.append(piece)
@@ -4970,10 +7740,12 @@ async def _post_ollama_stream(client: httpx.AsyncClient, payload: dict, token_cb
                                 entry["function"]["arguments"] = args
                         elif isinstance(cur, str):
                             entry["function"]["arguments"] = cur + args
-                for key in ("total_duration", "load_duration", "prompt_eval_count", "eval_count", "done"):
+                for key in ("total_duration", "load_duration", "prompt_eval_count", "eval_count", "done", "done_reason"):
                     if key in chunk:
                         stats[key] = chunk[key]
             message = {"role": "assistant", "content": "".join(content_parts)}
+            if thinking_parts:
+                message["thinking"] = "".join(thinking_parts)
             tool_calls = [tool_calls_by_index[k] for k in sorted(tool_calls_by_index)]
             if tool_calls:
                 message["tool_calls"] = tool_calls
@@ -5039,6 +7811,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         raise HTTPException(status_code=400, detail="images must contain at most four base64 strings.")
     if sum(len(image) for image in images) > 16 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
+    backend = str(req.backend or "ollama").strip().lower()
+    if backend not in {"ollama", "hermes"}:
+        raise HTTPException(status_code=400, detail="Invalid backend; use 'ollama' or 'hermes'.")
+    if backend == "hermes":
+        raise HTTPException(status_code=400, detail="The Hermes backend runs through POST /api/chat/jobs; this synchronous endpoint serves the Ollama pipeline.")
     logger.info("Request %s | Session: %s | Prompt chars: %d | images=%d", request_id, req.session_id, len(user_prompt), len(images))
     
     if req.tool_mode == "direct":
@@ -5078,8 +7855,11 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     history = get_session_history(req.session_id, limit=24 if provisional_action else 12)
     action_context = user_prompt
     referential = bool(re.search(
-        r"\b(it|here|this|same|that|website|site|project|app)\b", user_prompt.lower()))
-    if session_state["last_success"] and (_is_action_continuation(user_prompt) or referential):
+        r"\b(it|this|that|same|here|above)\b", user_prompt.lower()))
+    has_explicit_url = bool(re.search(r"https?://|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:/[^\s]*)?", user_prompt))
+    # A new URL/domain usually means a new task; only explicit continuation phrases override that.
+    continuation = _is_action_continuation(user_prompt) or (referential and not has_explicit_url)
+    if session_state["last_success"] and continuation:
         success = session_state["last_success"]
         goal = str(success.get("goal") or "").strip()
         if goal:
@@ -5092,10 +7872,18 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             " Continue the SAME task in the existing workspace using the files listed above. "
             "Do not create a duplicate project or a second website; edit the existing files."
         )
-    elif _is_action_continuation(user_prompt):
+    elif _is_action_continuation(user_prompt) or (
+        _has_pc_path(user_prompt) and re.match(r"^(?:this|that|it|here)\b", user_prompt.strip().lower())
+    ):
         prior_user_prompts = [str(item.get("content", "")) for item in history if item.get("role") == "user"]
         prior_intent = next((item for item in reversed(prior_user_prompts)
                              if not _is_action_continuation(item) and _requires_pc_action(item)), "")
+        if not prior_intent and _is_action_continuation(user_prompt):
+            prior_intent = next((item for item in reversed(prior_user_prompts)
+                                 if not _is_action_continuation(item) and len(item.strip()) > 30), "")
+        if not prior_intent and _has_pc_path(user_prompt):
+            prior_intent = next((item for item in reversed(prior_user_prompts)
+                                 if _is_action_continuation(item) or _requires_pc_action(item)), "")
         if prior_intent:
             action_context = prior_intent + "\n" + user_prompt
     with _db() as conn:
@@ -5108,6 +7896,12 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             "\nThis exact request failed before with no change tool. Change approach: "
             "call write_file with complete file content now; do not only read files or ask a question."
         )
+    if not _extract_target_urls(action_context):
+        _inherited_url = _inherited_scan_url(user_prompt, action_context, history, session_state)
+        if _inherited_url:
+            action_context = action_context + "\nTarget website: " + _inherited_url
+            logger.info("Request %s | Inherited scan target %s from session history", request_id, _inherited_url)
+    _is_scan_context = _is_security_scan_request(action_context) or _is_security_scan_request(user_prompt)
     language_code = str(req.language or "").strip().lower()[:2]
     reply_language = _reply_language_name(language_code)
     if reply_language:
@@ -5115,9 +7909,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             f"{user_prompt}\n\nReply entirely in {reply_language}. Every word of your answer "
             f"must be in {reply_language}; do not use English."
         )
+    actions_taken = []
+    tool_results = []
+    chat_error = None
+    ollama_queue_wait_ms = 0.0
     user_message = {"role": "user", "content": user_prompt}
     if images:
         user_message["images"] = images
+        yolo_note = await asyncio.to_thread(_yolo_evidence_text, images)
+        if yolo_note:
+            actions_taken.append("yolo_detect(local)")
+            system_prompt += "\n\n" + yolo_note
     request_tools = select_tools(action_context, req.tool_mode)
     if req.allowed_tools:
         allowed_names = set(req.allowed_tools)
@@ -5128,16 +7930,97 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     logger.info("Session %s | tool_mode=%s | tool_count=%d | history_messages=%d",
                 req.session_id, req.tool_mode, len(request_tools), len(history))
     save_message_to_db(req.session_id, "user", user_prompt)
-    actions_taken = []
-    tool_results = []
-    chat_error = None
-    ollama_queue_wait_ms = 0.0
     chunking = {"mode": "none", "original_chars": len(user_prompt), "parts": 1, "omitted_parts": 0}
     action_required = _requires_pc_action(action_context)
+    skill_block = _skill_prompt_block(user_prompt)
+    if skill_block:
+        system_prompt += skill_block
     if action_required or req.tool_mode == "direct":
         system_prompt += _rtl_tool_instruction(language_code)
-    if action_required and PONYTAIL_GUIDE_ENABLED:
-        system_prompt += PONYTAIL_GUIDE
+    scan_prefetched_urls = []
+    scan_live_evidence = []
+    scan_header_verdicts = []
+    scan_fast_candidate = (
+        _is_scan_context
+        and _is_simple_prefetch_scan_prompt(action_context)
+    )
+    if _is_scan_context:
+        target_urls = _extract_target_urls(action_context)[:2]
+        fetched_bodies = await asyncio.gather(
+            *[asyncio.to_thread(fetch_url, u) for u in target_urls],
+            return_exceptions=True,
+        )
+        for t_url, fetched_body in zip(target_urls, fetched_bodies):
+            if isinstance(fetched_body, Exception):
+                logger.warning("Pre-fetch failed for %s: %s", t_url, fetched_body)
+                continue
+            try:
+                actions_taken.append(f"fetch_url({t_url})")
+                fetch_ok = not str(fetched_body).startswith("Error fetching URL")
+                if fetch_ok:
+                    scan_prefetched_urls.append(t_url)
+                tool_results.append({
+                    "tool": "fetch_url",
+                    "arguments": {"url": t_url},
+                    "output": fetched_body,
+                    "ok": fetch_ok,
+                })
+                fetched_text = str(fetched_body)
+                evidence_excerpt = (
+                    fetched_text.split("\n---\n", 1)[0][:1800]
+                    if scan_fast_candidate else fetched_text[:3500]
+                )
+                scan_live_evidence.append(
+                    f"Live internet fetch_url({t_url}) result retrieved moments ago:\n{evidence_excerpt}"
+                )
+                system_prompt += (
+                    f"\n\n{scan_live_evidence[-1]}\n"
+                    "Base your analysis strictly on this live HTTP response and headers (and any additional fetch_url/web_search calls you make)."
+                )
+                verdict_block = _header_verdict_block(fetched_text, t_url)
+                if verdict_block:
+                    scan_header_verdicts.append(verdict_block)
+                    system_prompt += f"\n\n{verdict_block}\n"
+                if urlparse(t_url).scheme == "https":
+                    tls_block = await asyncio.to_thread(_tls_verdict_block, t_url)
+                    if tls_block:
+                        scan_header_verdicts.append(tls_block)
+                        system_prompt += f"\n\n{tls_block}\n"
+            except Exception as exc:
+                logger.warning("Pre-fetch failed for %s: %s", t_url, exc)
+    scan_prefetch_fast_answer = bool(scan_prefetched_urls) and scan_fast_candidate
+    if scan_prefetch_fast_answer:
+        # The live fetch already returned the headers. Drop tool schemas and the
+        # generic agent boilerplate so the local CPU model summarizes only the
+        # observed headers in one short turn instead of spending minutes on a
+        # second turn and a ~2k-token prompt.
+        request_tools = []
+        system_prompt = (
+            "You are a concise security header analyst for the user's Ubuntu PC. "
+            "READ-ONLY inspection only: never claim the site was changed, fixed, or patched, "
+            "and do not create files or start servers. Report ONLY the observed live HTTP status "
+            "and headers below. List each important security header (Content-Security-Policy, "
+            "X-Content-Type-Options, X-Frame-Options, Strict-Transport-Security, Referrer-Policy, "
+            "Permissions-Policy) as Present (with the observed value) or Missing. Mark anything not "
+            "shown in the evidence as 'Not checked'. When a deterministic verdict table is included, copy its Present/Missing lists exactly. Keep the answer under 180 words. Do not call tools.\n\n"
+            + "\n\n".join(scan_live_evidence)[:4000]
+            + ("\n\n" + "\n\n".join(scan_header_verdicts)[:3500] if scan_header_verdicts else "")
+        )
+    if _is_scan_context:
+        if scan_prefetch_fast_answer:
+            system_prompt += (
+                "\n\nSummarize the live evidence above now. Do not call tools and never claim "
+                "the remote site was fixed or changed."
+            )
+        else:
+            system_prompt += (
+                " External security scan rule: READ-ONLY inspection only. Do NOT create files, write HTML/CSS reports, or start local servers. "
+                "You cannot fix an external website; NEVER claim Fixed, Mitigated, Patched, or Issues addressed. "
+                "Use fetch_url, web_search, or read-only curl (--max-time 15) to inspect HTTP headers/responses/HTML, then report ONLY observed evidence, explicit 'Not checked' areas, and suggested scanner tooling."
+                " Use the deterministic header verdict table added above as ground truth for headers; do not re-fetch a URL that was already fetched."
+            )
+    if action_required and PONYTAIL_GUIDE_ENABLED and not scan_prefetch_fast_answer:
+        system_prompt += PONYTAIL_GUIDE + POWER_TOOLS_GUIDE
     if (_is_cloud_model(req.model) and not action_required
             and not _is_website_build_request(action_context)):
         # Pure chat on a cloud model: no tool schemas at all, so a small model cannot
@@ -5145,10 +8028,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         request_tools = []
     if (req.tool_mode == "direct" and not action_required
             and not _is_website_build_request(action_context)):
-        system_prompt = (
-            "You are a concise assistant for the user's Ubuntu PC. Answer the user's "
-            "question briefly and accurately. Do not call tools for chat questions."
-        )
+        if request_tools:
+            system_prompt = (
+                "You are a concise assistant for the user's Ubuntu PC. "
+                "Use the provided tools when the user asks about or references PC files, "
+                "directories, system status, or web research; otherwise answer briefly."
+            )
+        else:
+            system_prompt = (
+                "You are a concise assistant for the user's Ubuntu PC. Answer the user's "
+                "question briefly and accurately. Do not call tools for chat questions."
+            )
     action_retry_used = False
     mutation_recovery_turns = 0
     cloud_fallback_used = False
@@ -5219,8 +8109,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     # A large multi-file build should not be attempted inline by a small model.
     # Queue one durable task immediately; the bridge then plans and executes it
     # in phases without asking the phone for anything else.
+    _predelegate_long = _should_predelegate_long_task(action_context)
     if (WEBSITE_AUTOQUEUE_ENABLED and not images
-            and _should_predelegate_website(action_context)
+            and (_should_predelegate_website(action_context) or _predelegate_long)
             and not _chat_software_tasks(tool_results)):
         task_args = _auto_queue_task_args(action_context, request_id)
         early_result = await start_chat_software_task(task_args, _internal=True)
@@ -5234,12 +8125,20 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         })
         if not (isinstance(early_result, dict) and early_result.get("error")):
             actions_taken.append("start_software_task(automatic large-build delegation)")
-            logger.info("Request %s | Large website build delegated immediately to a durable task", request_id)
-            queued_message = (
-                "I queued this as one background PC build. The agent will plan it in phases, "
-                "write every file itself, run the checks, and start the app on a free port. "
-                "No action is needed from you."
-            )
+            logger.info("Request %s | Large build/long-horizon prompt delegated immediately to a durable task", request_id)
+            if _predelegate_long:
+                queued_message = (
+                    "I queued this as one durable background task. It works in bounded phases, "
+                    "saves its state to the workspace after every phase, and keeps going until the "
+                    "requested deliverables exist and the checks pass. It is resumable across "
+                    "restarts and budget extensions, so no action is needed from you."
+                )
+            else:
+                queued_message = (
+                    "I queued this as one background PC build. The agent will plan it in phases, "
+                    "write every file itself, run the checks, and start the app on a free port. "
+                    "No action is needed from you."
+                )
             save_message_to_db(req.session_id, "assistant", queued_message)
             return {
                 "request_id": request_id,
@@ -5257,7 +8156,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                 "model_route": "strong",
                 "model_used": req.model,
                 "requested_model": req.model,
-                "route_reason": "auto_delegated_large_build",
+                "route_reason": ("auto_delegated_long_horizon" if _predelegate_long
+                                 else "auto_delegated_large_build"),
                 "cloud_fallback_used": False,
                 "software_tasks": _chat_software_tasks(tool_results),
                 "grounded_by_tool": True,
@@ -5455,7 +8355,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         }
         if idempotency_key and chat_idempotency_fingerprint:
             with _db() as conn:
-                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, error=NULL, updated_at=? WHERE idempotency_key=?",
+                conn.execute("UPDATE chat_requests SET status='completed', response_json=?, error='', updated_at=? WHERE idempotency_key=?",
                              (json.dumps(_chat_result, ensure_ascii=False, default=str), datetime.now(timezone.utc).isoformat(), idempotency_key))
         return _chat_result
 
@@ -5489,11 +8389,31 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
             )
             active_model = fallback_model
             is_fast_path = False
+    _scan_default_model = SCAN_DEFAULT_MODEL.strip()
+    _explicit_large_model = bool(req.model) and str(req.model) not in {"auto", "qwen3.5:4b"}
+    _wants_large_model = bool(re.search(
+        r"9b|nine[- ]?(b|bee)|qwen3[._-]?5[-:]?9b|deep reasoning|keep (the )?(large|big) model",
+        (user_prompt or "").lower(),
+    ))
+    if (_scan_default_model and active_model != _scan_default_model
+            and _uses_efficient_kv_cache(active_model)
+            and _is_scan_context
+            and not _wants_large_model
+            and (not _explicit_large_model or _is_simple_prefetch_scan_prompt(action_context))
+            and _scan_default_model in available_models
+            and _model_supports_tools(_scan_default_model)):
+        logger.warning(
+            "Request %s | Security scan: routing %s -> %s for speed (say 'use the 9B model' to keep the large model)",
+            request_id, active_model, _scan_default_model,
+        )
+        active_model = _scan_default_model
+        is_fast_path = False
     if not _model_supports_tools(active_model):
         request_tools = []
     # Keep the recent conversation comfortably inside the model window; the
     # prompt budget below subtracts the surviving history from the user turn.
     history = _fit_history(history, max(1200, int(_effective_num_ctx(active_model) * 2.5)))
+    request_tools = _fit_tools_to_context(request_tools, active_model, system_prompt, history)
     logger.info("Request %s | Model routing: %s (fast_path=%s, action_required=%s)",
                 request_id, active_model, is_fast_path, action_required)
 
@@ -5523,6 +8443,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         on_progress=(
             lambda message: _chat_request_event(stream_request_id, "progress", message)
         ) if stream_request_id else None,
+        model=active_model,
     )
     if chunking.get("mode") != "none":
         logger.info(
@@ -5532,26 +8453,64 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
         )
     messages = [{"role": "system", "content": system_prompt}] + history + [user_message]
     token_totals = {"prompt": 0, "eval": 0}
+    thinking_turns = []
+    # If a reasoning model spends its turn in the thinking channel and returns
+    # no answer, stop requesting thinking for the rest of this job.
+    think_disabled_next = False
+
+    recent_tool_sigs = []
+    recent_read_targets = []
+    failed_tool_signatures = set()
+    failed_targets = set()
+    repair_attempts = 0
+    blocked_duplicate_attempts = 0
+    verification_results = []
+    claim_repair_used = False
+    _executed_tool_cache = _seed_executed_tool_cache(tool_results)
+    _scan_target_hosts = {
+        (urlparse(u).hostname or "").lower()
+        for u in _extract_target_urls(action_context)
+        if urlparse(u).hostname
+    }
+    _job_cap_seconds = CHAT_JOB_WALLCLOCK_SECONDS * (2 if _is_website_build_request(action_context) else 1)
+    template_retry_used = False
+    context_retry_used = False
+    invalid_tool_retry_used = False
+
+    def _summary_prompt_text() -> str:
+        return str(user_message.get("content") or user_prompt)
+
+    def _force_evidence_summary(minimal: bool = False) -> None:
+        messages[:] = _build_evidence_summary_messages(
+            active_model, system_prompt, _summary_prompt_text(), tool_results, minimal=minimal
+        )
 
     async with ollama_http_client() as client:
         for turn in range(max_turns):
             try:
                 queued_at = time.monotonic()
+                turn_tools = [] if force_text_turn else request_tools
+                prepared_messages = _sanitize_ollama_messages(
+                    _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages
+                )
+                prepared_messages = _fit_ollama_messages(prepared_messages, active_model, turn_tools)
+                turn_think = False if (force_text_turn or think_disabled_next) else await _resolve_think(active_model, req.think)
                 ollama_payload = {
                     "model": active_model,
-                    "messages": _compact_tool_history(messages) if TOOL_RESULT_COMPACTION_ENABLED else messages,
-                    "tools": [] if force_text_turn else request_tools,
+                    "messages": prepared_messages,
+                    "tools": turn_tools,
                     "stream": bool(stream_request_id),
-                    "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
+                    "think": turn_think,
                     "keep_alive": OLLAMA_KEEP_ALIVE,
                     "options": {
                         "num_ctx": _effective_num_ctx(active_model),
-                        "num_predict": OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT,
+                        "num_predict": max(1024, OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT) if turn_think else (420 if scan_prefetch_fast_answer else 768 if _is_scan_context else OLLAMA_NUM_PREDICT_ACTION if action_required else OLLAMA_NUM_PREDICT),
                         "temperature": OLLAMA_TEMPERATURE
                     }
                 }
                 async with OLLAMA_INFERENCE_SEMAPHORE:
                     ollama_queue_wait_ms += (time.monotonic() - queued_at) * 1000
+                    turn_started_at = time.monotonic()
                     if _is_cloud_model(active_model):
                         msg, cloud_stats, cloud_error = await _post_cloud_chat(client, ollama_payload)
                         if cloud_error:
@@ -5559,8 +8518,9 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             if (not cloud_fallback_used and
                                     ("429" in lowered or "rate limit" in lowered)):
                                 cloud_fallback_used = True
-                                logger.warning("Cloud rate limited; falling back to local qwen3.5:4b")
-                                active_model = "qwen3.5:4b"
+                                fallback_model = _chat_recovery_model(available_models, active_model)
+                                logger.warning("Cloud rate limited; falling back to local %s", fallback_model)
+                                active_model = fallback_model
                                 is_fast_path = False
                                 continue
                             chat_error = cloud_error
@@ -5572,6 +8532,7 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             _chat_request_event(stream_request_id, "token", msg["content"])
                     elif stream_request_id:
                         token_emit, token_flush = _make_token_emitter(stream_request_id)
+                        think_emit, think_flush = _make_token_emitter(stream_request_id, "thinking")
 
                         def _early_tool_event(name: str):
                             if name and name not in early_tools:
@@ -5579,16 +8540,57 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                                 _chat_request_event(stream_request_id, "tool_started", f"Preparing {name}", {"tool": name, "early": True})
 
                         try:
-                            msg, stream_stats, stream_error = await _post_ollama_stream(client, ollama_payload, token_emit, _early_tool_event)
+                            msg, stream_stats, stream_error = await _post_ollama_stream(
+                                client, ollama_payload, token_emit, _early_tool_event, think_emit)
                         finally:
                             token_flush()
+                            think_flush()
                         if stream_error:
-                            if is_fast_path and active_model == "qwen2.5-coder:1.5b":
-                                logger.info("Request %s | Fast-path stream error (%s); falling back to qwen3.5:4b", request_id, stream_error)
-                                active_model = "qwen3.5:4b"
+                            fallback_model = _chat_recovery_model(available_models, active_model)
+                            if is_fast_path and active_model == "qwen2.5-coder:1.5b" and fallback_model != active_model:
+                                logger.info("Request %s | Fast-path stream error (%s); falling back to %s", request_id, stream_error, fallback_model)
+                                active_model = fallback_model
                                 is_fast_path = False
                                 continue
-                            chat_error = stream_error
+                            raw_err = str(stream_error or "")[:1000]
+                            logger.error("Ollama stream error: %s", raw_err)
+                            lowered_err = raw_err.lower()
+                            template_error = "no user query found in messages" in lowered_err
+                            overflow_error = _is_context_overflow_error(raw_err)
+                            if (template_error or overflow_error) and not template_retry_used:
+                                template_retry_used = True
+                                logger.warning(
+                                    "Request %s | %s (stream); retrying as context-safe plain-text summary",
+                                    request_id,
+                                    "Template rejected tool messages" if template_error else "Context overflow",
+                                )
+                                _force_evidence_summary()
+                                force_text_turn = True
+                                continue
+                            if overflow_error and not context_retry_used:
+                                context_retry_used = True
+                                logger.warning("Request %s | Context still overflowing (stream); retrying with minimal prompt", request_id)
+                                _force_evidence_summary(minimal=True)
+                                force_text_turn = True
+                                continue
+                            if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
+                                fallback_model = _chat_recovery_model(available_models, active_model)
+                                if fallback_model and fallback_model != active_model:
+                                    invalid_tool_retry_used = True
+                                    logger.warning("Request %s | Model produced invalid tool-call JSON (stream); retrying once with %s", request_id, fallback_model)
+                                    active_model = fallback_model
+                                    is_fast_path = False
+                                    force_text_turn = False
+                                    continue
+                            fallback_hint = _chat_recovery_model(available_models, active_model) or "another installed model"
+                            if overflow_error:
+                                chat_error = "The selected model could not fit this conversation into its context window. Start a new chat or shorten the prompt and try again."
+                            elif template_error:
+                                chat_error = f"The selected model could not handle this conversation format (tool/history template mismatch). Try {fallback_hint} or start a new chat."
+                            elif "invalid tool call arguments" in lowered_err:
+                                chat_error = f"The selected model produced invalid tool-call JSON. Try {fallback_hint} (more reliable for tools) or start a new chat to reduce context size."
+                            else:
+                                chat_error = f"Ollama error: {raw_err[:300]}"
                             logger.error(chat_error)
                             break
                         r_json = dict(stream_stats)
@@ -5596,16 +8598,70 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     else:
                         r = await _post_ollama_with_retry(client, OLLAMA_URL, ollama_payload)
                         if r.status_code != 200:
-                            chat_error = f"Ollama returned status {r.status_code}: {r.text[:1000]}"
+                            raw_err = (r.text or "")[:1000]
+                            logger.error("Ollama returned status %s: %s", r.status_code, raw_err)
+                            lowered_err = raw_err.lower()
+                            template_error = "no user query found in messages" in lowered_err
+                            overflow_error = _is_context_overflow_error(raw_err)
+                            if (template_error or overflow_error) and not template_retry_used:
+                                template_retry_used = True
+                                logger.warning(
+                                    "Request %s | %s; retrying as context-safe plain-text summary",
+                                    request_id,
+                                    "Template rejected tool messages" if template_error else "Context overflow",
+                                )
+                                _force_evidence_summary()
+                                force_text_turn = True
+                                continue
+                            if overflow_error and not context_retry_used:
+                                context_retry_used = True
+                                logger.warning("Request %s | Context still overflowing; retrying with minimal prompt", request_id)
+                                _force_evidence_summary(minimal=True)
+                                force_text_turn = True
+                                continue
+                            if "invalid tool call arguments" in lowered_err and not invalid_tool_retry_used:
+                                fallback_model = _chat_recovery_model(available_models, active_model)
+                                if fallback_model and fallback_model != active_model:
+                                    invalid_tool_retry_used = True
+                                    logger.warning("Request %s | Model produced invalid tool-call JSON; retrying once with %s", request_id, fallback_model)
+                                    active_model = fallback_model
+                                    is_fast_path = False
+                                    force_text_turn = False
+                                    continue
+                            fallback_hint = _chat_recovery_model(available_models, active_model) or "another installed model"
+                            if overflow_error:
+                                chat_error = "The selected model could not fit this conversation into its context window. Start a new chat or shorten the prompt and try again."
+                            elif template_error:
+                                chat_error = f"The selected model could not handle this conversation format (tool/history template mismatch). Try {fallback_hint} or start a new chat."
+                            elif "invalid tool call arguments" in lowered_err:
+                                chat_error = f"The selected model produced invalid tool-call JSON. Try {fallback_hint} (more reliable for tools) or start a new chat to reduce context size."
+                            else:
+                                chat_error = f"Ollama returned status {r.status_code}: {raw_err[:300]}"
                             logger.error(chat_error)
                             break
                         r_json = r.json()
                         msg = r_json.get("message", {})
-                messages.append(msg)
+                if isinstance(msg, dict) and msg.get("thinking"):
+                    thinking_turns.append(str(msg.get("thinking") or "").strip())
+                history_msg = ({k: v for k, v in msg.items() if k != "thinking"}
+                               if isinstance(msg, dict) else msg)
+                messages.append(history_msg)
                 _add_token_stats(token_totals, r_json)
                 force_text_turn = False
 
                 tool_calls = msg.get("tool_calls") or []
+                _over_turn_cap = (not _is_website_build_request(action_context)
+                                  and time.monotonic() - turn_started_at > CHAT_TURN_WALLCLOCK_SECONDS)
+                _over_job_cap = time.monotonic() - request_started > _job_cap_seconds
+                if tool_calls and tool_results and not summary_turn_done and (_over_turn_cap or _over_job_cap):
+                    logger.warning(
+                        "Request %s | Wall-clock cap hit (turn %.0fs, job %.0fs); forcing evidence summary",
+                        request_id, time.monotonic() - turn_started_at, time.monotonic() - request_started,
+                    )
+                    _force_evidence_summary()
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
                 if not tool_calls:
                     assistant_content = str(msg.get("content", "") or "")
                     if (is_fast_path and not tool_calls and not action_retry_used
@@ -5625,18 +8681,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         continue
                     if not assistant_content.strip() and not action_retry_used:
                         action_retry_used = True
+                        think_disabled_next = True
                         if is_fast_path:
-                            active_model = "qwen3.5:4b"
+                            fallback_model = _chat_recovery_model(available_models, active_model)
+                            if fallback_model and fallback_model != active_model:
+                                logger.info("Request %s | Fast-path recovery failed; retrying turn on %s", request_id, fallback_model)
+                                active_model = fallback_model
                             is_fast_path = False
-                            logger.info("Request %s | Fast-path recovery failed; retrying turn on qwen3.5:4b", request_id)
                         logger.warning("Request %s | Model returned an empty response; issuing one recovery turn", request_id)
                         if action_required:
-                            recovery_text = (
-                                "Your previous response was empty and nothing was changed. Do the requested work now: "
-                                "call write_file for every file with its exact absolute path and complete content, "
-                                "then verify with read_file. Do not reply with text or a plan only."
-                            )
-                            if _is_website_build_request(action_context):
+                            recovery_text = _empty_action_recovery_message(req.tool_mode, action_context)
+                            if _is_website_build_request(action_context) and not _is_command_action_prompt(action_context):
                                 recovery_text += (
                                     " For this website, create index.html, a CSS stylesheet, and a README.md "
                                     "in a well-named folder under " + HOME_DIR + "/Desktop, then verify each file."
@@ -5652,14 +8707,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         assistant_content = ("The work may be complete, but the model did not produce a final summary. "
                                              "Check the PC state; the actions are listed below.")
                         chat_error = None
-                    if action_required and not _has_mutating_tool_attempt(tool_results):
+                    is_readonly_scan = _is_scan_context
+                    if (action_required and not is_readonly_scan
+                            and not _has_mutating_tool_attempt(tool_results)
+                            and not _is_read_only_action_request(action_context)):
                         max_mutation_recovery = 0 if _is_website_build_request(action_context) else 1
                         if mutation_recovery_turns < max_mutation_recovery:
                             mutation_recovery_turns += 1
                             action_retry_used = True
                             logger.info("Request %s | No change tool; issuing mutation recovery turn %d/%d", request_id, mutation_recovery_turns, max_mutation_recovery)
                             messages.append({"role": "user", "content": _mutation_recovery_message(
-                                mutation_recovery_turns, req.tool_mode)})
+                                mutation_recovery_turns, req.tool_mode, action_context)})
                             continue
                         logger.info("Request %s | No change tool after %d recovery turn(s); returning not_executed", request_id, mutation_recovery_turns)
                     # The clean model answer is the user-facing text; tool cards and the
@@ -5674,39 +8732,73 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                     software_tasks = _chat_software_tasks(tool_results)
                     task_start_error = _chat_software_task_error(tool_results)
                     execution_status = (
-                        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results)
+                        "not_executed" if (action_required and not is_readonly_scan
+                                          and not _is_readonly_investigation_prompt(action_context)
+                                          and not _has_mutating_tool_attempt(tool_results)
+                                          and not actions_taken)
+                        else "not_executed" if (is_readonly_scan and not tool_results)
                         else "task_failed" if task_start_error
                         else "task_queued" if software_tasks
                         else "tools_invoked" if actions_taken
                         else "not_needed"
                     )
-                    if execution_status == "not_needed" and _claims_work_without_tools(final_content, tool_results):
+                    if execution_status == "not_needed" and _claims_work_without_tools(final_content, tool_results, user_prompt):
                         execution_status = "not_executed"
                     if execution_status == "not_executed":
-                        question = _clean_noop_answer(assistant_content)
-                        final_content = _localize_final_answer(
+                        notice = _localize_final_answer(
                             "No PC changes were made: the model did not invoke a change tool.",
                             reply_language,
                         )
+                        # Keep what the user already watched stream in; never replace it
+                        # with only the notice.
+                        model_answer = _localize_final_answer(assistant_content, reply_language).strip()
+                        final_content = _not_executed_content(model_answer, notice)
+                        if not model_answer:
+                            question = _clean_noop_answer(assistant_content)
+                            if question:
+                                final_content += "\n\n" + question
                         if _is_website_build_request(action_context):
                             final_content += "\n\nTip: for heavy website builds on this host, selecting cloud:strong in the app can be faster when a cloud key is configured."
-                        if question:
-                            final_content += "\n\n" + question
                     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
                     logger.info("Request %s | tokens prompt=%d output=%d turns=%d model=%s",
                                 request_id, token_totals["prompt"], token_totals["eval"],
                                 len(tool_results) + 1, active_model)
+                    _conflicts = _claim_conflicts_with_tools(final_content, tool_results)
+                    if (_conflicts and not claim_repair_used and repair_attempts < 3
+                            and not summary_turn_done and (max_turns - turn) > 1):
+                        claim_repair_used = True
+                        repair_attempts += 1
+                        _chat_request_event(
+                            stream_request_id or request_id, "repair",
+                            f"Repair {repair_attempts}/3: contradicted claim ({'; '.join(_conflicts)})",
+                            {"kind": "claim_conflict", "attempt": repair_attempts, "conflicts": _conflicts},
+                        )
+                        messages.append({"role": "user", "content": (
+                            "Grounding correction: " + "; ".join(_conflicts) +
+                            ". Rewrite your answer truthfully using only successful tool results. "
+                            "Do not call any tools now."
+                        )})
+                        continue
+                    if _conflicts:
+                        final_content = _correct_false_claims(final_content, _conflicts)
+                        _chat_request_event(
+                            stream_request_id or request_id, "repair",
+                            "Unverified claim corrected: " + "; ".join(_conflicts),
+                            {"kind": "claim_corrected", "conflicts": _conflicts},
+                        )
                     # Tool details travel in `tool_results`; generating them again as
                     # fenced text in the assistant answer wastes output tokens and the
                     # Android client strips them before display anyway.
                     visible_content = final_content
                     save_message_to_db(req.session_id, "assistant", visible_content)
+                    combined_thinking = "\n\n".join(t for t in thinking_turns if t).strip()
                     _chat_result = {
                         "request_id": request_id,
                         "session_id": req.session_id,
-                        "message": {"role": "assistant", "content": visible_content},
+                        "message": {"role": "assistant", "content": visible_content, **({"thinking": combined_thinking} if combined_thinking else {})},
                         "assistant_text": final_content,
+                        "thinking": combined_thinking,
                         "actions": actions_taken,
                         "tool_results": tool_results,
                         "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1),
@@ -5719,9 +8811,10 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         "requested_model": req.model,
                         "route_reason": ("cloud_fallback_local" if cloud_fallback_used else ("cloud" if _is_cloud_model(active_model) else ("fast_path" if is_fast_path else "strong_path"))),
                         "cloud_fallback_used": cloud_fallback_used,
-                        "grounded_by_tool": bool(tool_results),
+                        "grounded_by_tool": any(not _tool_result_failed(item) for item in tool_results),
                         "software_tasks": software_tasks,
                         "chunking": chunking,
+                        "compaction": _compaction_telemetry(tool_results),
                         "error": task_start_error or ("No change tool was invoked for this action request." if execution_status == "not_executed" else chat_error if not software_tasks else None),
                     }
                     if idempotency_key and chat_idempotency_fingerprint:
@@ -5734,6 +8827,8 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             pass
                     return _chat_result
 
+                repeated_loop_break = False
+                wallclock_stop = False
                 for tc in tool_calls:
                     fn = tc["function"]["name"]
                     raw_args = tc["function"].get("arguments", {})
@@ -5742,6 +8837,29 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         args = {}
                     # Some small models wrap scalar arguments as {type, value}.
                     args = {key: value.get("value") if isinstance(value, dict) and "value" in value else value for key, value in args.items()}
+                    _sig = _tool_call_signature(fn, args)
+                    _curl_sig = _curl_command_signature(str(args.get("command") or "")) if fn == "run_command" else None
+                    recent_tool_sigs.append(_sig)
+                    if recent_tool_sigs.count(_sig) >= 3:
+                        logger.warning("Request %s | Repeated identical tool call detected (%s); stopping loop", request_id, fn)
+                        actions_taken.append(f"loop_guard_stopped({fn})")
+                        repeated_loop_break = True
+                        break
+                    _read_sig = _read_target_signature(fn, args)
+                    if _read_sig:
+                        recent_read_targets.append(_read_sig)
+                        if recent_read_targets.count(_read_sig) >= 4:
+                            logger.warning("Request %s | Repeated read of same target detected (%s); stopping loop", request_id, fn)
+                            actions_taken.append(f"loop_guard_stopped({fn}:target)")
+                            repeated_loop_break = True
+                            break
+                    if (not summary_turn_done and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
+                            and _is_scan_context):
+                        break
+                    if (tool_results and not summary_turn_done
+                            and time.monotonic() - request_started > _job_cap_seconds):
+                        wallclock_stop = True
+                        break
 
                     # Server-side allow-list: never execute a tool the
                     # model was not offered for this request (schemas only
@@ -5758,13 +8876,72 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                             _rejected_msg["tool_call_id"] = tc["id"]
                         messages.append(_rejected_msg)
                         continue
+                    # External security scans are strictly read-only: block file writes,
+                    # background servers, and non-read-only shell commands at dispatch.
+                    if _is_scan_context:
+                        _scan_blocked = fn in {"write_file", "transfer_file", "start_background_command", "start_software_task"}
+                        if fn == "run_command" and not _is_readonly_scan_command(str(args.get("command") or ""), _scan_target_hosts):
+                            _scan_blocked = True
+                        if _scan_blocked:
+                            logger.warning("Request %s | Blocked mutating tool %s during external security scan", request_id, fn)
+                            _rejected = {"error": "Blocked: external security scans are read-only. Do not create files, write local HTML reports, or start servers; use fetch_url/web_search/read-only curl only."}
+                            tool_results.append({"tool": fn, "arguments": args, "output": json.dumps(_rejected), "data": _rejected, "blocked_by_scan_guard": True})
+                            actions_taken.append(f"{fn}(blocked during scan)")
+                            _rejected_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(json.dumps(_rejected))}
+                            if tc.get("id"):
+                                _rejected_msg["tool_call_id"] = tc["id"]
+                            messages.append(_rejected_msg)
+                            continue
+                    # Identical read-only lookups: reuse the earlier result instead of re-running it.
+                    _cache_key = None
+                    if fn in {"fetch_url", "web_search"} and _sig in _executed_tool_cache:
+                        _cache_key = _sig
+                    elif _curl_sig is not None and _curl_sig in _executed_tool_cache:
+                        _cache_key = _curl_sig
+                    if _cache_key is not None:
+                        _cached_output = _executed_tool_cache[_cache_key]
+                        logger.info("Request %s | Reused cached %s result for duplicate call", request_id, fn)
+                        actions_taken.append(f"{fn}(cached duplicate)")
+                        tool_results.append({"tool": fn, "arguments": args, "output": _cached_output, "cached_duplicate": True})
+                        _dup_msg = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(
+                            "[Identical call already completed earlier in this request. Do not call "
+                            + fn + " again; summarize the evidence now.]\n" + _cached_output
+                        )}
+                        if tc.get("id"):
+                            _dup_msg["tool_call_id"] = tc["id"]
+                        messages.append(_dup_msg)
+                        _chat_request_event(stream_request_id or request_id, "tool_result", f"Reused cached {fn}", {"tool": fn, "cached_duplicate": True})
+                        continue
                     # Model-supplied confirm/as_root is self-attestation;
-                    # honor it only when grounded in the user's own prompt.
+                    # honor it only when grounded in the user's own prompt
+                    # (or the user-authored goal a short follow-up continues).
+                    _grounding_text = _user_grounding_text(user_prompt, session_state)
                     for _flag in ("confirm", "as_root"):
-                        if args.get(_flag) and not _confirm_grounded(user_prompt, args):
+                        if args.get(_flag) and not _confirm_grounded(_grounding_text, args):
                             logger.warning("Request %s | Ignored ungrounded %s=true from model tool %s", request_id, _flag, fn)
                             args[_flag] = False
 
+                    _norm_sig = _tool_call_signature(fn, args)
+                    _target_key = _failed_target_key(fn, args)
+                    _is_repeat = (_norm_sig in failed_tool_signatures
+                                  or (_target_key is not None and _target_key in failed_targets))
+                    if _is_repeat and not summary_turn_done and not force_text_turn and (max_turns - turn) > 2:
+                        if blocked_duplicate_attempts < 2:
+                            blocked_duplicate_attempts += 1
+                            _chat_request_event(
+                                stream_request_id or request_id, "repair",
+                                f"Repair {blocked_duplicate_attempts}/2: blocked repeat of failed {fn}",
+                                {"tool": fn, "kind": "duplicate", "attempt": blocked_duplicate_attempts},
+                            )
+                        _guidance = (
+                            "[Self-check] This exact call was already rejected. Do not repeat it; "
+                            "choose a different permitted tool or argument, or ask one short question."
+                        )
+                        _dup_msg = {"role": "tool", "tool_name": fn, "content": _guidance}
+                        if tc.get("id"):
+                            _dup_msg["tool_call_id"] = tc["id"]
+                        messages.append(_dup_msg)
+                        continue
                     if fn not in early_tools:
                         _chat_request_event(stream_request_id or request_id, "tool_started", f"Running {fn}", {"tool": fn})
                     prior_content = None
@@ -5806,9 +8983,50 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         except Exception:
                             pass
                     tool_results.append(result_record)
+                    _failed_now = _tool_result_failed(result_record)
+                    if _failed_now:
+                        failed_tool_signatures.add(_norm_sig)
+                        if _target_key is not None:
+                            failed_targets.add(_target_key)
+                        repair_attempts += 1
+                        if (repair_attempts <= 3 and not summary_turn_done
+                                and not force_text_turn and (max_turns - turn) > 2):
+                            _reason = _tool_failure_reason(result_record)
+                            _chat_request_event(
+                                stream_request_id or request_id, "repair",
+                                f"Repair {repair_attempts}/3: {fn} failed ({_reason})",
+                                {"tool": fn, "kind": "failure", "attempt": repair_attempts, "reason": _reason},
+                            )
+                    _verification = _perform_verification(fn, args, result_record, request_dispatch)
+                    if _verification is not None:
+                        _v_status, _v_detail, _v_record = _verification
+                        if _v_record is not None:
+                            tool_results.append(_v_record)
+                        verification_results.append({"status": _v_status, "detail": _v_detail})
+                        _chat_request_event(
+                            stream_request_id or request_id, "verification",
+                            f"Verification {_v_status}: {_v_detail}",
+                            {"tool": fn, "status": _v_status, "detail": _v_detail},
+                        )
+                    _cacheable = False
+                    if fn == "fetch_url":
+                        _cacheable = not output.startswith("Error fetching")
+                    elif fn == "web_search":
+                        _cacheable = not (isinstance(result, dict) and result.get("error"))
+                    elif fn == "run_command":
+                        _cacheable = (result_record.get("exit_code") == 0 and not result_record.get("timed_out"))
+                    if _cacheable:
+                        _executed_tool_cache[_sig] = output
+                        if _curl_sig is not None:
+                            _executed_tool_cache[_curl_sig] = output
                     _chat_request_event(stream_request_id or request_id, "tool_result", f"Finished {fn}", {"tool": fn, "exit_code": result_record.get("exit_code")})
                     logger.info("Request %s | Tool completed: %s | output_chars=%d", request_id, fn, len(output))
-                    tool_message = {"role": "tool", "tool_name": fn, "content": _safe_tool_excerpt(output)}
+                    _msg_content = _safe_tool_excerpt(output)
+                    if _failed_now and repair_attempts <= 3 and not summary_turn_done and not force_text_turn:
+                        _msg_content += "\n\n" + _repair_guidance(result_record, repair_attempts)
+                    if _verification is not None:
+                        _msg_content += f"\n\n[Verification {_verification[0]}] {_verification[1]}"
+                    tool_message = {"role": "tool", "tool_name": fn, "content": _msg_content}
                     if tc.get("id"):
                         tool_message["tool_call_id"] = tc["id"]
                     messages.append(tool_message)
@@ -5816,6 +9034,31 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
                         chat_error = result["error"]
                         break
 
+                if repeated_loop_break:
+                    chat_error = None
+                    # force the model to summarize with evidence collected so far
+                    messages.append({"role":"user","content":"You repeated the same tool call or target multiple times. Stop calling tools now. Write a short factual summary using only the evidence already collected. If evidence is incomplete, say what is missing."})
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
+                if wallclock_stop and not summary_turn_done:
+                    logger.warning("Request %s | Job wall-clock cap hit mid-batch; forcing evidence summary", request_id)
+                    _force_evidence_summary()
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
+                if (not summary_turn_done
+                        and SCAN_TOOL_ACTION_CAP > 0
+                        and len(actions_taken) >= SCAN_TOOL_ACTION_CAP
+                        and _is_scan_context):
+                    logger.info(
+                        "Request %s | Security scan reached its tool cap (%d actions); forcing evidence-only summary",
+                        request_id, len(actions_taken),
+                    )
+                    _force_evidence_summary()
+                    summary_turn_done = True
+                    force_text_turn = True
+                    continue
                 if chat_error:
                     break
 
@@ -5828,8 +9071,17 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
 
     if max_turns_reached:
         action_lines = "\n".join(f"- {a}" for a in actions_taken) or "- (no tools were run)"
-        fallback = ("I completed the steps below but the model reached its turn limit before writing a final summary:\n"
-                    + action_lines + "\n\nThe changes are already on the PC. Ask me to summarize or continue.")
+        evidence = ""
+        if tool_results:
+            ev_lines = []
+            for item in _select_summary_evidence(tool_results, max_items=4):
+                ev_lines.append(
+                    f"### {item.get('tool','tool')}\n```text\n"
+                    f"{_safe_tool_excerpt(str(item.get('output','')), 1400)}\n```"
+                )
+            evidence = "\n\nCollected evidence:\n" + "\n".join(ev_lines)
+        fallback = ("I stopped before a final summary because the model hit its turn limit.\n"
+                    + "Actions taken:\n" + action_lines + evidence + "\n\nAsk me to summarize these findings.")
         clean_answer = fallback
         chat_error = None
     else:
@@ -5847,34 +9099,71 @@ async def agent_chat(req: ChatReq, idempotency_key: Optional[str] = Header(None,
     software_tasks = _chat_software_tasks(tool_results)
     task_start_error = _chat_software_task_error(tool_results)
     execution_status = (
-        "not_executed" if action_required and not _has_mutating_tool_attempt(tool_results)
+        "not_executed" if (action_required and not _is_scan_context
+                           and not _is_readonly_investigation_prompt(action_context or "")
+                           and not _has_mutating_tool_attempt(tool_results))
         else "task_failed" if task_start_error
         else "task_queued" if software_tasks
         else "tools_invoked" if actions_taken
         else "not_needed"
     )
-    if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results):
+    if execution_status == "not_needed" and _claims_work_without_tools(fallback, tool_results, user_prompt):
         execution_status = "not_executed"
     explicit_tool_request = _is_explicit_tool_request(action_context or "")
-    grounded_by_tool = bool(tool_results)
+    grounded_by_tool = any(not _tool_result_failed(item) for item in tool_results)
+    failed_tools = [item for item in tool_results if _tool_result_failed(item)]
+    if failed_tools and execution_status == "tools_invoked":
+        note = (
+            f"[Tool failure] {len(failed_tools)} tool result(s) failed or were blocked by policy. "
+            "Only report changes as completed when a tool result actually succeeded."
+        )
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        if clean_answer:
+            clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
     if explicit_tool_request and not grounded_by_tool and execution_status == "not_needed":
         note = _no_guess_note()
         fallback = (fallback.rstrip() + "\n\n" + note).strip()
         clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip() if clean_answer else clean_answer
+    _scan_req = _is_scan_context
+    if _scan_req and (not grounded_by_tool or _claims_scan_without_evidence(clean_answer or fallback, tool_results)):
+        note = "[Note: No live scan evidence was collected by tools for this target. Do not treat findings as verified. Use a dedicated scanner/tooling and only report evidence-backed results.]"
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        if clean_answer:
+            clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
+    elif _scan_req and _has_fabricated_scan_claims(clean_answer or fallback, tool_results):
+        note = "[Warning: This scan response made unverified fix/mitigation claims or created local files/servers. An external website cannot be fixed from local files. Treat only raw HTTP/tool observations as factual.]"
+        fallback = (fallback.rstrip() + "\n\n" + note).strip()
+        if clean_answer:
+            clean_answer = (clean_answer.rstrip() + "\n\n" + note).strip()
     if execution_status == "not_executed":
-        bare_text = chat_error or ""
-        question = _clean_noop_answer(bare_text)
-        fallback = _localize_final_answer(
-            "No PC changes were made: the model did not invoke a change tool.",
-            reply_language,
-        )
-        if question:
-            fallback += "\n\n" + question
+        if _is_scan_context:
+            fallback = _localize_final_answer(
+                "I could not complete an evidence-backed scan because the model did not run any inspection tools. No findings were verified.",
+                reply_language,
+            )
+            fallback += "\n\n[Note: No live scan evidence was collected. Do not treat this as a security assessment. A real scan needs tool-based checks (HTTP headers/body, endpoints, auth/cookie behavior) or a dedicated scanner.]"
+        else:
+            notice = _localize_final_answer(
+                "No PC changes were made: the model did not invoke a change tool.",
+                reply_language,
+            )
+            existing = (fallback or "").strip()
+            fallback = _not_executed_content(existing, notice)
+            question = _clean_noop_answer(chat_error or "")
+            if question and question not in fallback:
+                fallback += "\n\n" + question
+    _final_conflicts = _claim_conflicts_with_tools(clean_answer or fallback, tool_results)
+    if _final_conflicts:
+        fallback = _correct_false_claims(fallback, _final_conflicts)
+        if clean_answer:
+            clean_answer = _correct_false_claims(clean_answer, _final_conflicts)
     logger.info("Request %s | execution_status=%s | recovery_turn=%s | mutation_turns=%d | tool_count=%d",
                 request_id, execution_status, action_retry_used, mutation_recovery_turns, len(tool_results))
     save_message_to_db(req.session_id, "assistant", fallback)
+    combined_thinking = "\n\n".join(t for t in thinking_turns if t).strip()
     ollama_metrics = {k: r_json[k] for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count") if k in (r_json or {})} if r_json else {}
-    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback}, "assistant_text": clean_answer, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "ollama": ollama_metrics, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": ("cloud" if _is_cloud_model(active_model) else ("fast" if is_fast_path else "strong")), "model_used": active_model, "requested_model": req.model, "route_reason": ("cloud_fallback_local" if cloud_fallback_used else ("cloud" if _is_cloud_model(active_model) else ("fast_path" if is_fast_path else "strong_path"))), "cloud_fallback_used": cloud_fallback_used, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool}
+    _chat_result = {"request_id": request_id, "session_id": req.session_id, "message": {"role": "assistant", "content": fallback, **({"thinking": combined_thinking} if combined_thinking else {})}, "assistant_text": clean_answer, "thinking": combined_thinking, "actions": actions_taken, "tool_results": tool_results, "ollama_queue_wait_ms": round(ollama_queue_wait_ms, 1), "phase_timings_ms": {"total_ms": round((time.monotonic() - request_started) * 1000, 1), "ollama_wait_ms": round(ollama_queue_wait_ms, 1)}, "ollama": ollama_metrics, "error": task_start_error or chat_error, "execution_status": execution_status, "tool_retry_used": action_retry_used, "model_route": ("cloud" if _is_cloud_model(active_model) else ("fast" if is_fast_path else "strong")), "model_used": active_model, "requested_model": req.model, "route_reason": ("cloud_fallback_local" if cloud_fallback_used else ("cloud" if _is_cloud_model(active_model) else ("fast_path" if is_fast_path else "strong_path"))), "cloud_fallback_used": cloud_fallback_used, "software_tasks": software_tasks, "grounded_by_tool": grounded_by_tool,
+                            "chunking": chunking, "compaction": _compaction_telemetry(tool_results)}
     if idempotency_key and chat_idempotency_fingerprint:
         try:
             with _db() as conn:
@@ -6014,8 +9303,17 @@ async def _verify_written_web_files(tool_results: list) -> list:
             if not target.is_file():
                 continue
             if lower.endswith(".js"):
+                node_bin = shutil.which("node") or shutil.which("nodejs")
+                if not node_bin:
+                    checks.append({
+                        "tool": "verify_web",
+                        "arguments": {"path": path},
+                        "output": f"Syntax check skipped: Node.js is not installed for {path}",
+                        "exit_code": 0,
+                    })
+                    continue
                 proc = await asyncio.create_subprocess_exec(
-                    "node", "--check", str(target),
+                    node_bin, "--check", str(target),
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=20)
@@ -6058,6 +9356,7 @@ async def _verify_written_web_files(tool_results: list) -> list:
                 "arguments": {"path": path},
                 "output": "Web check could not run: " + str(exc)[:300],
                 "error": str(exc)[:300],
+                "exit_code": 1,
             })
     return checks
 
@@ -6152,6 +9451,61 @@ def _chat_request_event(request_id: str, event_type: str, message: str, data: Op
         )
         conn.commit()
     logger.info("Chat job %s | %s | %s", request_id, event_type, message[:240])
+    if event_type in ("started", "completed", "failed", "cancelled", "interrupted"):
+        record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "request_id": request_id, "event": event_type,
+                  "message": _redact_task_text(message)[:300],
+                  "ram_available": _mem_available_bytes()}
+        try:
+            with _db() as conn:
+                row = conn.execute(
+                    "SELECT status,backend,started_at,completed_at,error,payload_json FROM chat_requests WHERE request_id=?",
+                    (request_id,)).fetchone()
+            if row:
+                model = ""
+                try:
+                    model = str(json.loads(row[5] or "{}").get("model") or "")
+                except Exception:
+                    pass
+                record.update({"status": row[0], "backend": row[1], "model": model,
+                               "started_at": row[2], "completed_at": row[3],
+                               "error": (str(row[4])[:300] if row[4] else None)})
+                if row[2] and row[3]:
+                    try:
+                        record["ms"] = int((_parse_timestamp(row[3]) - _parse_timestamp(row[2])) * 1000)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if isinstance(data, dict) and data.get("done_reason"):
+            record["done_reason"] = str(data.get("done_reason"))[:40]
+        _event_log_append(record)
+
+
+def _emit_hermes_event(request_id: str, event_type: str, message: str, data: Optional[dict] = None, seq: Optional[int] = None):
+    """Emit a mapped Hermes event through the existing Bridge chat event store."""
+    payload = dict(data or {})
+    if seq is not None:
+        payload.setdefault("hermes_seq", seq)
+    if event_type == "token":
+        _chat_token_event(request_id, str(message or ""), payload)
+    else:
+        _chat_request_event(request_id, event_type, str(message or ""), payload)
+
+
+def _chat_prompt_from_payload(payload: dict) -> str:
+    prompt = str(payload.get("prompt") or "")
+    if not prompt:
+        msgs = payload.get("messages") or []
+        if isinstance(msgs, list) and msgs:
+            last = msgs[-1] if isinstance(msgs[-1], dict) else {}
+            prompt = str(last.get("content") or "")
+    return prompt
+
+
+def _chat_job_source(idempotency_key: Optional[str]) -> str:
+    key = str(idempotency_key or "")
+    return "command_center" if key.startswith(("ccw-", "paper-")) else "api"
 
 
 def _chat_request_public(request_id: str) -> Optional[dict]:
@@ -6166,8 +9520,14 @@ def _chat_request_public(request_id: str) -> Optional[dict]:
     except (TypeError, ValueError):
         stored_payload = {}
     result.pop("payload_json", None)
-    result.pop("idempotency_key", None)
+    idempo_key = str(result.pop("idempotency_key", None) or "")
     result["job_kind"] = str(stored_payload.get("job_kind") or "chat")
+    prompt = _chat_prompt_from_payload(stored_payload)
+    result["prompt"] = prompt[:20000]
+    result["prompt_preview"] = (prompt[:160] + "...") if len(prompt) > 160 else prompt
+    result["model"] = str(stored_payload.get("model") or "")
+    result["tool_mode"] = str(stored_payload.get("tool_mode") or "")
+    result["source"] = _chat_job_source(idempo_key)
     result["response"] = json.loads(result.pop("response_json")) if result.get("response_json") else None
     created = _parse_timestamp(result.get("created_at"))
     updated = _parse_timestamp(result.get("updated_at"))
@@ -6189,7 +9549,7 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
     """Run a plain conversation turn without tools, server history, or session mutation."""
     _chat_request_event(request_id, "started", "Chat request started.")
     session_id = str(payload.get("session_id") or "default_session")
-    model = str(payload.get("model") or "qwen3.5:4b")
+    model = _resolve_default_local_model(payload.get("model"))
     system_prompt = str(payload.get("system_prompt") or "").strip()
     messages = []
     for item in payload.get("messages") or []:
@@ -6219,39 +9579,93 @@ async def _run_pure_chat_job(request_id: str, payload: dict):
             max_chars=prompt_budget_chars,
             allow_file=False,
             on_progress=lambda message: _chat_request_event(request_id, "progress", message),
+            model=model,
         )
         last = {**last, "content": condensed}
         if meta.get("mode") not in (None, "none"):
             _chat_request_event(request_id, "progress", "Large prompt condensed for this model.", meta)
+    images = [img for img in (payload.get("images") or []) if isinstance(img, str) and img]
+    if images:
+        last = {**last, "images": images}
+        yolo_note = await asyncio.to_thread(_yolo_evidence_text, images)
+        if yolo_note:
+            system_prompt = (system_prompt + "\n\n" + yolo_note).strip()
+            _chat_request_event(request_id, "progress", "Local YOLO image evidence prepared.")
     history_budget = max(600, int(num_ctx * 3.0) - (len(system_prompt) + len(last["content"])))
     history = _fit_history(history_input, history_budget)
-    ollama_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]
+    ollama_messages = _fit_ollama_messages(
+        _normalize_ollama_messages(([{"role": "system", "content": system_prompt}] if system_prompt else []) + history + [last]),
+        model,
+        [],
+    )
+    think = await _resolve_think(model, payload.get("think"))
     ollama_payload = {
         "model": model,
         "messages": ollama_messages,
         "stream": True,
-        "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
+        "think": think,
         "options": {
             "num_ctx": num_ctx,
-            "num_predict": OLLAMA_NUM_PREDICT,
+            "num_predict": max(1024, OLLAMA_NUM_PREDICT) if think else OLLAMA_NUM_PREDICT,
             "temperature": OLLAMA_TEMPERATURE,
         },
     }
+    think_emit, think_flush = _make_token_emitter(request_id, "thinking")
     emit, flush = _make_token_emitter(request_id)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_REQUEST_TIMEOUT_SECONDS, connect=10.0)) as client:
         try:
-            message, stats, error = await _post_ollama_stream(client, ollama_payload, emit)
+            message, stats, error = await _post_ollama_stream(
+                client, ollama_payload, emit, None, think_emit)
         finally:
+            think_flush()
             flush()
+        if error and (_is_context_overflow_error(error) or "no user query found in messages" in str(error).lower()):
+            # One context-safe retry: system prompt + newest user turn only.
+            compact_system = str(system_prompt or "")[:2000]
+            compact_user = str(last.get("content") or "")
+            _, retry_budget = _prompt_char_budget(model, compact_system, [], [])
+            retry_messages = _normalize_ollama_messages(
+                ([{"role": "system", "content": compact_system}] if compact_system else [])
+                + [{"role": "user", "content": compact_user[: max(400, retry_budget - 200)]}]
+            )
+            retry_payload = dict(ollama_payload)
+            retry_payload["messages"] = _fit_ollama_messages(retry_messages, model, [])
+            _chat_request_event(request_id, "progress", "Retrying the prompt with a compact context.")
+            message, stats, error = await _post_ollama_stream(
+                client, retry_payload, emit, None, think_emit)
+            think_flush()
+            flush()
+        if not error and think and not _strip_template_tokens(str((message or {}).get("content") or "")).strip():
+            # Reasoning consumed the token budget before writing an answer;
+            # retry once without thinking so the reply is never empty.
+            first_thinking = str((message or {}).get("thinking") or "")
+            retry_payload = dict(ollama_payload)
+            retry_payload["think"] = False
+            retry_payload["options"] = {**ollama_payload["options"], "num_predict": OLLAMA_NUM_PREDICT}
+            retry_payload["messages"] = _fit_ollama_messages(
+                _normalize_ollama_messages(list(ollama_messages) + [{
+                    "role": "user", "content": "Give the final answer now, clearly and concisely."
+                }]), model, [])
+            _chat_request_event(request_id, "progress", "Thinking finished without an answer; requesting a concise final answer.")
+            message2, stats2, error2 = await _post_ollama_stream(client, retry_payload, emit, None, think_emit)
+            think_flush()
+            flush()
+            if not error2 and message2:
+                if first_thinking and not message2.get("thinking"):
+                    message2["thinking"] = first_thinking
+                message, stats = message2, stats2 or stats
     if error:
         raise RuntimeError(error)
     answer = _strip_template_tokens(str((message or {}).get("content") or ""))
+    thinking = _strip_template_tokens(str((message or {}).get("thinking") or ""))
     now = datetime.now(timezone.utc).isoformat()
     result = {
         "request_id": request_id,
         "session_id": session_id,
         "assistant_text": answer,
-        "message": {"role": "assistant", "content": answer},
+        "thinking": thinking,
+        "think_used": bool(think),
+        "message": {"role": "assistant", "content": answer, "thinking": thinking},
         "actions": [],
         "tool_results": [],
         "execution_status": "answered",
@@ -6291,8 +9705,205 @@ async def _run_plan_job(request_id: str, payload: dict):
     })
 
 
-async def _run_chat_request(request_id: str, stable_task_key: str):
+def _hermes_result(request_id: str, payload: dict, outcome: dict) -> dict:
+    """Shape a Hermes outcome like the existing Bridge chat response contract."""
+    status = str(outcome.get("status") or "failed")
+    text = str(outcome.get("assistant_text") or "")
+    tool_results = [item for item in (outcome.get("tool_results") or []) if isinstance(item, dict)][:20]
+    execution_status = {
+        "completed": "tools_invoked" if tool_results else "answered",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "interrupted": "interrupted",
+    }.get(status, "failed")
+    return {
+        "request_id": request_id,
+        "session_id": str(payload.get("session_id") or "default_session"),
+        "message": {"role": "assistant", "content": text},
+        "assistant_text": text,
+        "actions": [str(item.get("tool")) for item in tool_results if item.get("tool")],
+        "tool_results": tool_results,
+        "ollama": {},
+        "hermes": {
+            "run_id": outcome.get("run_id"),
+            "status": status,
+            "usage": outcome.get("usage") or {},
+            "runtime": outcome.get("runtime") or {},
+        },
+        "error": outcome.get("error"),
+        "execution_status": execution_status,
+        "model_route": "hermes",
+        "model_used": f"hermes:{hb.model_name()}",
+        "requested_model": str(payload.get("model") or hb.model_name()),
+        "backend": "hermes",
+        "hermes_run_id": str(outcome.get("run_id") or ""),
+        "software_tasks": [],
+        "grounded_by_tool": any(not _tool_result_failed(item) for item in tool_results),
+        "tool_retry_used": False,
+    }
+
+
+def _finalize_hermes_chat(request_id: str, payload: dict, outcome: dict) -> dict:
+    """Persist the terminal Hermes outcome and publish its final event."""
+    result = _hermes_result(request_id, payload, outcome)
+    status = str(outcome.get("status") or "failed")
+    db_status = {"completed": "completed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "failed")
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status=?,response_json=?,error=?,backend='hermes',hermes_run_id=?,updated_at=?,completed_at=? WHERE request_id=?",
+            (db_status, json.dumps(result, ensure_ascii=False, default=str), str(result.get("error") or "")[:2000],
+             result["hermes_run_id"], now, now, request_id),
+        )
+        conn.commit()
+    event_type = {"completed": "completed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "failed")
+    message = {
+        "completed": "Hermes Agent run completed.",
+        "cancelled": "Hermes Agent run cancelled.",
+        "interrupted": "Hermes Agent run interrupted.",
+    }.get(status, "Hermes Agent run failed.")
+    _chat_request_event(request_id, event_type, message, {
+        "execution_status": result["execution_status"],
+        "hermes_run_id": result["hermes_run_id"],
+        "model_used": result["model_used"],
+    })
+    return result
+
+
+def _record_hermes_run(request_id: str, run_id: str) -> None:
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET backend='hermes',hermes_run_id=?,updated_at=? WHERE request_id=?",
+            (run_id, datetime.now(timezone.utc).isoformat(), request_id),
+        )
+        conn.commit()
+
+
+def _hermes_emit(request_id: str):
+    def emit(event_type, message, data=None, seq=None):
+        _emit_hermes_event(request_id, event_type, message, data, seq)
+    return emit
+
+
+async def _run_hermes_chat_job(request_id: str, payload: dict) -> dict:
+    """Durable Hermes Agent runner for one persisted Bridge chat job."""
+    _chat_request_event(request_id, "started", "Hermes Agent execution started.")
+    _chat_token_event(request_id, "Starting on your request — the Hermes agent will do the work on the PC and report back.\n")
+    outcome = await hb.run_chat_job(
+        request_id, payload, emit=_hermes_emit(request_id),
+        stop_requested=lambda: request_id in HERMES_STOP_REQUESTS,
+        on_run_created=lambda run_id: _record_hermes_run(request_id, run_id),
+    )
+    return _finalize_hermes_chat(request_id, payload, outcome)
+
+
+def _hermes_last_seq(request_id: str) -> Optional[int]:
+    """Highest Hermes SSE sequence recorded for a job, for replay-free reattach."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT data_json FROM chat_request_events WHERE request_id=? ORDER BY event_id DESC LIMIT 200",
+            (request_id,),
+        ).fetchall()
+    best: Optional[int] = None
+    for (raw,) in rows:
+        try:
+            data = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            continue
+        seq = data.get("hermes_seq") if isinstance(data, dict) else None
+        if isinstance(seq, int) and (best is None or seq > best):
+            best = seq
+    return best
+
+
+def _mark_hermes_recovery_interrupted(request_id: str, message: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            "UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
+            (message, now, request_id),
+        )
+        conn.commit()
+    _chat_request_event(request_id, "interrupted", message)
+
+
+async def _resume_hermes_chat_job(request_id: str, payload: dict, run_id: str, last_seq: Optional[int]) -> None:
+    """Reattach to a Hermes run after a Bridge restart and finish the Bridge row."""
     try:
+        outcome = await hb.resume_chat_job(
+            run_id, last_seq, emit=_hermes_emit(request_id),
+            stop_requested=lambda: request_id in HERMES_STOP_REQUESTS,
+        )
+        _finalize_hermes_chat(request_id, payload, outcome)
+    except asyncio.CancelledError:
+        if request_id not in HERMES_STOP_REQUESTS:
+            _chat_request_event(request_id, "recovering", "Bridge stopping; the Hermes run stays durable and will be reattached on restart.")
+            raise
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
+                ("Cancelled while reattached to a Hermes run. Inspect its events before retrying.", now, request_id),
+            )
+            conn.commit()
+        _chat_request_event(request_id, "interrupted", "Reattached Hermes execution stopped; inspect events before retrying.")
+        raise
+    except Exception as exc:
+        now = datetime.now(timezone.utc).isoformat()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE chat_requests SET status='failed',error=?,updated_at=?,completed_at=? WHERE request_id=?",
+                (str(exc)[:2000], now, now, request_id),
+            )
+            conn.commit()
+        _chat_request_event(request_id, "failed", str(exc))
+        logger.exception("Resumed Hermes chat job %s failed", request_id)
+    finally:
+        # Recovery tasks do not hold a CHAT_RUN_SLOTS permit; only clean up
+        # the runner bookkeeping owned by this task.
+        CHAT_REQUEST_RUNNERS.pop(request_id, None)
+        HERMES_STOP_REQUESTS.discard(request_id)
+
+async def _recover_hermes_chat(request_id: str, run_id: str) -> None:
+    """Restart recovery for one running Hermes-backed chat job."""
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT payload_json FROM chat_requests WHERE request_id=?", (request_id,)).fetchone()
+    try:
+        payload = json.loads(row["payload_json"]) if row else {"session_id": "default_session"}
+    except (TypeError, ValueError):
+        payload = {"session_id": "default_session"}
+    if not run_id:
+        _mark_hermes_recovery_interrupted(request_id, "Bridge restarted but no Hermes run id was recorded; the run cannot be found. Inspect the PC before retrying.")
+        return
+    try:
+        status = await hb.get_run_status(run_id)
+    except hb.HermesError as exc:
+        _mark_hermes_recovery_interrupted(
+            request_id,
+            "Bridge restarted while this Hermes run was active and the Hermes gateway is unreachable ("
+            + hb.safe_text(exc, 300) + "). Inspect the PC and retry.",
+        )
+        return
+    if status is None:
+        _finalize_hermes_chat(request_id, payload, hb.outcome_from_status(run_id, None))
+        return
+    state = str(status.get("status") or "")
+    if state in hb.TERMINAL_STATUSES:
+        _finalize_hermes_chat(request_id, payload, hb.outcome_from_status(run_id, status))
+        return
+    last_seq = _hermes_last_seq(request_id)
+    _chat_request_event(request_id, "recovered", "Bridge restarted; reattaching to the running Hermes run.",
+                        {"run_id": run_id, "last_seq": last_seq})
+    CHAT_REQUEST_RUNNERS[request_id] = asyncio.create_task(_resume_hermes_chat_job(request_id, payload, run_id, last_seq))
+
+
+async def _run_chat_request(request_id: str, stable_task_key: str):
+    payload: dict = {}
+    slot_acquired = False
+    try:
+        await CHAT_RUN_SLOTS.acquire()
+        slot_acquired = True
         with _db() as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT payload_json,status FROM chat_requests WHERE request_id=?", (request_id,)).fetchone()
@@ -6309,6 +9920,9 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
             return
         if job_kind == "pure_chat":
             await _run_pure_chat_job(request_id, payload)
+            return
+        if str(payload.get("backend") or "ollama") == "hermes":
+            await _run_hermes_chat_job(request_id, payload)
             return
         _chat_request_event(request_id, "started", "Background chat execution started.")
         # Show real text in the chat bubble immediately. On this host prompt evaluation
@@ -6401,17 +10015,25 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         )
         child_tasks = result.get("software_tasks") or []
         task_id = child_tasks[0].get("task_id", "") if child_tasks and isinstance(child_tasks[0], dict) else ""
-        status = "delegated" if task_id else "completed"
+        error_text = str(result.get("error") or "")[:2000]
+        status = "delegated" if task_id else ("failed" if error_text else "completed")
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status=?,response_json=?,task_id=?,error=?,updated_at=?,completed_at=? WHERE request_id=?",
-                         (status, json.dumps(result, ensure_ascii=False, default=str), task_id, str(result.get("error") or "")[:2000], now, now, request_id))
+                         (status, json.dumps(result, ensure_ascii=False, default=str), task_id, error_text, now, now, request_id))
             conn.commit()
         if task_id:
             _chat_request_event(request_id, "delegated", "Chat request delegated to a durable software task.", {"task_id": task_id})
+        elif status == "failed":
+            _chat_request_event(request_id, "failed", "Background chat request ended with an error.", {"error": error_text[:300]})
         else:
             _chat_request_event(request_id, "completed", "Background chat request completed.", {"execution_status": result.get("execution_status")})
     except asyncio.CancelledError:
+        if str(payload.get("backend") or "ollama") == "hermes" and request_id not in HERMES_STOP_REQUESTS:
+            # Bridge shutdown/restart: the Hermes run is durable and startup recovery
+            # reattaches to it. Marking the row interrupted here would orphan the run.
+            _chat_request_event(request_id, "recovering", "Bridge stopping; the Hermes run stays durable and will be reattached on restart.")
+            raise
         now = datetime.now(timezone.utc).isoformat()
         with _db() as conn:
             conn.execute("UPDATE chat_requests SET status='interrupted',error=?,updated_at=? WHERE request_id=? AND status='running'",
@@ -6428,6 +10050,8 @@ async def _run_chat_request(request_id: str, stable_task_key: str):
         _chat_request_event(request_id, "failed", str(exc))
         logger.exception("Chat job %s failed", request_id)
     finally:
+        if slot_acquired:
+            CHAT_RUN_SLOTS.release()
         CHAT_REQUEST_RUNNERS.pop(request_id, None)
 
 
@@ -6447,6 +10071,17 @@ async def _enqueue_stored_request(payload: dict, idempotency_key: Optional[str])
     request_id = str(uuid.uuid4())
     stable_key = idempotency_key or f"chat-job-{request_id}"
     job_kind = str(payload.get("job_kind") or "chat")
+    backend = str(payload.get("backend") or "ollama").strip().lower()
+    if backend not in {"ollama", "hermes"}:
+        raise HTTPException(status_code=400, detail="Invalid backend; use 'ollama' or 'hermes'.")
+    payload["backend"] = backend
+    if backend == "hermes":
+        if job_kind != "chat":
+            raise HTTPException(status_code=400, detail="The Hermes backend is only available for chat jobs; plan and pure-chat keep their existing pipelines.")
+        if payload.get("images"):
+            raise HTTPException(status_code=400, detail="The Hermes backend does not accept image inputs; use Bridge Fast for vision requests.")
+        if not hb.configured():
+            raise HTTPException(status_code=503, detail="Hermes backend is not configured on this Bridge.")
     prompt_class = "plan" if job_kind == "plan" else _classify_prompt(str(payload.get("prompt") or ""))
     try:
         with _db() as conn:
@@ -6495,6 +10130,11 @@ async def enqueue_pure_chat_request(req: PureChatReq, idempotency_key: Optional[
             if isinstance(item, dict) and item.get("role") == "user":
                 prompt = str(item.get("content") or "").strip()
                 break
+    images = req.images or []
+    if len(images) > 4 or any(not isinstance(image, str) for image in images):
+        raise HTTPException(status_code=400, detail="images must contain at most four base64 strings.")
+    if sum(len(image) for image in images) > 16 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Encoded images are limited to 16 MB total.")
     payload = {
         "session_id": req.session_id,
         "model": req.model,
@@ -6503,10 +10143,11 @@ async def enqueue_pure_chat_request(req: PureChatReq, idempotency_key: Optional[
         "prompt": prompt or "Hello",
         "system_prompt": req.system_prompt,
         "messages": req.messages,
-        "images": None,
+        "images": images or None,
         "allowed_tools": None,
         "plan_approved": False,
         "language": "",
+        "think": req.think,
     }
     return await _enqueue_stored_request(payload, idempotency_key)
 
@@ -6527,6 +10168,45 @@ async def enqueue_plan_request(req: PlanReq, idempotency_key: Optional[str] = He
         "language": "",
     }
     return await _enqueue_stored_request(payload, idempotency_key)
+
+
+@app.get("/api/chat/jobs")
+def list_chat_requests(limit: int = Query(30, ge=1, le=200), status: Optional[str] = None):
+    "List recent chat jobs (read only) so UIs can stay synced."
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        if status:
+            rows = conn.execute(
+                "SELECT request_id, session_id, status, created_at, updated_at, started_at, completed_at, error, idempotency_key FROM chat_requests WHERE status=? ORDER BY created_at DESC LIMIT ?",
+                (status, limit)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT request_id, session_id, status, created_at, updated_at, started_at, completed_at, error, idempotency_key FROM chat_requests ORDER BY created_at DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+    items = []
+    for row in rows:
+        d = dict(row)
+        idempo_key = str(d.pop('idempotency_key', None) or '')
+        try:
+            with _db() as conn2:
+                conn2.row_factory = sqlite3.Row
+                r2 = conn2.execute("SELECT payload_json FROM chat_requests WHERE request_id=?", (d['request_id'],)).fetchone()
+            payload = json.loads((r2['payload_json'] if r2 else '') or '{}')
+        except Exception:
+            payload = {}
+        prompt = _chat_prompt_from_payload(payload)
+        d['prompt'] = prompt[:20000]
+        d['prompt_preview'] = (prompt[:160] + '...') if len(prompt) > 160 else prompt
+        d['model'] = payload.get('model') or ''
+        d['tool_mode'] = payload.get('tool_mode') or ''
+        d['job_kind'] = payload.get('job_kind') or 'chat'
+        d['source'] = _chat_job_source(idempo_key)
+        d['status_url'] = f"/api/chat/jobs/{d['request_id']}"
+        d['events_url'] = f"/api/chat/jobs/{d['request_id']}/events"
+        items.append(d)
+    return {"jobs": items, "count": len(items)}
 
 
 @app.get("/api/chat/jobs/{request_id}")
@@ -6606,6 +10286,29 @@ async def cancel_chat_request(request_id: str):
             runner.cancel()
         _chat_request_event(request_id, "cancelled", "Cancelled before execution started.")
         return {"request_id": request_id, "status": "cancelled", "cancelled": True}
+    if str(row.get("backend") or "ollama") == "hermes":
+        HERMES_STOP_REQUESTS.add(request_id)
+        try:
+            if row.get("hermes_run_id"):
+                await hb.stop_run(str(row["hermes_run_id"]))
+            if runner and not runner.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(runner), timeout=HERMES_STOP_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    runner.cancel()
+                    await asyncio.gather(runner, return_exceptions=True)
+                except Exception:
+                    pass
+        finally:
+            HERMES_STOP_REQUESTS.discard(request_id)
+        row = _chat_request_public(request_id)
+        return {
+            "request_id": request_id,
+            "status": row["status"],
+            "cancelled": row["status"] == "cancelled",
+            "detail": ("Hermes run stopped and reconciled." if row["status"] == "cancelled"
+                       else "Hermes stop was requested; the run may need reconciliation before retrying."),
+        }
     if runner and not runner.done():
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
@@ -6619,8 +10322,17 @@ async def recover_persisted_work():
     with _db() as conn:
         conn.row_factory = sqlite3.Row
         queued_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='queued' ORDER BY created_at").fetchall()
-        running_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='running' ORDER BY created_at").fetchall()
+        running_chats = conn.execute("SELECT request_id,idempotency_key FROM chat_requests WHERE status='running' AND backend!='hermes' ORDER BY created_at").fetchall()
+        running_hermes = conn.execute("SELECT request_id,hermes_run_id FROM chat_requests WHERE status='running' AND backend='hermes' ORDER BY created_at").fetchall()
+        paper_jobs = conn.execute("SELECT job_id FROM paper_jobs WHERE status IN ('queued','running') ORDER BY created_at").fetchall()
         resumable = conn.execute("SELECT task_id,idempotency_key,phase,error,steps_used,max_steps FROM software_tasks WHERE status='paused' AND (phase='recovered_after_restart' OR error LIKE 'Server is stopping%') ORDER BY created_at").fetchall()
+    for row in running_hermes:
+        await _recover_hermes_chat(row["request_id"], str(row["hermes_run_id"] or ""))
+    for row in paper_jobs:
+        job_id = row["job_id"]
+        if job_id not in PAPER_JOB_RUNNERS:
+            _paper_event(job_id, "recovered", "Bridge restarted; resuming from the last finished chunk.")
+            PAPER_JOB_RUNNERS[job_id] = asyncio.create_task(_run_paper_job(job_id))
     for row in queued_chats[:MAX_PENDING_CHAT_REQUESTS]:
         _schedule_chat_request(row["request_id"], row["idempotency_key"] or f"chat-job-{row['request_id']}")
     # A `running` chat job from a previous process is only safe to replay when no
@@ -6656,7 +10368,7 @@ async def recover_persisted_work():
         logger.warning("Deferred %d queued chat requests beyond the capacity limit on startup.", len(queued_chats) - MAX_PENDING_CHAT_REQUESTS)
     for row in resumable:
         unresolved = _task_unresolved_tool_name(row["task_id"]) if _task_has_unresolved_tool(row["task_id"]) else ""
-        safe_retry = not unresolved or unresolved in {"read_file", "list_files", "get_system_status", "list_processes", "web_search", "fetch_url"}
+        safe_retry = not unresolved or unresolved in {"read_file", "list_files", "get_system_status", "list_processes", "web_search", "fetch_url", "detect_objects"}
         if safe_retry and int(row["steps_used"]) < int(row["max_steps"]):
             _task_event(row["task_id"], "recovered", "Automatically resumed after restart; the last operation was read-only or fully recorded.", {"unresolved_tool": unresolved})
             _task_update(row["task_id"], status="queued", phase="queued", error="")
@@ -6746,34 +10458,46 @@ def _sweep_stale_records():
 def _auto_resume_budget_task() -> bool:
     """Extend and resume one budget-exhausted task still missing files.
 
-    Small models need several 120-step budgets for a huge build; chaining
+    Small models need several step budgets for a huge build; chaining
     successor tasks by hand (or losing the task when the pause sweeper
-    expires it) was the norm. Automatic bounded extension (at most 120
-    steps per resume, never past SOFTWARE_TASK_RESUME_MAX_STEPS total)
-    keeps one durable task grinding until its requested files exist or
-    the hard ceiling is reached.
+    expires it) was the norm. Automatic bounded extension (at most
+    SOFTWARE_TASK_RESUME_STEP_INCREMENT steps per resume, never past
+    SOFTWARE_TASK_RESUME_MAX_STEPS total) keeps one durable task grinding
+    until its requested files exist or the hard ceiling is reached.
     """
     if SOFTWARE_TASK_RUNNERS or _resource_pressure():
         return False
     with _db() as conn:
         rows = conn.execute(
-            "SELECT task_id FROM software_tasks WHERE status='paused' AND phase='budget_exhausted' ORDER BY updated_at"
+            "SELECT task_id FROM software_tasks WHERE status='paused' "
+            "AND phase IN ('budget_exhausted', 'time_budget_exhausted') ORDER BY updated_at"
         ).fetchall()
     for row in rows or []:
         task_id = row[0]
         task = _task_row(task_id)
         if not task or task_id in SOFTWARE_TASK_RUNNERS:
             continue
-        if int(task.get("max_steps") or 0) >= SOFTWARE_TASK_RESUME_MAX_STEPS:
-            continue
         _, missing = _task_files_status(task)
         if not missing:
             continue
-        next_steps = min(int(task["max_steps"]) + 120, SOFTWARE_TASK_RESUME_MAX_STEPS)
-        _task_event(task_id, "budget_extended", f"Auto-extending step budget {task['max_steps']} -> {next_steps} with {len(missing)} requested file(s) still missing; resuming automatically.", {"max_steps": next_steps})
-        _task_update(task_id, max_steps=next_steps, status="queued", phase="queued", error="")
+        updates = {}
+        if int(task.get("max_steps") or 0) < SOFTWARE_TASK_RESUME_MAX_STEPS:
+            updates["max_steps"] = min(
+                int(task["max_steps"]) + SOFTWARE_TASK_RESUME_STEP_INCREMENT,
+                SOFTWARE_TASK_RESUME_MAX_STEPS)
+        age = (datetime.now(timezone.utc)
+               - datetime.fromisoformat(str(task["created_at"]).replace("Z", "+00:00"))).total_seconds()
+        if task.get("phase") == "time_budget_exhausted" or age >= int(task["max_seconds"]):
+            next_seconds = max(int(task["max_seconds"]), int(age)) + SOFTWARE_TASK_RESUME_SECONDS_INCREMENT
+            if next_seconds > SOFTWARE_TASK_MAX_SECONDS:
+                continue
+            updates["max_seconds"] = next_seconds
+        if not updates:
+            continue
+        _task_event(task_id, "budget_extended", f"Auto-extending budget for task with {len(missing)} requested file(s) still missing; resuming automatically.", updates)
+        _task_update(task_id, **updates, status="queued", phase="queued", error="")
         SOFTWARE_TASK_RUNNERS[task_id] = asyncio.create_task(_run_software_task(task_id))
-        logger.info("Auto-extended and resumed budget-exhausted software task %s to %s steps", task_id, next_steps)
+        logger.info("Auto-extended and resumed budget-exhausted software task %s with %s", task_id, updates)
         return True
     return False
 
@@ -6806,7 +10530,15 @@ async def _stale_record_sweeper():
 def recover_records_after_restart() -> None:
     """Mark records left running by a previous process as interrupted/paused."""
     with _db() as conn:
-        conn.execute("UPDATE chat_requests SET status='interrupted', error='Server restarted while the chat request was running. Inspect its events before retrying.', updated_at=datetime('now') WHERE status='running'")
+        running_ids = [row[0] for row in conn.execute("SELECT request_id FROM chat_requests WHERE status='running'").fetchall()]
+        for request_id in running_ids:
+            # A Hermes run reattached by recover_persisted_work keeps its live runner.
+            if request_id in CHAT_REQUEST_RUNNERS:
+                continue
+            conn.execute(
+                "UPDATE chat_requests SET status='interrupted', error='Server restarted while the chat request was running. Inspect its events before retrying.', updated_at=datetime('now') WHERE request_id=? AND status='running'",
+                (request_id,),
+            )
         conn.execute("UPDATE jobs SET status='interrupted', updated_at=datetime('now') WHERE status IN ('queued','running')")
         conn.execute("UPDATE software_tasks SET status='paused', phase='recovered_after_restart', error='Server restarted. Review recent events and the active job before resuming.', updated_at=datetime('now') WHERE status IN ('queued','running','verifying')")
         conn.commit()
@@ -6837,15 +10569,15 @@ class SoftwareTaskReq(BaseModel):
     model: str = "qwen3.5:4b"
     agent_role: str = "auto"
     use_worktree: bool = True
-    max_steps: int = Field(default=24, ge=4, le=120)
-    max_seconds: int = Field(default=21600, ge=300, le=86400)
+    max_steps: int = Field(default=24, ge=4, le=SOFTWARE_TASK_MAX_STEPS)
+    max_seconds: int = Field(default=21600, ge=300, le=SOFTWARE_TASK_MAX_SECONDS)
     parent_task_id: str = Field(default="", max_length=160)
 
 
 class SoftwareTaskResumeReq(BaseModel):
     message: str = Field(default="", max_length=4000)
-    additional_steps: int = Field(default=0, ge=0, le=120)
-    additional_seconds: int = Field(default=0, ge=0, le=86400)
+    additional_steps: int = Field(default=0, ge=0, le=SOFTWARE_TASK_RESUME_MAX_STEPS)
+    additional_seconds: int = Field(default=0, ge=0, le=SOFTWARE_TASK_MAX_SECONDS)
 
 
 def _task_row(task_id: str) -> Optional[dict]:
@@ -7082,7 +10814,121 @@ def _rescue_verification_due(task: dict, cwd: str = "") -> bool:
     return bool(existing) and not missing
 
 
-def _task_prompt(task: dict) -> str:
+def _task_tool_schemas(planning: bool) -> list:
+    """Tool schemas for a task step, compacted to fit a small context window.
+
+    The uncompacted software-task schemas are ~2000 tokens; on a 3072-token
+    model that leaves almost nothing for the prompt and the answer, so the
+    model silently truncates the objective. Compact prose keeps the same
+    parameter structure at roughly a third of the size.
+    """
+    tools = SOFTWARE_TASK_PLAN_TOOLS if planning else SOFTWARE_TASK_TOOLS
+    return _compact_tools(tools) if MINIMAL_TOOL_SCHEMAS_ENABLED else tools
+
+
+def _fit_task_prompt(prompt: str, model: str, system: str, tools: list) -> str:
+    """Keep one task step inside the model's effective context window.
+
+    Long-task state and events can grow past a small model's window. The
+    prompt is trimmed head+tail with an explicit marker rather than silently
+    overflowing, because Ollama truncates from the front without telling the
+    model that content was lost.
+    """
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system) + _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    reserve = min(1400, max(384, int(num_ctx * 0.30)))
+    available = max(256, num_ctx - used - reserve)
+    budget_chars = max(1200, int(available * 3.2))
+    if len(prompt) <= budget_chars:
+        return prompt
+    head = int(budget_chars * 0.62)
+    tail = max(200, budget_chars - head - 120)
+    return (
+        prompt[:head].rstrip()
+        + "\n[... middle of the task brief omitted to fit the model window; "
+          "read TASK_OBJECTIVE.md or the task state file in the workspace for full detail ...]\n"
+        + prompt[-tail:].lstrip()
+    )
+
+
+def _task_objective_deliverables(objective: str, limit: int = 24) -> list:
+    """File names named anywhere in the full objective, in first-seen order.
+
+    When the objective must be shortened for a small context window, the model
+    still needs to know every deliverable it is responsible for. Names are
+    recovered from backticked tokens, absolute paths, and workspace-relative
+    paths, then reduced to basenames to stay compact.
+    """
+    text = str(objective or "")
+    names = []
+    candidates = re.findall(r"`([^`\n]{1,120})`", text)
+    candidates += re.findall(r"[A-Za-z0-9_./~\-]+\.[A-Za-z0-9]{1,8}", text)
+    for candidate in candidates:
+        value = candidate.strip().strip(".,;:()")
+        if not value or "/" in value.strip("/") and value.endswith("/"):
+            continue
+        base = os.path.basename(value.rstrip("/"))
+        if not base or "." not in base:
+            continue
+        extension = os.path.splitext(base)[1].lower()
+        if extension not in _REQUESTED_FILE_EXTENSIONS:
+            continue
+        if base not in names:
+            names.append(base)
+        if len(names) >= limit:
+            break
+    return names
+
+
+def _task_objective_inline(task: dict, budget_chars: Optional[int] = None) -> str:
+    """Objective text for the per-step prompt, bounded to the model window.
+
+    A week-scale prompt can be far larger than a 3072-token local context.
+    The complete objective is persisted in the task workspace so the model can
+    re-read it with read_file, while the per-step prompt keeps the opening, a
+    compact list of every deliverable named in the full text, and a pointer to
+    the saved file.
+    """
+    objective = str(task.get("objective") or "")
+    limit = SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS if budget_chars is None else max(400, int(budget_chars))
+    if len(objective) <= limit:
+        return objective
+    workspace = str(task.get("worktree_path") or task.get("workspace") or "")
+    deliverables = _task_objective_deliverables(objective)
+    deliverable_line = ("\nDeliverables named in the full objective: " + ", ".join(deliverables)
+                        if deliverables else "")
+    if not workspace:
+        return objective[:limit] + deliverable_line + "\n[objective truncated]"
+    target = os.path.join(workspace, "TASK_OBJECTIVE.md")
+    try:
+        os.makedirs(workspace, exist_ok=True)
+        current = ""
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8", errors="replace") as handle:
+                current = handle.read()
+        if current != objective:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(objective)
+    except OSError:
+        return objective[:limit] + deliverable_line + "\n[objective truncated]"
+    return (
+        objective[:limit].rstrip()
+        + deliverable_line
+        + f"\n[Full objective saved at {target}. Read that file with read_file before relying on details "
+          "beyond this excerpt.]"
+    )
+
+
+def _task_prompt_char_budget(model: str, system: str, tools: list) -> int:
+    """Characters of task prompt that still fit beside the schemas and answer."""
+    num_ctx = _effective_num_ctx(model)
+    used = _estimate_tokens(system) + _estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    reserve = min(1200, max(400, int(num_ctx * 0.26)))
+    available = max(320, num_ctx - used - reserve)
+    return max(1600, int(available * 3.2))
+
+
+def _task_prompt(task: dict, prompt_chars: Optional[int] = None) -> str:
     events = _task_recent_events(task["task_id"], 10)
     trail = []
     for event in events:
@@ -7094,7 +10940,6 @@ def _task_prompt(task: dict) -> str:
             trail.append(f"{event['event_type']}: {event['message']}\n{detail[:350]}")
         else:
             trail.append(f"{event['event_type']}: {event['message']}")
-    history = "\n\n".join(trail)[-4000:] or "No work has been recorded yet. Inspect the project first."
     checkpoint = task.get("checkpoint") or {}
     read_only_streak = int(checkpoint.get("read_only_streak", 0) or 0)
     existing_files, missing_files = _task_files_status(task)
@@ -7113,49 +10958,82 @@ def _task_prompt(task: dict) -> str:
         )
     else:
         checklist = ""
-    return (
+    header = (
         f"SOFTWARE TASK {task['task_id']}\n"
-        f"Objective: {task['objective']}\n"
         f"Workspace: {task['worktree_path'] or task['workspace']}\n"
         f"Acceptance criteria: {json.dumps(task['acceptance_criteria'], ensure_ascii=False)}\n"
         f"Required verification commands (the server runs these independently before completion): {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
         f"Persisted implementation plan: {task.get('plan') or '(not created yet)'}\n"
         f"Assigned agent role: {task.get('agent_role', 'auto')}\n"
         f"Progress: model step {task['steps_used']} of {task['max_steps']}; phase={task['phase']}\n"
-        f"{checklist}\n"
-        f"Recent durable task events:\n{history}\n\n"
+    )
+    resume_instruction = str(checkpoint.get("resume_instruction") or "").strip()
+    if resume_instruction:
+        header += f"Latest client resume instruction (persistent until next resume): {resume_instruction}\n"
+    instructions = (
         "Continue the implementation using tools. Re-read files and inspect the workspace after recovery; do not assume prior commands were atomic. "
         "Inspection results are persisted below: do not repeat a successful identical read/list operation. After inspection, make the smallest useful change, then run a focused verification command. "
         "Write each requested file completely. Keep each write_file content under about 8000 characters so the response is not truncated mid-file. If one file is too large for a single response, create it in ordered chunks with run_command using a quoted heredoc (cat >> path <<'EOF'), then read it back. "
         "Keep edits focused, preserve unrelated changes, and check every command result. Do not claim completion until acceptance criteria are met. "
         "When finished, make one final response beginning exactly `TASK_STATUS: COMPLETE` and summarize changes and evidence. "
         "If blocked, begin `TASK_STATUS: BLOCKED` and state the precise missing input. If more work remains, use tools; do not answer with a progress-only message."
-    ) + (
-        "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
-        "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
-        "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
-        if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0 else ""
-    ) + (
-        f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
-        "without writing a new file. Do not list, read, or run ls/mkdir again. "
-        + (
-            f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
-            "with its COMPLETE content in one call. After that, call write_file for each "
-            "remaining missing file in checklist order, one per call. Only then run the "
-            "verification commands."
-            if missing_files else (
-                "All requested files already exist. Your VERY NEXT tool call MUST be "
-                "run_command running the verification commands (for example "
-                f"python3 -m py_compile {existing_files[0]}, then bash "
-                f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
-                if existing_files else
-                "Your VERY NEXT tool call MUST be write_file creating the first requested "
-                "file with its COMPLETE content in one call. After that, call write_file "
-                "for each remaining requested file, one per call. Only then run the "
+    )
+    if prompt_chars is not None and prompt_chars < 4200:
+        # A small window cannot hold the long-form instructions and the work
+        # brief at once; keep the operative rules and drop the prose.
+        instructions = (
+            "Use tools now. Do not repeat a read/list whose result you already have. "
+            "Write each requested file completely with write_file (under ~6000 characters per call; "
+            "split larger files with run_command heredocs). Verify with a command, then finish with "
+            "`TASK_STATUS: COMPLETE` or `TASK_STATUS: BLOCKED` plus the missing input."
+        )
+    suffixes = ""
+    if int((task.get("checkpoint") or {}).get("auto_continues", 0) or 0) > 0:
+        suffixes += (
+            "\n\nIMPORTANT: Your previous reply had no tool call and no TASK_STATUS, so no work happened. "
+            "Do not repeat that reply. This turn MUST call write_file or run_command with concrete implementation work. "
+            "Only after the requested files exist and verification passes may you answer with TASK_STATUS: COMPLETE."
+        )
+    if read_only_streak >= 2:
+        suffixes += (
+            f"\n\nSTOP INSPECTING. You have made {read_only_streak} consecutive calls "
+            "without writing a new file. Do not list, read, or run ls/mkdir again. "
+            + (
+                f"Your VERY NEXT tool call MUST be write_file creating {missing_files[0]} "
+                "with its COMPLETE content in one call. After that, call write_file for each "
+                "remaining missing file in checklist order, one per call. Only then run the "
                 "verification commands."
+                if missing_files else (
+                    "All requested files already exist. Your VERY NEXT tool call MUST be "
+                    "run_command running the verification commands (for example "
+                    f"python3 -m py_compile {existing_files[0]}, then bash "
+                    f"{os.path.join(str(task.get('worktree_path') or task.get('workspace') or ''), 'run.sh')})."
+                    if existing_files else
+                    "Your VERY NEXT tool call MUST be write_file creating the first requested "
+                    "file with its COMPLETE content in one call. After that, call write_file "
+                    "for each remaining requested file, one per call. Only then run the "
+                    "verification commands."
+                )
             )
         )
-        if read_only_streak >= 2 else ""
+    fixed = header + checklist + instructions + suffixes
+    if prompt_chars is None:
+        history_cap, objective_cap = 4000, SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS
+    else:
+        # Allocate what is left after the fixed sections: a fifth for recent
+        # events, the rest for the objective and its deliverable list.
+        slack = max(600, prompt_chars - len(fixed) - 200)
+        history_cap = min(4000, max(260, int(slack * 0.20)))
+        objective_cap = min(SOFTWARE_TASK_OBJECTIVE_INLINE_CHARS,
+                            max(420, slack - history_cap))
+    history = "\n\n".join(trail)[-history_cap:] or "No work has been recorded yet. Inspect the project first."
+    return (
+        header
+        + f"Objective: {_task_objective_inline(task, objective_cap)}\n"
+        + f"{checklist}\n"
+        + f"Recent durable task events:\n{history}\n\n"
+        + instructions
+        + suffixes
     )
 
 
@@ -7236,7 +11114,7 @@ async def _wait_for_task_job(task_id: str, job: dict) -> dict:
         raise
 
 
-async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: int = 3600, as_root: bool = False) -> dict:
+async def _task_run_job(task_id: str, command: str, cwd: str, timeout_seconds: int = COMMAND_JOB_MAX_TIMEOUT_SECONDS, as_root: bool = False) -> dict:
     task = _task_row(task_id)
     if task:
         created = datetime.fromisoformat(task["created_at"].replace("Z", "+00:00"))
@@ -7272,7 +11150,8 @@ async def _execute_task_tool(task_id: str, name: str, args: dict, cwd: str,
     root = confine_root or cwd
     if name in {"run_command", "start_background_command"}:
         command = args.get("command", "")
-        timeout = max(1, min(int(args.get("timeout_seconds", 3600)), 3600))
+        timeout = max(1, min(int(args.get("timeout_seconds", COMMAND_JOB_MAX_TIMEOUT_SECONDS)),
+                             COMMAND_JOB_MAX_TIMEOUT_SECONDS))
         requested_cwd = args.get("cwd", "") or cwd
         tool_cwd = os.path.abspath(os.path.join(cwd, requested_cwd)) if requested_cwd and not os.path.isabs(requested_cwd) else expand_path(requested_cwd)
         if root and not _within_root(tool_cwd, root):
@@ -7355,7 +11234,7 @@ async def _verify_software_task(task: dict, cwd: str) -> dict:
     for command in task["verify_commands"]:
         command = _effective_verification_command(command)
         _task_event(task["task_id"], "verification_command_started", f"Starting verification command: {command[:300]}")
-        result = await _task_run_job(task["task_id"], command, cwd, 3600)
+        result = await _task_run_job(task["task_id"], command, cwd, COMMAND_JOB_MAX_TIMEOUT_SECONDS)
         checks.append({"name": command, **result})
         _task_event(task["task_id"], "verification_command_result", f"Verification command finished with status={result.get('status', 'completed')} exit_code={result.get('exit_code')}.", {"detail": f"STDERR tail:\n{str(result.get('stderr', ''))[-1200:]}"})
     return {"passed": bool(checks) and all(check.get("exit_code") == 0 and not check.get("timed_out") and check.get("status", "completed") == "completed" for check in checks), "checks": checks}
@@ -7445,6 +11324,10 @@ async def _run_software_task(task_id: str):
                         return
                     task = _task_row(task_id) or task
                 planning = not task.get("plan")
+                step_system = f"You are the {role.replace('_', ' ')} agent. {role_guidance} Use tools for inspection and edits, keep RAM and context usage modest, verify each change, and be explicit about uncertainty. Never claim a command passed unless its result shows success. Never repeat an identical successful read/list call; use its persisted result and move to implementation."
+                step_tools = _task_tool_schemas(planning)
+                step_tools = _fit_tools_to_context(step_tools, task["model"], step_system, [])
+                prompt_chars = _task_prompt_char_budget(task["model"], step_system, step_tools)
                 if planning:
                     prior_events = _task_recent_events(task_id, 40)
                     completed_inspections = sum(event.get("event_type") == "tool_result" for event in prior_events)
@@ -7453,17 +11336,18 @@ async def _run_software_task(task_id: str):
                         _task_update(task_id, plan=json.dumps(plan, ensure_ascii=False), phase="implementation", steps_used=step)
                         _task_event(task_id, "plan_fallback", "Planner used its inspection turns without producing a plan; continuing with a server-generated plan.", {"detail": json.dumps(plan, ensure_ascii=False)})
                         continue
-                    prior_history = "\n".join(f"{event['event_type']}: {event['message']} {json.loads(event['data_json'] or '{}').get('detail', '')}" for event in prior_events)[-6000:]
+                    prior_history = "\n".join(f"{event['event_type']}: {event['message']} {json.loads(event['data_json'] or '{}').get('detail', '')}" for event in prior_events)[-min(6000, prompt_chars // 2):]
                     prompt = (
                         f"Prepare a short, persisted implementation plan for this software task. Do not modify files or execute commands yet.\n"
-                        f"Objective: {task['objective']}\nWorkspace: {task['worktree_path'] or task['workspace']}\n"
+                        f"Objective: {_task_objective_inline(task, max(700, int(prompt_chars * 0.6)))}\nWorkspace: {task['worktree_path'] or task['workspace']}\n"
                         f"Acceptance criteria: {json.dumps(task['acceptance_criteria'], ensure_ascii=False)}\n"
                         f"Required verification: {json.dumps(task['verify_commands'], ensure_ascii=False)}\n"
                         f"Recent task events and any user clarification: {prior_history or '(none)'}\n"
                         "Use read_file/list_files only to inspect relevant project structure and instructions. Then return exactly `TASK_PLAN_JSON:` followed by a JSON array of 2 to 12 concise implementation steps, with no tools in that final response."
                     )
                 else:
-                    prompt = _task_prompt(task)
+                    prompt = _task_prompt(task, prompt_chars=prompt_chars)
+                prompt = _fit_task_prompt(prompt, task["model"], step_system, step_tools)
                 _task_update(task_id, phase="planning" if planning else "model", steps_used=step,
                              heartbeat_at=datetime.now(timezone.utc).isoformat(), agent_role=role)
                 async with OLLAMA_INFERENCE_SEMAPHORE:
@@ -7473,15 +11357,15 @@ async def _run_software_task(task_id: str):
                         response = await _post_ollama_with_retry(client, OLLAMA_URL, {
                             "model": task["model"],
                             "messages": [
-                                {"role": "system", "content": f"You are the {role.replace('_', ' ')} agent. {role_guidance} Use tools for inspection and edits, keep RAM and context usage modest, verify each change, and be explicit about uncertainty. Never claim a command passed unless its result shows success. Never repeat an identical successful read/list call; use its persisted result and move to implementation."},
+                                {"role": "system", "content": step_system},
                                 {"role": "user", "content": prompt},
                             ],
-                            "tools": SOFTWARE_TASK_PLAN_TOOLS if planning else SOFTWARE_TASK_TOOLS,
+                            "tools": step_tools,
                             "stream": False,
                             "think": False,  # disable qwen3.5 reasoning: faster and avoids empty content
                             "keep_alive": OLLAMA_KEEP_ALIVE,
                             "options": {"num_ctx": _effective_num_ctx(task["model"]), "num_predict": SOFTWARE_TASK_NUM_PREDICT, "temperature": OLLAMA_TEMPERATURE},
-                        }, timeout=min(1200.0, remaining_seconds))
+                        }, timeout=min(OLLAMA_REQUEST_TIMEOUT_SECONDS, remaining_seconds))
                 if response.is_error:
                     error_body = response.text[:1000].strip()
                     raise RuntimeError(
@@ -7833,7 +11717,7 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
         next_steps = task["max_steps"] + req.additional_steps
         resume_cap = max(SOFTWARE_TASK_MAX_STEPS, SOFTWARE_TASK_RESUME_MAX_STEPS)
         if next_steps > resume_cap:
-            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most 120.")
+            raise HTTPException(status_code=400, detail=f"The server resume step cap is {resume_cap} total steps; extend in increments of at most {SOFTWARE_TASK_RESUME_STEP_INCREMENT}.")
         updates["max_steps"] = next_steps
     if req.additional_seconds:
         next_seconds = max(task["max_seconds"], int(age_seconds)) + req.additional_seconds
@@ -7850,6 +11734,16 @@ async def resume_software_task(task_id: str, req: Optional[SoftwareTaskResumeReq
         raise HTTPException(status_code=409, detail="The last tool operation may have been interrupted. Inspect the task workspace and events, then resume with a short reconciliation note.")
     if req.message.strip():
         _task_event(task_id, "client_input", req.message.strip(), {"detail": req.message.strip()})
+        checkpoint = task.get("checkpoint") or {}
+        checkpoint["resume_instruction"] = req.message.strip()[:4000]
+        # A reconciliation note authorizes a genuinely new attempt. Drop stale
+        # duplicate-read suppression and no-progress counters so the model can
+        # use the supplied direction instead of being stalled on its first call.
+        checkpoint["read_cache"] = {}
+        checkpoint["read_only_streak"] = 0
+        checkpoint["check_streak"] = 0
+        checkpoint["auto_continues"] = 0
+        _task_update(task_id, checkpoint_json=json.dumps(checkpoint, ensure_ascii=False, default=str))
     if interrupted_job:
         _task_event(task_id, "recovery_notice", "Previous command ended before task recovery; inspect current files and command output before deciding whether to rerun it.", {"job_id": active_job["job_id"], "job_status": active_job["status"]})
     elif recovery_needed:
@@ -8022,6 +11916,8 @@ async def upload_file(file: UploadFile = File(...), destination: str = Query("")
 def download_file(path: str, as_root: bool = Query(False), confirm: bool = Query(False)):
     """Download a file from any filesystem path, using sudo when requested and confirmed."""
     full_path = expand_path(path)
+    if _is_sensitive_secret_path(full_path):
+        raise HTTPException(status_code=403, detail="Refusing to download a sensitive credential or secret path.")
     if os.path.isdir(full_path):
         raise HTTPException(status_code=400, detail="Directory download is not supported. Download a file path or archive the directory first.")
     try:

@@ -49,6 +49,24 @@ Any extension that accepts a custom OpenAI-compatible base URL can use
 extension requires one. For full tool access, drive the bridge with the terminal
 client or the Android app.
 
+## MCP / browser tools (optional)
+
+Agent Bridge can be paired with MCP tool servers. A ready example is in mcp/playwright.mcp.json:
+
+`json
+{
+  \ mcpServers\: {
+    \playwright\: {
+      \command\: 
+px\,
+      rgs\: [\-y\, \@playwright/mcp@latest\]
+    }
+  }
+}
+`
+
+This gives browser automation/smoke tools via Playwright MCP (Node.js required). Keep usage read-only by default and confirm before destructive actions.
+
 ## Terminal client (recommended)
 From the Android repository:
 ```bash

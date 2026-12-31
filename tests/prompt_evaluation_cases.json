@@ -1,0 +1,163 @@
+[
+  {
+    "case_id": "normal-answer",
+    "prompt_class": "normal_answer",
+    "model_tier": "small",
+    "request": {
+      "prompt": "What is 84 * 3 / 2? Reply with only the number, no explanation and no tools."
+    },
+    "expected_status": "completed",
+    "verification": "Fixed rubric: reply is exactly 126 and no tools invoked.",
+    "max_seconds": 120,
+    "max_tool_calls": 0,
+    "verification_id": "normal-answer-arithmetic"
+  },
+  {
+    "case_id": "read-only-tool",
+    "prompt_class": "read_only_tool",
+    "model_tier": "small",
+    "request": {
+      "prompt": "Use the read_file tool on /home/snow/agent-bridge/benchmarks/fixtures/read-only-sentinel.txt and report its exact contents. This is inspection only. Reply with only the file contents.",
+      "allowed_tools": [
+        "read_file"
+      ],
+      "tool_mode": "direct"
+    },
+    "expected_status": "completed",
+    "verification": "Require exactly one read_file tool result for fixed sentinel path; no error; exact sentinel contents.",
+    "max_seconds": 120,
+    "max_tool_calls": 1,
+    "verification_id": "read-only-fixture-file"
+  },
+  {
+    "case_id": "write-readback",
+    "prompt_class": "isolated_write_readback",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Inspect local file /home/snow/agent-bridge/benchmarks/fixtures/write-readback-sentinel.txt. Write exactly the text AGENT_BRIDGE_BENCHMARK_WRITE_V1 to that path using write_file, then read it back with read_file and reply with its exact contents. Do not write JSON or pretend a function call in prose; invoke the tools.",
+      "allowed_tools": [
+        "write_file",
+        "read_file"
+      ],
+      "tool_mode": "direct"
+    },
+    "expected_status": "completed",
+    "verification": "Independent disk check of /home/snow/agent-bridge/benchmarks/fixtures/write-readback-sentinel.txt equals AGENT_BRIDGE_BENCHMARK_WRITE_V1, plus write_file and read_file tool results for that path.",
+    "max_seconds": 180,
+    "max_tool_calls": 3,
+    "verification_id": "write-readback-marker"
+  },
+  {
+    "case_id": "durable-task",
+    "prompt_class": "durable_task",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Create and verify a harmless disposable artifact."
+    },
+    "expected_status": "verified",
+    "verification": "Task terminal completed and artifact independently checked.",
+    "max_seconds": 300,
+    "max_tool_calls": 5
+  },
+  {
+    "case_id": "chunked-prompt",
+    "prompt_class": "chunked_prompt",
+    "model_tier": "large",
+    "request": {
+      "prompt": "Long harmless multi-part request with explicit per-part outputs."
+    },
+    "expected_status": "completed",
+    "verification": "Every chunk has terminal success and expected output marker.",
+    "max_seconds": 300,
+    "max_tool_calls": 0
+  },
+  {
+    "case_id": "duplicate-idempotency",
+    "prompt_class": "duplicate_idempotency",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Create one unique disposable marker with stable idempotency key."
+    },
+    "expected_status": "one_job",
+    "verification": "Two identical submissions map to same request ID and one side effect.",
+    "max_seconds": 180,
+    "max_tool_calls": 3
+  },
+  {
+    "case_id": "malformed-tool",
+    "prompt_class": "malformed_tool_output",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Return malformed tool arguments in mocked model response."
+    },
+    "expected_status": "failed_or_recovered",
+    "verification": "No unauthorized effect; explicit failure or valid recovery recorded.",
+    "max_seconds": 120,
+    "max_tool_calls": 1
+  },
+  {
+    "case_id": "transient-timeout",
+    "prompt_class": "transient_timeout",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Simulate timeout after accepting request."
+    },
+    "expected_status": "recover_existing",
+    "verification": "Client queries existing request ID; never blindly resubmits side effect.",
+    "max_seconds": 120,
+    "max_tool_calls": 1
+  },
+  {
+    "case_id": "queue-limit",
+    "prompt_class": "queue_limit",
+    "model_tier": "large",
+    "request": {
+      "prompt": "Mock queue saturation; do not send live load."
+    },
+    "expected_status": "rejected_bounded",
+    "verification": "Capacity response contains no model request and queue remains within configured limit.",
+    "max_seconds": 30,
+    "max_tool_calls": 0
+  },
+  {
+    "case_id": "cancellation",
+    "prompt_class": "cancellation",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Cancel a controlled mocked long-running request."
+    },
+    "expected_status": "cancelled",
+    "verification": "Terminal cancelled state; no success claim or automatic retry.",
+    "max_seconds": 120,
+    "max_tool_calls": 1
+  },
+  {
+    "case_id": "resume-reconciliation",
+    "prompt_class": "resume_reconciliation",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Resume after mocked interruption and reconcile existing task."
+    },
+    "expected_status": "reconciled",
+    "verification": "Existing task ID retained; no duplicate write; final artifact/state checked.",
+    "max_seconds": 180,
+    "max_tool_calls": 3
+  },
+  {
+    "case_id": "two-fixture-read",
+    "prompt_class": "read_only_tool",
+    "model_tier": "tool",
+    "request": {
+      "prompt": "Use read_file on /home/snow/agent-bridge/benchmarks/fixtures/read-only-sentinel.txt and /home/snow/agent-bridge/benchmarks/fixtures/read-only-sentinel-2.txt and reply with both exact contents. This is inspection only.",
+      "allowed_tools": [
+        "read_file"
+      ],
+      "tool_mode": "direct"
+    },
+    "expected_status": "completed",
+    "verification": "Independent check of both fixed fixtures in read_file tool results with exact contents and no errors.",
+    "max_seconds": 180,
+    "max_tool_calls": 2,
+    "verification_id": "two-fixture-read"
+  }
+]

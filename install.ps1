@@ -11,7 +11,21 @@
 #   $env:SERVICE_NAME = "AgentBridge"
 
 $ErrorActionPreference = "Stop"
-$InstallDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoUrl = if ($env:REPO_URL) { $env:REPO_URL } else { "https://github.com/fadiuniv1/agent-bridge-public.git" }
+$InstallDir = if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { $ScriptDir }
+if (-not (Test-Path (Join-Path $InstallDir "server.py"))) {
+    $BootstrapDir = if ($env:BOOTSTRAP_DIR) { $env:BOOTSTRAP_DIR } else { Join-Path $HOME "agent-bridge" }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail "git is required for bootstrap install." }
+    if (-not (Test-Path (Join-Path $BootstrapDir ".git"))) {
+        Say "Cloning Agent Bridge to $BootstrapDir"
+        git clone $RepoUrl $BootstrapDir
+    } else {
+        Say "Using existing Agent Bridge clone at $BootstrapDir"
+        try { git -C $BootstrapDir pull --ff-only } catch { Warn "git pull failed; continuing with existing checkout." }
+    }
+    $InstallDir = $BootstrapDir
+}
 $Port = if ($env:PORT) { $env:PORT } else { "8081" }
 $BindIp = if ($env:BIND_IP) { $env:BIND_IP } else { "127.0.0.1" }
 $ServiceName = if ($env:SERVICE_NAME) { $env:SERVICE_NAME } else { "AgentBridge" }
@@ -48,22 +62,27 @@ if (($env:INSTALL_OLLAMA -ne "0") -and -not (Get-Command ollama -ErrorAction Sil
     }
 }
 
-# Environment file (never contains the Groq key; that stays host-only in production)
+# Preserve user configuration on reruns; server.py loads this file itself.
 $EnvFile = Join-Path $BridgeDir "agent-bridge.env"
-$Lines = @(
-    "AGENT_BRIDGE_HOST=$BindIp",
-    "AGENT_BRIDGE_PORT=$Port",
-    "HOME_DIR=$HOME"
-)
-if ($env:BRIDGE_API_TOKEN) { $Lines += "BRIDGE_API_TOKEN=$($env:BRIDGE_API_TOKEN)" }
-$Lines | Set-Content -Encoding UTF8 $EnvFile
+if (-not (Test-Path $EnvFile)) {
+    $Lines = @(
+        "AGENT_BRIDGE_HOST=$BindIp",
+        "AGENT_BRIDGE_PORT=$Port",
+        "HOME_DIR=$HOME"
+    )
+    if ($env:BRIDGE_API_TOKEN) { $Lines += "BRIDGE_API_TOKEN=$($env:BRIDGE_API_TOKEN)" }
+    $Lines | Set-Content -Encoding UTF8 $EnvFile
+}
 
 # Launcher (PowerShell-aware; no sudo/systemd)
 $Launcher = Join-Path $BridgeDir "start-agent-bridge.ps1"
 @"
 `$env:PYTHONUTF8 = "1"
-`$env:AGENT_BRIDGE_HOST = "$BindIp"
-`$env:AGENT_BRIDGE_PORT = "$Port"
+foreach (`$Line in Get-Content -LiteralPath "$EnvFile") {
+    if (`$Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        [Environment]::SetEnvironmentVariable(`$Matches[1], `$Matches[2], "Process")
+    }
+}
 Set-Location "$($InstallDir -replace "'", "''")"
 & "$($Python -replace "'", "''")" server.py
 "@ | Set-Content -Encoding UTF8 $Launcher
@@ -80,6 +99,16 @@ if ($env:PULL_MODEL) {
     & ollama pull $env:PULL_MODEL
 }
 
-Say "Installed. Start now with: Start-ScheduledTask -TaskName '$ServiceName'"
-Say "Bridge URL: http://$BindIp`:$Port"
+Say "Starting logon task '$ServiceName'"
+Start-ScheduledTask -TaskName $ServiceName
+$HealthUri = "http://$BindIp`:$Port/api/health"
+$Healthy = $false
+for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
+    try {
+        $Response = Invoke-RestMethod -Uri $HealthUri -Method Get -TimeoutSec 3
+        if ($Response.status -eq "ok") { $Healthy = $true; break }
+    } catch { Start-Sleep -Seconds 1 }
+}
+if (-not $Healthy) { Fail "Bridge health check failed at $HealthUri. Inspect task history and logs under $BridgeDir." }
+Say "Bridge healthy at http://$BindIp`:$Port"
 Warn "Elevated shell operations are unavailable on Windows; run the bridge elevated if you need them."

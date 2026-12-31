@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 
-def _claims_work_without_tools(text: str, tool_results: list) -> bool:
+def _claims_work_without_tools(text: str, tool_results: list, user_prompt: str = "") -> bool:
     """Detect the model narrating success when no change tool actually ran."""
     if tool_results:
         return False
@@ -16,6 +16,10 @@ def _claims_work_without_tools(text: str, tool_results: list) -> bool:
         return True
     if re.search(r"(?m)^\s*-\s*`?(?:write_file|read_file|list_files|run_command|transfer_file|delete_file)\s*\(", t):
         return True
+    user_mentions_saved = bool(re.search(r"(?<![a-z0-9])saved\s+(?:on\s+the\s+pc|at)\b", str(user_prompt or ""), re.I))
+    claims_other_mutation = bool(re.search(r"\b(?:created|wrote|written|updated|added|generated)\b", t))
+    if user_mentions_saved and not claims_other_mutation:
+        return False
     patterns = (
         r"successfully\s+(?:created|wrote|written|saved|updated|added|generated)",
         r"has\s+been\s+(?:created|written|saved|updated|added|generated)",
@@ -37,20 +41,85 @@ def _has_mutating_tool_attempt(tool_results: list) -> bool:
             return True
     return False
 
-def _mutation_recovery_message(turn: int, tool_mode: str) -> str:
+def _is_command_action_prompt(prompt: str) -> bool:
+    """True when the requested action is a shell/system command rather than a file edit."""
+    text = str(prompt or "").strip().lower()
+    if not text:
+        return False
+    if re.search(r"\b(run_command|shell command|terminal command|execute (?:a )?command|run (?:a )?command)\b", text):
+        return True
+    if re.search(r"\bwhoami\b", text):
+        return True
+    if re.search(r"\b(?:run|execute)\s+[`'\"]?(?:id|whoami|ls|cat|df|free|ps|uptime|uname|hostname|systemctl|journalctl|apt-get|apt)\b", text):
+        if not re.search(r"\b(file|files|folder|directory|website|web app|project|script|readme)\b", text):
+            return True
+    if re.search(
+        r"\b(?:sudo|as_root|as root)\s+(?:-[A-Za-z]+\s+)?(?:id|whoami|ls|cat|df|free|ps|uptime|uname|hostname|systemctl|journalctl|apt-get|apt)\b",
+        text,
+    ):
+        return True
+    return False
+
+
+def _prompt_mentions_elevation(prompt: str) -> bool:
+    text = str(prompt or "").strip().lower()
+    return bool(re.search(
+        r"\b(as_root|as root|sudo|root (?:access|privilege|privileges|user|permission|permissions)|administrator|admin privilege|elevat\w*)\b",
+        text,
+    ))
+
+
+def _command_recovery_hint(prompt: str) -> str:
+    hint = (
+        " This is a shell-command request: call run_command with the exact requested command and "
+        "report its stdout/stderr; do not create files unless the user asked for file changes."
+    )
+    if _prompt_mentions_elevation(prompt):
+        hint += (
+            " The user asked for root/elevated access: set as_root=true and confirm=true on run_command; "
+            "privileged commands are restricted to the safe allowlist."
+        )
+    return hint
+
+
+def _mutation_recovery_message(turn: int, tool_mode: str, prompt: str = "") -> str:
     """Prompt text for the first/second forced mutation-recovery turn."""
+    command_hint = _command_recovery_hint(prompt) if _is_command_action_prompt(prompt) else ""
     if turn <= 1:
         return (
             "Execution check: your response only described or inspected the work; no change tool has been called. "
             + ("Make the change now with write_file/run_command. " if tool_mode == "direct"
                else "For multi-step software work call start_software_task with the existing workspace, acceptance criteria, and verification commands; for a small change use write_file/run_command. ")
+            + command_hint
             + "If an essential detail blocks the work, ask one short question and do not claim the change was made."
         )
     return (
         "Final execution check: the previous turn still made no change. You must call a change tool now. "
         + ("Call write_file with the exact absolute path and full content, then run_command to verify. " if tool_mode == "direct"
            else "Call start_software_task with the existing workspace, concrete acceptance criteria and verification commands, or call write_file/run_command for a small change. ")
+        + command_hint
         + "Do not reply with text, a plan, or another inspection. If a detail truly blocks the work, state exactly what is missing."
+    )
+
+
+def _empty_action_recovery_message(tool_mode: str = "direct", prompt: str = "") -> str:
+    """Prompt text after an empty model turn on an action request."""
+    if _is_command_action_prompt(prompt):
+        message = (
+            "Your previous response was empty and nothing was changed. Do the requested work now: "
+            "call run_command with the exact requested command and report stdout/stderr. "
+            "Do not reply with text or a plan only."
+        )
+        if _prompt_mentions_elevation(prompt):
+            message += (
+                " For the requested root/elevated access, set as_root=true and confirm=true on run_command; "
+                "privileged commands are restricted to the safe allowlist."
+            )
+        return message
+    return (
+        "Your previous response was empty and nothing was changed. Do the requested work now: "
+        "call write_file for every file with its exact absolute path and complete content, "
+        "then verify with read_file. Do not reply with text or a plan only."
     )
 
 
@@ -108,6 +177,17 @@ def _clean_noop_answer(text: str) -> str:
             and not re.search(r"\b(updated|created|wrote|written|enhanced|added|modified)\b", candidate, re.I)):
         return candidate
     return ""
+
+
+def _not_executed_content(answer: str, notice: str) -> str:
+    """Prefix the not-executed notice while keeping the answer the user already saw stream."""
+    text = str(answer or "").strip()
+    notice = str(notice or "").strip()
+    if not text:
+        return notice
+    if not notice or notice in text:
+        return text
+    return notice + "\n\n" + text
 
 _OUTCOMES = {
     "not_needed": "chat_ok",

@@ -39,7 +39,7 @@ repeat the same audit.
 - Reviewed commits: app 027607e / server 0ccde27
 - Log patterns: 0 IP hits and 0 stack traces in new app logcat; SoftwareTaskMonitor warnings are one-line with exception class only
 - Fixes: none (verification only)
-- Verification: debug APK installed successfully on <android-device-id>; app launched; 43/43 + 98/98 + smoke 11/11 still green
+- Verification: debug APK installed successfully on <device-id>; app launched; 43/43 + 98/98 + smoke 11/11 still green
 - Pushed: none
 - Deferred: underlying Tailscale timeouts remain environmental; reconnect UX already handles them
 

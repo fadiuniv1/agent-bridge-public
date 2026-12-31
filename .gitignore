@@ -13,3 +13,5 @@ sessions-*.db
 .coverage
 .pytest_cache/
 uploads/
+events.jsonl
+events.jsonl.*

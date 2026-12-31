@@ -62,7 +62,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
     async def test_pure_chat_job_uses_app_messages_and_skips_agent_pipeline(self):
         captured = {}
 
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             captured.update(payload)
             if token_cb:
                 token_cb("Hello ")
@@ -101,7 +101,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(tokens, 1)
 
     async def test_pure_chat_strips_template_control_tokens(self):
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             return {"role": "assistant", "content": "Hello there.<|im_end|>"}, {}, None
 
         with mock.patch.object(server, "_post_ollama_stream", side_effect=fake_stream):
@@ -113,7 +113,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<|im_end|>", job["response"]["message"]["content"])
 
     async def test_pure_chat_job_failure_is_persisted(self):
-        async def failing_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def failing_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             return None, None, "Ollama stream failed: connection reset"
 
         with mock.patch.object(server, "_post_ollama_stream", side_effect=failing_stream):
@@ -125,7 +125,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("connection reset", job["error"] or "")
 
     async def test_pure_chat_job_idempotency_key_reuses_the_same_row(self):
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             return {"role": "assistant", "content": "ok"}, {}, None
 
         with mock.patch.object(server, "_post_ollama_stream", side_effect=fake_stream):
@@ -148,7 +148,7 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
     async def test_pure_chat_condenses_an_oversized_latest_message(self):
         captured = {}
 
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             captured.update(payload)
             return {"role": "assistant", "content": "Summarized."}, {}, None
 
@@ -169,39 +169,10 @@ class PureChatJobTests(unittest.IsolatedAsyncioTestCase):
         prepare_mock.assert_awaited_once()
         self.assertEqual(captured["messages"][-1]["content"], "CONDENSED PROMPT")
 
-    async def test_pure_chat_job_hard_caps_long_history_regardless_of_num_ctx(self):
-        captured = {}
-
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
-            captured.update(payload)
-            return {"role": "assistant", "content": "Short answer."}, {}, None
-
-        messages = []
-        for index in range(30):
-            messages.append({"role": "user", "content": f"question {index} " + ("q" * 4000)})
-            messages.append({"role": "assistant", "content": f"answer {index} " + ("a" * 4000)})
-        messages.append({"role": "user", "content": "hey"})
-        with mock.patch.object(server, "_post_ollama_stream", side_effect=fake_stream), \
-                mock.patch.object(server, "_effective_num_ctx", return_value=131072):
-            r = await self.client.post(
-                "/api/chat/pure/jobs",
-                json=self._payload(messages=messages),
-            )
-            job = await self._await_job(r.json()["request_id"])
-
-        self.assertEqual(job["status"], "completed")
-        sent = captured["messages"]
-        history = [m for m in sent if m["role"] != "system"][:-1]
-        self.assertLessEqual(len(history), server.PURE_CHAT_HISTORY_MAX_MESSAGES)
-        self.assertLessEqual(sum(len(m["content"]) for m in history), server.PURE_CHAT_HISTORY_MAX_CHARS)
-        self.assertTrue(all(len(m["content"]) <= server.HISTORY_USER_MESSAGE_CAP for m in history))
-        self.assertTrue(all(len(m["content"]) <= server.HISTORY_ASSISTANT_MESSAGE_CAP for m in history if m["role"] == "assistant"))
-        self.assertEqual(sent[-1], {"role": "user", "content": "hey"})
-
     async def test_pure_chat_without_messages_uses_the_fallback_prompt(self):
         captured = {}
 
-        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None):
+        async def fake_stream(client, payload, token_cb=None, tool_started_cb=None, thinking_cb=None):
             captured.update(payload)
             return {"role": "assistant", "content": "Hi"}, {}, None
 

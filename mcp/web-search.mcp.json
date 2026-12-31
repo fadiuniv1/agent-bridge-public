@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "web-search": {
+      "command": "npx",
+      "args": ["-y", "web-search-mcp"],
+      "env": {
+        "ALLOWED_SEARCH_ENGINES": "bing,brave,duckduckgo",
+        "DEFAULT_SEARCH_ENGINE": "bing"
+      }
+    }
+  }
+}
