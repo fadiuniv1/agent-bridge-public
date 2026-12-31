@@ -32,6 +32,7 @@ PATTERNS = [
     ("provider-key", re.compile(r"\b(?:sk|gsk|pk|rk|sk-ant|sk-proj)[-_][A-Za-z0-9_-]{20,}\b")),
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("mcp-download-artifact", re.compile(r"^successfully downloaded (?:text )?file \(SHA: [0-9a-f]{40}\)")),
     ("assigned-secret", re.compile(
         r"(?i)\b(?:api[_-]?key|api[_-]?token|access[_-]?token|secret[_-]?key|"
         r"auth[_-]?token|password)\b\s*[:=]\s*[\"']?[A-Za-z0-9_\-./+]{24,}"
